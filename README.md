@@ -1,6 +1,8 @@
 # Region Guard
 
-本地地区、路由与浏览器环境检测工具。macOS 3.5.0 build 12 保留已授权的 Claude Desktop 进程保护：网络守护继续采用独立严格策略；文件保护仅在受检字段出现明确中国大陆标记时强退。缺少 Sentry culture、locale、timezone，核验中、格式未知或结果陈旧都只提示待观察，不凭这些文件未知状态强退。强退可能丢失未保存内容，恢复后不会自动重开 Claude。Windows 保留现有 CLI、只读审计和 EXE 打包入口。
+本地地区、路由与浏览器环境检测工具。macOS 3.5.1 build 13 保留已授权的 Claude Desktop 进程保护：网络守护继续采用独立严格策略；文件保护仅在受检字段出现明确中国大陆标记时强退。缺少 Sentry culture、locale、timezone，核验中、格式未知或结果陈旧都只提示待观察，不凭这些文件未知状态强退。强退可能丢失未保存内容，恢复后不会自动重开 Claude。Windows 保留现有 CLI、只读审计和 EXE 打包入口。
+
+3.5.1 修正警告的证据归属：代理与机房分别列明各库结果，Business 类型、同国时区差异与未获得 PTR 不单独推断机房或滥用。日志分类保留历史窗口含义，未读到、陈旧与范围受限均明确说明；保留实际错误提示。HTTP 耗时不作 RTT 或中转层数推断；物理备用路由、网络唤醒和未验证的系统级断隧道阻断继续如实报告。DNS 断流提示仅输出计数。
 
 3.5.0 新增后台持续连接观察：独立线程随后台监控启动和停止，不依赖网页或全面扫描。原生读取默认约 500ms，限定 PID 的 lsof 回退有效周期至少 2000ms，界面约每 1 秒显示缓存。两组分别报告当前 socket/匹配/未知、最近样本增量和本次监控历史累计；入站证据、控制器 DIRECT 选择与真实目的 IP 的内核路由分别显示。只有已确认的公网目的路由绕过 TUN 正向事件可交由既有身份保护处理；普通未知与 DIRECT 本身不触发。短连接、已结束连接和采样间隙仍可能读不到，不检查上传正文。
 
@@ -99,7 +101,7 @@ macOS 运行数据位于 `~/Library/Application Support/RegionGuard/`（目录 0
 ## 测试与验收
 
 ```bash
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 tests/run_unit_tests.py
 node tests/test_fingerprint_checks.cjs
 node tests/test_locale_checks.cjs
 node tests/test_monitor_alerts.cjs

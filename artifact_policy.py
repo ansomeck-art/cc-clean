@@ -28,11 +28,11 @@ _LOG_MARKERS = (
     ('region', ('region_blocked', 'region_unavailable', 'app-unavailable-in-region',
                 "isn't available in your region", 'is_country_restricted',
                 'signups_disabled_in_region', 'unsupported_country', 'country_not_supported')),
-    ('banned', ('account_banned', 'bad_device_id')),
+    ('banned', ('account_banned',)),
     ('evicted', ('claude-login-ended-by', 'login_limit_reached', 'session_evicted', 'device_evicted')),
     ('telemetry', ('[eventlogging] batch flush failed', 'desktop_telemetry_upload_lost',
                    '[eventlogging] post threw')),
-    ('device', ('[device-registry]',)),
+    ('device', ('bad_device_id', '[device-registry]')),
     ('stripe', ('failed to load stripe.js',)),
     ('network', ('err_network_changed',)),
 )

@@ -8,6 +8,7 @@ analysis = Analysis(
                    'proxy_runtime', 'readonly_telemetry', 'telemetry_watch', 'service_diagnostics',
                    'client_version', 'traffic_evidence', 'traffic_watch', 'native_connections', 'connection_routes',
                    'artifact_watch', 'artifact_policy', 'AppKit', 'Foundation',
+                   'scan_diagnostics', 'reputation_diagnostics',
                    'objc', 'PyObjCTools.AppHelper'],
     hookspath=[], hooksconfig={}, runtime_hooks=[],
     excludes=['tkinter', 'pytest', 'PyObjCTest', 'pystray', 'PIL', 'mitmproxy', 'mitmproxy_rs',
@@ -26,7 +27,7 @@ app = BUNDLE(
     collection, name='RegionGuard.app', bundle_identifier='com.regionguard.menubar',
     info_plist={
         'CFBundleName': 'RegionGuard', 'CFBundleDisplayName': 'Region Guard',
-        'CFBundleShortVersionString': '3.5.0', 'CFBundleVersion': '12',
+        'CFBundleShortVersionString': '3.5.1', 'CFBundleVersion': '13',
         'LSUIElement': True, 'NSHighResolutionCapable': True,
         'NSPrincipalClass': 'NSApplication',
         'NSUserNotificationAlertStyle': 'alert',

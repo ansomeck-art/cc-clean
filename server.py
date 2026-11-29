@@ -41,6 +41,8 @@ from client_version import ClaudeVersionObserver
 from traffic_watch import ClaudeTrafficWatch
 from native_connections import native_backend_available
 from protection import FastProtector
+from scan_diagnostics import mac_killswitch_check, proxy_latency_check
+from reputation_diagnostics import build_reputation_diagnostics
 from audit_common import count_log_tail, safe_parse_clash_yaml, safe_parse_surge_conf, inspect_telemetry
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
@@ -511,9 +513,9 @@ def _query_geoip_ipapi(ip: str = "") -> Dict[str, Any]:
         "region": data.get("regionName", ""),
         "timezone": data.get("timezone", ""),
         "org": f"{data.get('as', '')} / {data.get('org', '')}".strip(" /"),
-        "proxy": bool(data.get("proxy") or data.get("hosting")),
-        "hosting": data.get("hosting"),
-        "mobile": data.get("mobile"),
+        "proxy": data.get("proxy") if type(data.get("proxy")) is bool else None,
+        "hosting": data.get("hosting") if type(data.get("hosting")) is bool else None,
+        "mobile": data.get("mobile") if type(data.get("mobile")) is bool else None,
         "latency_ms": ms,
         "status": "OK",
     }
@@ -664,11 +666,14 @@ def _query_geoip_ipapi_is(ip: str) -> Dict[str, Any]:
     loc = data.get("location") or {}
     asn = data.get("asn") or {}
     comp = data.get("company") or {}
-    is_dc = bool(data.get("is_datacenter"))
-    is_vpn = bool(data.get("is_vpn"))
-    is_proxy = bool(data.get("is_proxy"))
-    is_tor = bool(data.get("is_tor"))
-    is_abuser = bool(data.get("is_abuser"))
+    def flag(name):
+        value = data.get(name)
+        return value if type(value) is bool else None
+    is_dc = flag("is_datacenter")
+    is_vpn = flag("is_vpn")
+    is_proxy = flag("is_proxy")
+    is_tor = flag("is_tor")
+    is_abuser = flag("is_abuser")
     org_txt = f"AS{asn.get('asn', '')} {asn.get('org') or comp.get('name') or ''}".strip()
     return {
         "source": "ipapi.is",
@@ -678,7 +683,8 @@ def _query_geoip_ipapi_is(ip: str) -> Dict[str, Any]:
         "region": loc.get("state", ""),
         "timezone": loc.get("timezone", ""),
         "org": org_txt,
-        "proxy": is_vpn or is_proxy or is_tor or is_dc,
+        "proxy": True if any(value is True for value in (is_vpn, is_proxy, is_tor)) else
+                 (False if all(value is False for value in (is_vpn, is_proxy, is_tor)) else None),
         "is_datacenter": is_dc,
         "is_vpn": is_vpn,
         "is_proxy": is_proxy,
@@ -712,6 +718,20 @@ def _query_proxycheck(ip: str) -> Dict[str, Any]:
     if ok and isinstance(data, dict) and ip in data and isinstance(data[ip], dict):
         return data[ip]
     return {}
+
+
+def _reputation_geoip_for_egress(row, egress_ip):
+    """A provider result for another destination cannot vote on this exit."""
+    if not isinstance(row, dict) or row.get('status') != 'OK':
+        return {'status': 'ERR'}
+    if type(row.get('ip')) is not str or type(egress_ip) is not str:
+        return {'status': 'ERR'}
+    try:
+        if ipaddress.ip_address(row.get('ip')) == ipaddress.ip_address(egress_ip):
+            return row
+    except (ValueError, TypeError):
+        pass
+    return {'status': 'ERR'}
 
 
 def _query_whois(ip: str) -> Dict[str, Any]:
@@ -996,18 +1016,35 @@ def edge_gate_check(edge):
 
 def service_response_check(telemetry):
     counts = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
-    for source in telemetry.get('sources', []):
-        if isinstance(source, dict) and source.get('id') == 'claude_logs':
-            values = source.get('diagnostics', {})
-            if isinstance(values, dict):
-                counts = {key: value if type(value := values.get(key)) is int and 0 <= value < 2**63 else 0
-                          for key in DIAGNOSTIC_KEYS}
+    telemetry = telemetry if isinstance(telemetry, dict) else {}
+    sources = telemetry.get('sources', [])
+    matches = [source for source in sources if isinstance(source, dict) and source.get('id') == 'claude_logs'] if isinstance(sources, (list, tuple)) else []
+    source = matches[-1] if matches else {}
+    values = source.get('diagnostics')
+    valid_counts = isinstance(values, dict) and any(type(values.get(key)) is int and 0 <= values[key] < 2**63 for key in DIAGNOSTIC_KEYS)
+    if isinstance(values, dict):
+        counts = {key: value if type(value := values.get(key)) is int and 0 <= value < 2**63 else 0
+                  for key in DIAGNOSTIC_KEYS}
+    # Legacy snapshots may omit state while still supplying valid fixed counts.
+    # An absent, stopped, unknown or stale observer must not turn default zeroes
+    # into evidence that the client's current requests succeeded.
+    reason_codes = source.get('reason_codes', [])
+    top_codes = telemetry.get('reason_codes', [])
+    stale = any(isinstance(codes, (list, tuple)) and 'telemetry_file_stale' in codes
+                for codes in (reason_codes, top_codes))
+    observed = (len(matches) == 1 and valid_counts and not stale
+                and source.get('state') in (None, 'safe', 'observed', 'risk')
+                and telemetry.get('state') in (None, 'safe', 'observed', 'risk'))
     total = sum(counts.values())
-    return make_check('service_response_diagnostics', 'Claude 服务拒绝与网络错误分类',
-                      'WARN' if total else 'INFO',
-                      ' · '.join(DIAGNOSTIC_LABELS[key] + ' ' + str(counts[key]) for key in DIAGNOSTIC_KEYS),
-                      '仅为本次文件观察窗口内的分类计数，未解密上传或读取响应正文。'
-                      '403 未知不等于地区限制或封号；零计数不证明账号安全，不建议清理安装标识。',
+    prefix = '历史日志分类计数（非当前故障）：' if observed else '日志观察未获验证；仅保留有效历史分类计数：'
+    scope = '观察范围存在裁限，未覆盖完整日志历史。' if source.get('limited') is True else '仅覆盖本次观察已检查的日志字节。'
+    legacy = '旧版来源未提供观察状态，当前服务状态仍未获验证。' if matches and source.get('state') is None else ''
+    return make_check('service_response_diagnostics', 'Claude 历史日志窗口：服务拒绝与网络错误分类',
+                      'WARN' if total or not observed else 'INFO',
+                      prefix + ' · '.join(DIAGNOSTIC_LABELS[key] + ' ' + str(counts[key]) for key in DIAGNOSTIC_KEYS),
+                      '这些是含启动时尾部记录的累计历史，不能判断当前请求仍在失败；同一行可命中不同分类，不能相加当作故障次数。'
+                      + scope + legacy + '未解密上传或读取响应正文。403 未知不等于地区限制或封号；零计数不证明账号安全。',
+                      '仅在客户端复现当前错误，并对照本次公开探测与连接观察核查；不清理日志、安装标识或 Cookie。',
                       severity='low')
 
 
@@ -1259,11 +1296,11 @@ def _check_clock_drift() -> Dict[str, Any]:
 
 
 def _check_dns_and_proxy_scutil() -> Dict[str, Any]:
-    _, dns_out, _ = run_cmd(["/usr/sbin/scutil", "--dns"], timeout=4)
-    _, proxy_out, _ = run_cmd(["/usr/sbin/scutil", "--proxy"], timeout=4)
+    dns_rc, dns_out, _ = run_cmd(["/usr/sbin/scutil", "--dns"], timeout=4)
+    proxy_rc, proxy_out, _ = run_cmd(["/usr/sbin/scutil", "--proxy"], timeout=4)
 
-    scoped_private_dns: List[str] = []
-    utun_dns: List[str] = []
+    scoped_private_dns = set()
+    utun_dns = set()
     cur_ns: List[str] = []
     cur_iface = ""
     cur_flags = ""
@@ -1273,11 +1310,18 @@ def _check_dns_and_proxy_scutil() -> Dict[str, Any]:
             return
         if "utun" in cur_iface:
             for ns in cur_ns:
-                utun_dns.append(f"{ns} ({cur_iface})")
+                try:
+                    utun_dns.add((ipaddress.ip_address(ns), cur_iface))
+                except ValueError:
+                    pass
         elif "Scoped" in cur_flags and cur_iface:
             for ns in cur_ns:
-                if ns.startswith(("192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.3")):
-                    scoped_private_dns.append(f"{ns} ({cur_iface})")
+                try:
+                    address = ipaddress.ip_address(ns)
+                    if address.is_private:
+                        scoped_private_dns.add((address, cur_iface))
+                except ValueError:
+                    pass
 
     for line in dns_out.splitlines():
         s = line.strip()
@@ -1294,14 +1338,17 @@ def _check_dns_and_proxy_scutil() -> Dict[str, Any]:
             cur_flags = s.split(":", 1)[1].strip()
     flush_block()
 
-    sys_proxies = []
+    sys_proxies = {}
     for line in proxy_out.splitlines():
-        if any(k in line for k in ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable"]):
-            sys_proxies.append(line.strip())
+        match = re.fullmatch(r"\s*(HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable)\s*:\s*([01])\s*", line)
+        if match:
+            sys_proxies[match.group(1)] = match.group(2) == "1"
 
     return {
-        "utun_dns": list(dict.fromkeys(utun_dns)),
-        "scoped_private_dns": list(dict.fromkeys(scoped_private_dns)),
+        "dns_readable": dns_rc == 0,
+        "proxy_readable": proxy_rc == 0,
+        "utun_dns_count": len(utun_dns),
+        "scoped_private_dns_count": len(scoped_private_dns),
         "sys_proxies": sys_proxies,
     }
 
@@ -1493,7 +1540,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             f_utun = None
         elif IS_MACOS:
             f_win_tun = None
-            f_utun = pool.submit(_check_utun_status)
+            f_utun = pool.submit(mac_platform.mac_check_tun_details, run_cmd)
             f_scutil = pool.submit(_check_dns_and_proxy_scutil)
             f_clash = pool.submit(audit_clash_proxy)
             f_os_sys = pool.submit(audit_macos_system, target_cfg)
@@ -1564,6 +1611,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
                 row["route"] = payment_routes[row["domain"]]
 
         win_tun_details: Optional[Dict[str, Any]] = None
+        mac_tun_details: Optional[Dict[str, Any]] = None
         if f_win_tun is not None:
             win_tun_details = f_win_tun.result()
             utun_up = bool(win_tun_details["tun_up"])
@@ -1571,11 +1619,18 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             default_routes = list(win_tun_details["default_routes"])
             global_v6 = list(win_tun_details["global_v6"])
         elif f_utun is not None:
-            utun_up, utun_ips, default_routes, global_v6 = f_utun.result()
+            if IS_MACOS:
+                mac_tun_details = f_utun.result()
+                utun_up = bool(mac_tun_details['tun_up'])
+                utun_ips = list(mac_tun_details['tun_ips'])
+                default_routes = list(mac_tun_details['default_routes'])
+                global_v6 = list(mac_tun_details['global_v6'])
+            else:
+                utun_up, utun_ips, default_routes, global_v6 = f_utun.result()
         else:
             utun_up, utun_ips, default_routes, global_v6 = False, [], [], []
 
-        scutil_info = f_scutil.result() if f_scutil is not None else {"scoped_private_dns": []}
+        scutil_info = f_scutil.result() if f_scutil is not None else {}
         cat_clash = f_clash.result() if f_clash is not None else {"title": "代理配置", "checks": []}
         cat_os_sys = f_os_sys.result()
         cat_residue = f_residue.result()
@@ -1764,8 +1819,8 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
     else:
         ip_checks.append(make_check("geoip_consistency", "11 大 GeoIP 数据库一致性", "FAIL", "全部查询失败", "无法核验 GeoIP。", severity="high"))
 
-    # Broadcast / Leased / Proxy / Datacenter / Fraud Score / ASN / WARP reputation check
-    rep_flags: List[str] = []
+    # Attribute proxy/hosting reports to their actual source. Allocation type,
+    # registration text, PTR and city-level variation are reference evidence.
     geofeed = whois_info.get("geofeed", "")
     org_names = whois_info.get("org_names") or []
     whois_countries = whois_info.get("countries") or []
@@ -1777,93 +1832,29 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         asn_str = ipinfo_res.get("org", "")
     elif ipapi_is_res.get("org"):
         asn_str = ipapi_is_res.get("org", "")
-
-    if cf_warp != "off":
-        rep_flags.append(f"经由 Cloudflare WARP 出口 (warp={cf_warp}，高度共享易触发风控)")
-    if "ipxo" in geofeed.lower():
-        rep_flags.append(f"IPXO 租赁广播段 (geofeed={geofeed})")
-    if any(re.match(r"^Company\s+[0-9A-Za-z]{10,}$", n) for n in org_names):
-        rep_flags.append(f"WHOIS 为隐私马甲实体 ({', '.join(org_names)})")
-    if any(c not in {"", target_cfg["code"]} for c in whois_countries):
-        rep_flags.append(f"WHOIS 注册国家含 {'/'.join(whois_countries)}")
     il_cc = str(ipleak_res.get("country_code") or "").upper()
     il_reg = str(ipleak_res.get("registered_country_code") or "").upper()
-    if il_cc and il_reg and il_cc != il_reg:
-        rep_flags.append(f"跨国广播段 (ipleak 使用地={il_cc}, 注册地={il_reg})")
-    if any(k in asn_str.upper() for k in HOSTING_ASN_KEYWORDS):
-        rep_flags.append(f"机房/云厂商/商用共享 ASN ({asn_str})")
-    if blackbox == "Y":
-        rep_flags.append("ipinfo blackbox 标记为代理/VPN")
-    if proxycheck.get("proxy") == "yes" or ipapi_res.get("proxy") or ip2loc_res.get("proxy") is True:
-        rep_flags.append(f"代理风险库标记 (proxycheck={proxycheck.get('proxy')}, type={proxycheck.get('type')})")
-    if ipapi_is_res.get("status") == "OK":
-        is_tags: List[str] = []
-        if ipapi_is_res.get("is_tor"):
-            is_tags.append("Tor出口")
-        if ipapi_is_res.get("is_abuser"):
-            is_tags.append("滥用记录(is_abuser)")
-        if ipapi_is_res.get("is_vpn"):
-            is_tags.append("VPN")
-        if ipapi_is_res.get("is_proxy"):
-            is_tags.append("Proxy")
-        if ipapi_is_res.get("is_datacenter") or ipapi_is_res.get("company_type") == "hosting":
-            is_tags.append(f"机房({ipapi_is_res.get('company_type') or 'datacenter'})")
-        if is_tags:
-            score_s = f", abuser_score={ipapi_is_res.get('abuser_score')}" if ipapi_is_res.get("abuser_score") else ""
-            rep_flags.append(f"ipapi.is 风险标记: {'/'.join(is_tags)}{score_s}")
-    pc_type = str(proxycheck.get("type", "")).strip()
-    if pc_type and pc_type.lower() not in {"residential", "wireless", "mobile"}:
-        rep_flags.append(f"IP 类型为 {pc_type}（非原生民用住宅宽带）")
-    tz_set = {str(r.get("timezone")).strip() for r in ok_dbs if r.get("timezone") and "/" in str(r.get("timezone"))}
-    if len(tz_set) > 1:
-        rep_flags.append(f"多库城市/时区不一致 ({', '.join(sorted(tz_set))})")
-    if not rdns:
-        rep_flags.append("无 PTR 反向解析 (rDNS)")
-    elif any(k in rdns.lower() for k in RDNS_HOSTING_KEYWORDS):
-        rep_flags.append(f"rDNS 含机房/VPS 命名特征 ({rdns})")
-
-    if not egress_ip:
-        ip_checks.append(
-            make_check(
-                "ip_reputation_signals",
-                "IP 广播租赁 / 机房 / 滥用评分 / 代理信誉检测",
-                "INFO",
-                "未获取到出口 IP，跳过信誉检测",
-                "请先确认网络与代理连通性。",
-            )
-        )
-    elif rep_flags:
-        is_tor_or_abuser = bool(ipapi_is_res.get("is_tor") or ipapi_is_res.get("is_abuser"))
-        is_hard_proxy = (
-            blackbox == "Y"
-            or proxycheck.get("proxy") == "yes"
-            or bool(ipapi_is_res.get("is_vpn"))
-            or bool(ipapi_is_res.get("is_proxy"))
-            or is_tor_or_abuser
-            or cf_warp != "off"
-        )
-        ip_checks.append(
-            make_check(
-                "ip_reputation_signals",
-                "IP 广播租赁 / 机房 / 滥用评分 / 代理信誉检测",
-                "FAIL" if is_hard_proxy else "WARN",
-                f"命中 {len(rep_flags)} 项风险特征",
-                "；".join(rep_flags) + "。此类 IP 虽常被标为“住宅 IP”，但极易在 Cloudflare / Stripe / Anthropic 风控模型中暴露广播租赁、机房或滥用属性。",
-                "如用于长期高敏感 Claude 账号，建议选用目标国本土宽带运营商（ISP 类型）静态独享 IP。",
-                severity="critical" if is_tor_or_abuser else ("high" if is_hard_proxy else "low"),
-            )
-        )
+    if egress_ip:
+        ip_checks.append(build_reputation_diagnostics(
+            proxycheck=proxycheck,
+            ipapi=_reputation_geoip_for_egress(ipapi_res, egress_ip),
+            ipapi_is=_reputation_geoip_for_egress(ipapi_is_res, egress_ip),
+            ip2location=_reputation_geoip_for_egress(ip2loc_res, egress_ip), blackbox=blackbox,
+            warp=cf_warp if primary_trace.get("ok") is True else None,
+            geoip_rows=[_reputation_geoip_for_egress(row, egress_ip) for row in geoip_matrix],
+            target_country=target_cfg["code"],
+            rdns_state="present" if rdns else "unknown",
+            rdns_hosting=any(k in rdns.lower() for k in RDNS_HOSTING_KEYWORDS),
+            leasing_signal="ipxo" in geofeed.lower(),
+            asn_hosting=any(k in asn_str.upper() for k in HOSTING_ASN_KEYWORDS),
+            registration_mismatch=bool(any(c not in {"", target_cfg["code"]} for c in whois_countries)
+                                       or il_cc and il_reg and il_cc != il_reg),
+            privacy_company_signal=any(isinstance(name, str) and re.match(r"^Company\s+[0-9A-Za-z]{10,}$", name)
+                                       for name in org_names)))
     else:
-        comp_t = ipapi_is_res.get("company_type") or "isp"
-        ip_checks.append(
-            make_check(
-                "ip_reputation_signals",
-                "IP 广播租赁 / 机房 / 滥用评分 / 代理信誉检测",
-                "PASS",
-                f"ASN={asn_str or '-'} | 类型={comp_t} | rDNS={rdns or '-'}",
-                "未命中 IPXO 广播租赁、数据中心、滥用评分、WARP 或高风险代理特征。",
-            )
-        )
+        ip_checks.append(make_check(
+            "ip_reputation_signals", "IP 网络类型与第三方信誉线索", "INFO",
+            "未获取到出口 IP，信誉未核验", "请先确认网络与代理连通性；未核验不代表已确认安全。"))
 
     # DNSBL & Mullvad Abuse Blacklist Check
     mullvad_bl = (mullvad_res.get("blacklisted") or {}) if isinstance(mullvad_res, dict) else {}
@@ -2083,44 +2074,8 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
     # Classify public responses without inferring region or bans from HTTP 403.
     leak_checks.append(edge_gate_check(edge_res))
 
-    # Proxy chain latency / multi-hop RTT audit
-    ok_latencies = [float(r["latency_ms"]) for r in domain_rows if r.get("ok") and r.get("latency_ms")]
-    if ok_latencies:
-        avg_ms = round(sum(ok_latencies) / len(ok_latencies), 1)
-        max_ms = round(max(ok_latencies), 1)
-        if avg_ms > 2500.0:
-            leak_checks.append(
-                make_check(
-                    "proxy_latency",
-                    "代理链路延迟与超时风险",
-                    "WARN",
-                    f"平均 {avg_ms} ms (峰值 {max_ms} ms)",
-                    "完整 HTTP 探测平均耗时超过 2500ms（包含 DNS、建连、TLS 与服务器响应，并非 RTT）；可能影响资源加载，不能据此断言存在多重中转。",
-                    "建议更换直连延迟更低、链路更稳定的节点。",
-                    severity="high",
-                )
-            )
-        elif avg_ms > 1200.0:
-            leak_checks.append(
-                make_check(
-                    "proxy_latency",
-                    "代理链路延迟与超时风险",
-                    "WARN",
-                    f"平均 {avg_ms} ms (峰值 {max_ms} ms)",
-                    "代理链路延迟偏高（1200~2500ms），加载支付或验证资源可能偶尔卡顿。",
-                    severity="low",
-                )
-            )
-        else:
-            leak_checks.append(
-                make_check(
-                    "proxy_latency",
-                    "代理链路延迟与超时风险",
-                    "PASS",
-                    f"平均 {avg_ms} ms (峰值 {max_ms} ms)",
-                    "节点响应速度良好。",
-                )
-            )
+    # Existing complete-HTTP timings; do not infer RTT or proxy-hop count.
+    leak_checks.append(proxy_latency_check(domain_rows))
 
     tp_only = tp_results[1:]
     crit_fail = [r for r in tp_only if not r["ok"] and r.get("category") == "critical"]
@@ -2419,38 +2374,19 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             )
     else:
         non_utun_defaults = [r for r in default_routes if "utun" not in r]
-        if not utun_up:
-            leak_checks.append(
-                make_check(
-                    "killswitch_routes",
-                    "TUN 隧道与断流保护 (Kill-Switch) 风险",
-                    "FAIL",
-                    f"未检测到 utun 默认路由；路由={default_routes}",
-                    "当前流量未走虚拟网卡 TUN 接管，极易在未挂代理环境变量的客户端中直连。",
-                    "请在 Clash 中开启 Enhanced Mode / TUN 模式。",
-                )
-            )
-        elif non_utun_defaults or scutil_info.get("scoped_private_dns"):
-            leak_checks.append(
-                make_check(
-                    "killswitch_routes",
-                    "TUN 隧道与断流保护 (Kill-Switch) 风险",
-                    "WARN",
-                    f"TUN 活跃 ({', '.join(utun_ips)})，但底层网卡仍有默认路由/私网 DNS",
-                    f"存在物理网卡备用路由 {non_utun_defaults} 及 Scoped DNS {scutil_info.get('scoped_private_dns')}。它们与 macOS TUN 并存属于常见配置，不能据此断言正在泄漏；隧道断开后的系统级阻断尚未验证。进程保护与系统防火墙阻断是不同机制。",
-                    "保持后台进程保护开启；如需系统级断隧道阻断，请核验代理客户端的断网保护能力。",
-                )
-            )
-        else:
-            leak_checks.append(
-                make_check(
-                    "killswitch_routes",
-                    "TUN 隧道与断流保护 (Kill-Switch) 风险",
-                    "PASS",
-                    f"TUN 接管中 ({', '.join(utun_ips)})",
-                    "默认路由与 DNS 均由 TUN 接管。",
-                )
-            )
+        dns_count = (scutil_info.get("scoped_private_dns_count")
+                     if scutil_info.get("dns_readable") is True else None)
+        route_count = len(non_utun_defaults)
+        tun_signal = utun_up
+        if IS_MACOS:
+            details = mac_tun_details or {}
+            if details.get('tun_readable') is not True:
+                tun_signal = None
+            if details.get('routes_readable') is not True:
+                route_count = None
+        leak_checks.append(mac_killswitch_check(
+            tun_up=tun_signal, non_tun_default_count=route_count,
+            scoped_private_dns_count=dns_count))
 
     claude_file_inventory = cat_residue.pop("inventory", []) if isinstance(cat_residue, dict) else []
 
@@ -2968,7 +2904,7 @@ _load_pulse_history()
 # HTTP Server (Strictly Read-Only Detection & Scoring)
 # ---------------------------------------------------------------------------
 class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "RegionGuard/3.5.0"
+    server_version = "RegionGuard/3.5.1"
 
     def log_message(self, format: str, *args: Any) -> None:
         return

@@ -278,3 +278,22 @@ REGIONGUARD_BUILD_ARCH=universal2 ./build-macos-app.sh
 目的路由核验是 unscoped 最长前缀的配置证据，不是逐包实际出接口证明。SDK 的公开进程 socket 快照未可靠提供通用 socket 绑定接口，不猜测 IPv6 专用字段的意义，也不对其他进程调用 getsockopt。仍可能读不到完全落在采样间隔内或已结束的连接，未连接 UDP 的实际逐次目标、上传正文、未列来源、其他目录副本、独立 CLI 和服务端地区/账号决定不在完整覆盖承诺内；不保证首包前阻断或零泄漏。
 
 证据：`build/native-connections-smoke.json`、`build/connection-protection-smoke.json`、当前 `build/artifact-watch-smoke.json`、`build/connections-guard-upgrade.json`、`build/connections-guard-live-check.json`、`dist/package-smoke-result.json`。当前操作与范围见 [保护说明](PROTECTION.md)，无解密边界见 [只读观察说明](TELEMETRY_FILTER.md)。
+
+## 3.5.1 警告证据归属与日志计数修正
+
+2026-11-28 实测后端为 0 FAIL、6 WARN。本轮按证据修复诊断，不通过修改网络、电源、第三方文件或清理日志消除提示。
+
+- IP 代理、托管与网络类型按固定来源分别归属。当前 ip-api 肯定代理、proxycheck 否定且类型 Business、部分来源未知，仍保留 WARN。Business、同国时区差异、注册地与 PTR 启发式仅作参考，不据此推断机房、租赁、滥用或服务方已封禁。严格布尔不把字符串或缺失字段当肯定/否定；异出口结果不能投票。字段含义见 [proxycheck 官方说明](https://proxycheck.io/api/) 与 [ip-api 独立 proxy/hosting 定义](https://ip-api.com/docs/api:json)。
+- 服务诊断与七类日志计数明确为历史观察窗口，不表示当前请求仍在失败；缺失、未知、陈旧和范围受限分别说明。按复核后的文件身份迁移轮转 offset、对同 inode 硬链接去重；不同文件仍独立计数。完整 JSON EOF 的七类/九类计数不再漏记，随后空白或换行不重计；等长改写仍复核 prefix/overlap，明确 CN 字段不漏判。
+- `bad_device_id` 归设备错误 WARN，只有明确封禁码计入 banned；共享解析、文件观察与 Windows 日志消费者同步，保留原封禁 FAIL。
+- 完整 HTTP 耗时不再归因 RTT、代理节点或中转层数；保留原 1200/2500ms 阈值。失败/未知样本不把快速子集报通过。macOS 断流提示仅输出路由/DNS 计数，不以现有路由推断系统级阻断已验证；失败、空或陌生 collector 输出保留未知。电源项缺字段不报已关闭，合法开启项继续 WARN。界面将一般警告汇总为“待复核”，不把性能与历史提示统称泄漏。
+
+### 3.5.1 门禁与实际运行
+
+- 隔离状态目录的 Python 3.12 **561 项全部通过**；Python 3.9 同样运行 561 项，559 项通过、2 项可选历史加密夹具按预期跳过。新增 `tests/run_unit_tests.py` 在应用导入前隔离运行数据；修复旧测试对本机 100ms 偏好的隐含依赖，明确验证非默认周期的传递。
+- **7 组 CJS**、Python/JS 检查、真实 AppKit、原网络/文件/原生连接/自有子进程保护冒烟通过。新增 86 项回归覆盖来源分歧、布尔与同出口约束、未知、脱敏、日志轮转与 EOF、macOS/Windows 分类契约。
+- 3.5.1 build 13 为本机 **x86_64 / Ad-hoc 签名、未公证**；独立 staging 构建、签名、DMG SHA-256 及只读镜像 **19 项验收全部通过**。原应用在门禁期间继续运行；安装前确认两个受检组进程均为 0，没有为测试启停真实 Claude。
+- 已更新并运行 `dist/RegionGuard.app`，US / 公网 15 秒 / 本地 **50ms** / 连接 500ms，原偏好逐字节保留。后台 safe、真实终止指令 0。真实 Chromium 页面确认 **0 FAIL、6 WARN**，来源分歧与历史窗口标签正确，路由/DNS 仅计数，后台连接样本继续增加。
+- 六项仍为第三方代理标记分歧、实际 HTTP 耗时、系统级断隧道阻断未验证、服务历史记录、电源唤醒开启、遥测历史日志。未知与真实环境状态不伪报通过；本轮不改变代理、系统电源或已有证书信任。Windows 与独立 Apple Silicon 仍未作真机验收。
+
+机器证据保留在私有、未提交的 `build/warning-audit/`；旧版备份为 `build/regionguard-before-3.5.1-20261128-b9kg320u/`。公开验收记录不含用户 IP、DNS 地址、账号/设备标识或日志正文。

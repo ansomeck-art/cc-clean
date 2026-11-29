@@ -123,14 +123,15 @@ class MonitorTests(unittest.TestCase):
         protection = Mock()
         protection.status.return_value = {"enabled": True, "running": True}
         controller = server.MonitorController(protection=protection)
-        with patch.object(server, 'run_pulse', return_value={}):
+        with patch.object(server, 'run_pulse', return_value={}), \
+             patch.object(server, 'get_prefs', return_value={**server.PREFS_DEFAULTS, 'local_interval_ms': 250}):
             controller.start('US', 15)
             controller.configure('JP', 60)
             controller.on_wake()
             self.assertIsNotNone(controller.status()['protection'])
             controller.stop()
-        protection.start.assert_called_once_with('US', server.PREFS_DEFAULTS['protection_enabled'], 100, 15)
-        protection.configure.assert_called_with('JP', server.PREFS_DEFAULTS['protection_enabled'], 100, 60)
+        protection.start.assert_called_once_with('US', server.PREFS_DEFAULTS['protection_enabled'], 250, 15)
+        protection.configure.assert_called_with('JP', server.PREFS_DEFAULTS['protection_enabled'], 250, 60)
         protection.on_wake.assert_called_once()
         protection.stop.assert_called_once()
 

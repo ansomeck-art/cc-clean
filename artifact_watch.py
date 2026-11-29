@@ -390,6 +390,10 @@ class ClaudeArtifactWatch(ClaudeTelemetryWatch):
     def _log_name(name):
         return bool(name.endswith(".log") or re.search(r"\.log\.[1-9][0-9]{0,2}$", name))
 
+    @staticmethod
+    def _log_identity(info):
+        return (info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", getattr(info, "st_birthtime", None)))
+
     def _log_file(self, path, runtime, generation, watches):
         before = self._open_watched(path, watches)
         after = None
@@ -397,25 +401,22 @@ class ClaudeArtifactWatch(ClaudeTelemetryWatch):
             if before.state != "file":
                 return _result("unknown", [_UNKNOWN]), None, False, 0
             size = before.info.st_size
-            previous = runtime.get("entry")
-            identity = (before.info.st_dev, before.info.st_ino)
+            identity = self._log_identity(before.info)
+            previous = runtime.get("seen", {}).get(identity) or runtime.get("entry")
+            if previous is None or previous["identity"] != identity:
+                previous = runtime.get("previous_by_identity", {}).get(identity)
             if previous is not None and before.signature == previous["signature"] and previous["offset"] >= size:
                 after = self._probe(path)
                 if after.state == "file" and before.signature == after.signature:
                     return dict(previous["result"]), previous, False, size
-            continuing = (previous is not None and identity == previous["identity"] and size >= previous["size"]
-                          and (size > previous["size"] or before.signature == previous["signature"]))
+            continuing = previous is not None and identity == previous["identity"] and size >= previous["size"]
             small = size <= MAX_LOG_BYTES
             large_recheck = not small and previous is not None and before.signature != previous["signature"]
             if large_recheck:
                 continuing = False  # first verify the changed tail's overlap
             offset = previous["offset"] if continuing else max(0, size - MAX_LOG_BYTES)
             carry = previous["carry"] if continuing else b""
-            count = min(MAX_LOG_BYTES, max(0, size - offset))
             limited = bool((previous or {}).get("limited")) or offset > 0 or size - offset > MAX_LOG_BYTES
-            if count == 0 and continuing:
-                result = dict(previous["result"])
-                return result, previous, False, size
             self._pending(generation, "claude_logs")
             boundary = not continuing and offset > 0
             read_offset = 0 if small else offset - 1 if boundary else offset
@@ -425,7 +426,7 @@ class ClaudeArtifactWatch(ClaudeTelemetryWatch):
             if not isinstance(raw, bytes) or len(raw) != read_count:
                 return _result("unknown", [_UNKNOWN], limited=True), None, False, size
             after = self._probe(path)
-            if (after.state != "file" or (after.info.st_dev, after.info.st_ino) != identity
+            if (after.state != "file" or self._log_identity(after.info) != identity
                     or after.info.st_size < size or before.signature[2] != after.signature[2]
                     or before.info.st_mode != after.info.st_mode or before.info.st_uid != after.info.st_uid
                     or (after.info.st_size == size and before.signature != after.signature)):
@@ -462,6 +463,10 @@ class ClaudeArtifactWatch(ClaudeTelemetryWatch):
                 if continuing:
                     raw = window_bytes[previous["offset"] - window_start:]
                     carry = previous["carry"]
+            if continuing and not raw and next_offset == previous["offset"]:
+                entry = dict(previous, signature=after.signature, size=after.info.st_size,
+                             prefix_digest=prefix_digest, window_start=window_start, window_bytes=window_bytes)
+                return dict(previous["result"]), entry, False, after.info.st_size
             if not small and not continuing and boundary:
                 # Read the preceding byte within the same 512KiB budget. If it is
                 # LF, the first record is complete and must not be discarded. The
@@ -473,11 +478,11 @@ class ClaudeArtifactWatch(ClaudeTelemetryWatch):
                 if previous.get("window_start", 0) + len(old_window) == read_offset:
                     window_bytes = (old_window + window_bytes)[-MAX_LOG_BYTES:]
                     window_start = next_offset - len(window_bytes)
-            if continuing and previous.get("tail_classified") and (not raw or raw.startswith(b"\n")):
+            if continuing and previous.get("tail_classified") and b"\n" in raw and not raw.partition(b"\n")[0].strip():
                 # A complete JSON tail was already inspected before its LF arrived.
                 # Completing that same record must not create a second risk latch.
                 carry = b""
-                raw = raw[1:] if raw.startswith(b"\n") else raw
+                raw = raw.partition(b"\n")[2]
             block = carry + raw
             end = block.rfind(b"\n")
             complete, tail = (block[:end + 1], block[end + 1:]) if end >= 0 else (b"", block)
@@ -499,8 +504,21 @@ class ClaudeArtifactWatch(ClaudeTelemetryWatch):
             tail_classified = False
             if not oversize_line and tail.strip().startswith(b"{"):
                 if tail.rstrip().endswith(b"}"):
-                    tail_result = _policy_result(artifact_policy.inspect_log_chunk(tail))
-                    tail_classified = tail_result["state"] in ("risk", "observed")
+                    classified_tail = artifact_policy.inspect_log_chunk(tail)
+                    tail_result = _policy_result(classified_tail)
+                    tail_diagnostics = inspect_log_diagnostics(tail)
+                    tail_classified = tail_result["state"] in ("risk", "observed") or tail_diagnostics["state"] == "observed"
+                    already_counted = (continuing and previous.get("tail_classified")
+                                       and tail.startswith(previous["carry"])
+                                       and not tail[len(previous["carry"]):].strip())
+                    if tail_classified and not already_counted:
+                        values = classified_tail.get("counters", {})
+                        result["counters"] = {key: result.get("counters", {}).get(key, 0) +
+                                              (value if type(value := values.get(key, 0)) is int and value >= 0 else 0)
+                                              for key in COUNTER_KEYS}
+                        result["diagnostics"] = {key: result.get("diagnostics", {}).get(key, 0) + tail_diagnostics["diagnostics"][key]
+                                                 for key in DIAGNOSTIC_KEYS}
+                        limited |= tail_diagnostics["limited"]
                     state, codes, fields = self._aggregate([result, tail_result], metadata=False)
                     result.update(state="observed" if state == "safe" else state,
                                   reason_codes=codes, field_types=fields)
@@ -540,8 +558,16 @@ class ClaudeArtifactWatch(ClaudeTelemetryWatch):
             counters = dict.fromkeys(COUNTER_KEYS, 0)
             diagnostics = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
             current = {}
+            previous_by_identity = {}
+            for entry in runtime["logs"].values():
+                old = previous_by_identity.get(entry["identity"])
+                if old is None or entry["offset"] >= old["offset"]:
+                    previous_by_identity[entry["identity"]] = entry
+            seen = {}
             for name in names:
-                item_runtime = dict(entry=runtime["logs"].get(name))
+                # Reuse only entries matching the identity of the descriptor that
+                # _log_file opens and revalidates; names and symlinks are not joins.
+                item_runtime = dict(entry=runtime["logs"].get(name), previous_by_identity=previous_by_identity, seen=seen)
                 result, entry, parsed, size = self._log_file(self._logs / name, item_runtime, generation, watches)
                 results.append(result)
                 total += size
@@ -549,6 +575,7 @@ class ClaudeArtifactWatch(ClaudeTelemetryWatch):
                 reads += int(parsed)
                 if entry is not None:
                     current[name] = entry
+                    seen[entry["identity"]] = entry
                     signatures.append((name, entry["signature"], entry["offset"]))
                 if parsed:
                     for key in COUNTER_KEYS:

@@ -2121,7 +2121,7 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
         # Logs (including v6.x EventLogging batch rejection, login eviction & bad_device_id)
         log_dir = os.path.join(cdir, "logs")
         if os.path.isdir(log_dir):
-            rb_cnt = ban_cnt = stripe_cnt = net_cnt = evict_cnt = tele_err_cnt = 0
+            rb_cnt = ban_cnt = stripe_cnt = net_cnt = evict_cnt = tele_err_cnt = device_cnt = 0
             lfiles = [fn for fn in os.listdir(log_dir) if fn.endswith(".log") and os.path.isfile(os.path.join(log_dir, fn))]
             for fn in lfiles:
                 try:
@@ -2130,12 +2130,13 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
                     ban_cnt += counts["banned"]
                     evict_cnt += counts["evicted"]
                     tele_err_cnt += counts["telemetry"]
+                    device_cnt += counts["device"]
                     stripe_cnt += counts["stripe"]
                     net_cnt += counts["network"]
                 except Exception:
                     pass
             l_obs = (
-                f"{r_label}: {len(lfiles)}日志(region_blocked={rb_cnt}, banned/bad_did={ban_cnt}, "
+                f"{r_label}: {len(lfiles)}日志(region_blocked={rb_cnt}, 明确封禁={ban_cnt}, 设备错误={device_cnt}, "
                 f"踢号={evict_cnt}, 遥测拒签={tele_err_cnt}, Stripe失败={stripe_cnt}, 断流={net_cnt})"
             )
             log_notes.append(l_obs)

@@ -1171,8 +1171,8 @@
       $("verdictDesc").textContent = `无真实 IP 泄漏红线，但有 ${counts.FAIL} 项 FAIL 与 ${counts.WARN} 项 WARN（如目标国家不匹配或接口不通）。`;
     } else if (score < 85 || highWarn > 0) {
       ring.style.stroke = "var(--warn)";
-      $("verdictTitle").textContent = "存在潜在泄露风险";
-      $("verdictDesc").textContent = `有 ${counts.WARN} 项警告建议优化（如未重启刷新时区、DNS 或断流保护）。`;
+      $("verdictTitle").textContent = "存在待复核的警告";
+      $("verdictDesc").textContent = `有 ${counts.WARN} 项警告，请查看各项证据，区分性能问题、历史记录和未验证的保护能力。`;
     } else {
       ring.style.stroke = "var(--pass)";
       $("verdictTitle").textContent = "环境一致性良好";

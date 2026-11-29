@@ -158,6 +158,81 @@ class ArtifactWatchTests(unittest.TestCase):
         self.assertEqual(self.source(view, 'claude_logs')['diagnostics']['permission_denied'], 1)
         self.assertFalse(view['risk_source_ids'])
 
+    def test_log_rename_keeps_offset_but_new_inode_still_counts(self):
+        self.write('sentry/scope_v3.json', scope())
+        raw = b'permission_error bad_device_id\n'
+        path = self.write('main.log', raw=raw, log=True)
+        watcher = self.watcher()
+        self.wait(watcher, 'safe', lambda view: self.source(view, 'claude_logs')['diagnostics']['permission_denied'] == 1)
+        old_inode = path.stat().st_ino
+        rotated = path.with_name('main.log.1')
+        path.rename(rotated)
+        view = self.wait(watcher, 'safe', lambda current: self.source(current, 'claude_logs')['change_count'] >= 1)
+        item = self.source(view, 'claude_logs')
+        self.assertEqual(item['diagnostics']['permission_denied'], 1)
+        self.assertEqual(item['counters']['device'], 1)
+        self.assertEqual(item['counters']['banned'], 0)
+        self.write('main.log', raw=raw, log=True)
+        self.assertNotEqual(path.stat().st_ino, old_inode)
+        view = self.wait(watcher, 'safe', lambda current: self.source(current, 'claude_logs')['diagnostics']['permission_denied'] == 2)
+        self.assertEqual(self.source(view, 'claude_logs')['counters']['device'], 2)
+        self.assertEqual(self.source(view, 'claude_logs')['file_count'], 2)
+
+    def test_log_hardlink_is_one_file_and_symlink_never_supplies_counts(self):
+        self.write('sentry/scope_v3.json', scope())
+        path = self.write('main.log', raw=b'permission_error bad_device_id\n', log=True)
+        try:
+            os.link(path, path.with_name('main.log.1'))
+        except OSError:
+            self.skipTest('fixture hardlinks unavailable')
+        watcher = self.watcher()
+        view = self.wait(watcher, 'safe', lambda current: self.source(current, 'claude_logs')['file_count'] == 2)
+        self.assertEqual(self.source(view, 'claude_logs')['diagnostics']['permission_denied'], 1)
+        self.assertEqual(self.source(view, 'claude_logs')['counters']['device'], 1)
+        private = self.home / 'private-fixture'
+        private.write_bytes(b'permission_error PRIVATE-FIXTURE\n')
+        path.with_name('main.log.2').symlink_to(private)
+        view = self.wait(watcher, 'unknown')
+        self.assertEqual(self.source(view, 'claude_logs')['diagnostics']['permission_denied'], 1)
+        self.assertNotIn('PRIVATE-FIXTURE', json.dumps(view))
+
+    def test_complete_json_eof_counts_once_across_whitespace_and_newline(self):
+        self.write('sentry/scope_v3.json', scope())
+        path = self.write('main.log', {'error': {'type': 'permission_error'}, 'message': 'bad_device_id'}, log=True)
+        watcher = self.watcher()
+        view = self.wait(watcher, 'safe', lambda current: self.source(current, 'claude_logs')['diagnostics']['permission_denied'] == 1)
+        self.assertEqual(self.source(view, 'claude_logs')['counters']['device'], 1)
+        for index, raw in enumerate((b' \t', b'\r\n', b'{"error":{"code":"ERR_TIMED_OUT"}}', b'\n'), 2):
+            with path.open('ab') as handle:
+                handle.write(raw)
+            view = self.wait(watcher, 'safe', lambda current: self.source(current, 'claude_logs')['files_checked'] >= index)
+            item = self.source(view, 'claude_logs')
+            self.assertEqual(item['diagnostics']['permission_denied'], 1)
+            self.assertEqual(item['counters']['device'], 1)
+        self.assertEqual(item['diagnostics']['network_timeout'], 1)
+
+    def test_valid_json_eof_diagnostics_survive_unknown_metadata(self):
+        self.write('sentry/scope_v3.json', scope())
+        path = self.write('main.log', {'environment': {'country': None}, 'error': {'type': 'permission_error'}}, log=True)
+        watcher = self.watcher()
+        view = self.wait(watcher, 'unknown', lambda current: self.source(current, 'claude_logs')['diagnostics']['permission_denied'] == 1)
+        with path.open('ab') as handle:
+            handle.write(b'\n')
+        view = self.wait(watcher, None, lambda current: self.source(current, 'claude_logs')['files_checked'] >= 2)
+        self.assertEqual(self.source(view, 'claude_logs')['diagnostics']['permission_denied'], 1)
+
+    def test_equal_size_same_inode_rewrite_still_checks_cn_metadata(self):
+        self.write('sentry/scope_v3.json', scope())
+        raw = b'{"environment":{"country":"US"}}\n'
+        path = self.write('main.log', raw=raw, log=True)
+        watcher = self.watcher()
+        self.wait(watcher, 'safe')
+        inode = path.stat().st_ino
+        path.write_bytes(raw.replace(b'"US"', b'"CN"'))
+        self.assertEqual(path.stat().st_ino, inode)
+        view = self.wait(watcher, 'risk')
+        self.assertEqual(view['risk_source_ids'], ['claude_logs'])
+
     def test_explicit_cn_has_priority_over_another_unknown_source(self):
         self.write("sentry/scope_v3.json", {})
         self.write("config.json", {"country": "CN"})

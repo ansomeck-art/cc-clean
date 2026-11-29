@@ -29,11 +29,11 @@ esac
 
 # No packaging begins until all unit and syntax gates succeed.
 "$PY_BUILD" build-telemetry-filter.py
-"$PY_BUILD" -m unittest discover -s tests -p 'test_*.py' -v
+"$PY_BUILD" tests/run_unit_tests.py
 for test_file in tests/test_*.cjs; do
   node "$test_file"
 done
-"$PY_BUILD" -m py_compile server.py mac_platform.py win_platform.py tray_app.py audit_common.py protection.py mac_guard.py proxy_runtime.py readonly_telemetry.py telemetry_watch.py artifact_watch.py artifact_policy.py service_diagnostics.py client_version.py traffic_evidence.py traffic_watch.py native_connections.py connection_routes.py
+"$PY_BUILD" -m py_compile server.py mac_platform.py win_platform.py tray_app.py audit_common.py protection.py mac_guard.py proxy_runtime.py readonly_telemetry.py telemetry_watch.py artifact_watch.py artifact_policy.py service_diagnostics.py client_version.py traffic_evidence.py traffic_watch.py native_connections.py connection_routes.py scan_diagnostics.py reputation_diagnostics.py
 node --check static/app.js
 node --check telemetry_filter/policy-bundle.js
 if [ "${REGIONGUARD_SKIP_UI_SMOKE:-0}" != "1" ]; then

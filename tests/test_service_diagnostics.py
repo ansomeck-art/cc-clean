@@ -198,7 +198,8 @@ class LogDiagnosticsTests(unittest.TestCase):
         import artifact_policy
         result = artifact_policy.inspect_log_chunk(b"bad_device_id\nregion_unavailable\n")
         self.assertEqual(tuple(result["counters"]), ("region", "banned", "evicted", "telemetry", "device", "stripe", "network"))
-        self.assertEqual(result["counters"]["banned"], 1)
+        self.assertEqual(result["counters"]["banned"], 0)
+        self.assertEqual(result["counters"]["device"], 1)
 
     def test_diagnostic_outputs_never_contain_log_lines(self):
         raw = b"account_banned account=secret-fixture-account token=secret-fixture-token\n"

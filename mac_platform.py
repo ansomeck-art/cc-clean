@@ -1,5 +1,6 @@
 """Read-only macOS observations. External commands are dependency-injected."""
 import re
+from scan_diagnostics import power_wake_check
 
 
 def check_ipv6_disabled(run_cmd_fn):
@@ -138,6 +139,11 @@ def mac_check_tun_details(run_cmd_fn):
     if_rc, iftext, _ = run_cmd_fn(["/sbin/ifconfig"], timeout=4)
     nwi_rc, nwi, _ = run_cmd_fn(["/usr/sbin/scutil", "--nwi"], timeout=4)
     route_rc, routes, _ = run_cmd_fn(["/usr/sbin/netstat", "-rn"], timeout=4)
+    # A failed command may have partial stdout.  Do not turn it into either
+    # positive evidence or an apparently complete empty/negative snapshot.
+    iftext = iftext if if_rc == 0 and isinstance(iftext, str) else ""
+    nwi = nwi if nwi_rc == 0 and isinstance(nwi, str) else ""
+    routes = routes if route_rc == 0 and isinstance(routes, str) else ""
     primaries, family = {}, ""
     for line in nwi.splitlines():
         section = re.match(r"\s*(IPv[46]) network interface information", line)
@@ -146,11 +152,14 @@ def mac_check_tun_details(run_cmd_fn):
         interface = re.match(r"\s*([a-z]+\d+)\s*:\s*flags", line)
         if family and interface:
             primaries.setdefault(family, interface.group(1))
+    preferred_route_readable = bool(nwi_rc == 0 and primaries)
     utuns, bridges, global_v6, cn_v6 = [], [], [], []
+    interface_count = 0
     iface, active = "", False
     for line in iftext.splitlines():
         match = re.match(r"^([a-zA-Z0-9]+):.*flags=.*<([^>]*)>", line)
         if match:
+            interface_count += 1
             iface = match.group(1)
             active = "UP" in match.group(2).split(",")
             if iface.startswith("utun") and active:
@@ -171,17 +180,31 @@ def mac_check_tun_details(run_cmd_fn):
                         cn_v6.append(masked)
             except ValueError:
                 pass
+    interfaces_readable = bool(if_rc == 0 and interface_count)
     defaults = []
+    route_format_known = False
+    broad_route_unknown = False
     for line in routes.splitlines():
         cols = line.split()
+        if cols and cols[0] == "Destination" and "Gateway" in cols and "Netif" in cols:
+            route_format_known = True
         if cols and cols[0] in {"default", "::/0", "0/1", "128.0/1", "0.0.0.0/1", "128.0.0.0/1"}:
             interfaces = [c for c in cols[2:] if re.fullmatch(r"(?:en|utun|bridge|vmnet)\d+", c)]
             if interfaces:
+                route_format_known = True
                 defaults.append(cols[0] + " -> " + interfaces[0])
+            else:
+                broad_route_unknown = True
+    routes_readable = bool(route_rc == 0 and route_format_known and not broad_route_unknown)
     routed = any("utun" in line for line in defaults)
     physical_primary = any(not iface.startswith("utun") for iface in primaries.values())
     tun_up = bool(utuns and (routed or any(i.startswith("utun") for i in primaries.values())))
-    if if_rc or nwi_rc or not primaries:
+    # A positive active-interface + routing observation survives failure of
+    # the other routing source.  A negative result requires all three reads;
+    # existing bool/tuple callers remain compatible and new callers can use
+    # tun_up if tun_readable else None.
+    tun_readable = bool(tun_up or (interfaces_readable and preferred_route_readable and routes_readable))
+    if not (interfaces_readable and preferred_route_readable and routes_readable):
         priority_status = "WARN"
     elif utuns and physical_primary:
         priority_status = "WARN"  # scoped/split-route VPNs require corroboration, never claim a proven leak
@@ -191,15 +214,17 @@ def mac_check_tun_details(run_cmd_fn):
                     " | ".join(f"{f}={i}" for f, i in primaries.items()) or "未知",
                     "utun 存在不等于默认流量已接管；scutil --nwi 需与默认/分裂路由一起复核。",
                     "high" if priority_status != "PASS" else "low")]
-    checks.append(check("mac_physical_ipv6", "物理网卡公网 IPv6（脱敏）", "FAIL" if cn_v6 else ("WARN" if global_v6 else ("INFO" if if_rc else "PASS")),
-                        " | ".join(global_v6) or ("未知" if if_rc else "未发现"),
+    checks.append(check("mac_physical_ipv6", "物理网卡公网 IPv6（脱敏）", "FAIL" if cn_v6 else ("WARN" if global_v6 else ("PASS" if interfaces_readable else "INFO")),
+                        " | ".join(global_v6) or ("未发现" if interfaces_readable else "未知"),
                         "国内运营商公网前缀表示路由器下发了原生 IPv6；TUN 未严格接管或网卡未关闭 IPv6 时，Happy Eyeballs 与唤醒重连存在泄漏风险。",
                         "critical" if cn_v6 else "low"))
     if bridges:
         checks.append(check("mac_vm_bridge", "Cowork / 虚拟机桥接接口", "INFO", " / ".join(bridges),
                             "VM 启动失败可能记录 lam_vm_startup_failed 与 vpn_active；请保留严格路由并自行审阅 VM 兼容性。"))
     return dict(tun_up=tun_up, tun_ips=utuns, default_routes=defaults, global_v6=global_v6,
-                primary_interfaces=primaries, checks=checks)
+                primary_interfaces=primaries, checks=checks, tun_readable=tun_readable,
+                interfaces_readable=interfaces_readable, routes_readable=routes_readable,
+                preferred_route_readable=preferred_route_readable)
 
 
 def mac_sys_proxy(run_cmd_fn, utun_up=False):
@@ -371,8 +396,7 @@ def mac_audit_system(target_cfg, run_cmd_fn, home=None):
     except OSError:
         checks.append(check("hosts_overrides", "hosts 关键域名覆盖", "INFO", "未知"))
     rc, power, _ = run_cmd_fn(["/usr/bin/pmset", "-g", "custom"], timeout=3)
-    power_risk = bool(re.search(r"(?:powernap|tcpkeepalive|womp)\s+1\b", power))
-    checks.append(check("power_wake", "Power Nap / 网络唤醒", "INFO" if rc else ("WARN" if power_risk else "PASS"), "未知" if rc else ("网络唤醒相关功能开启" if power_risk else "未发现开启项"), "唤醒补测只观察连接变化，不修改电源策略。"))
+    checks.append(power_wake_check(power, readable=rc == 0))
     checks.append(check_ipv6_disabled(run_cmd_fn))
     tun = mac_check_tun_details(run_cmd_fn)
     checks.extend(tun["checks"])
@@ -692,8 +716,11 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
         log_unknown = True
     status = "FAIL" if any(counts[key] for key in ("region", "banned", "evicted")) else ("WARN" if any(counts.values()) or log_unknown else "INFO")
     observed = f"日志={log_count}; " + "; ".join(f"{key}={value}" for key, value in counts.items()) + ("; 部分不可读" if log_unknown else "")
-    checks.append(check("claude_logs", "Claude v6 日志特征计数", status, observed, "每文件最多尾部 4MB；逐行互斥计数，不展示日志正文。"))
-    inv("运行日志", "~/Library/Logs/Claude/*.log", "地区、遥测丢失与设备密钥异常统计", observed, status)
+    log_check = check("claude_logs", "Claude v6 历史日志窗口分类计数", status, observed,
+                      "每文件最多尾部 4MB 的历史记录；逐行互斥分类，不展示日志正文。历史遥测、设备或网络记录不表示当前仍在失败；部分不可读时该范围未获验证，零计数也不证明当前安全。")
+    log_check["fix_advice"] = "仅在客户端复现当前错误，再对照本次公开探测和连接观察核查；不清理日志、安装标识或 Cookie。"
+    checks.append(log_check)
+    inv("运行日志", "~/Library/Logs/Claude/*.log", "历史日志窗口分类计数；不代表当前连接状态", observed, status)
     # Known third-party paths: existence only, no credential databases or broad TCC enumeration.
     for name in ("Cookies", "Network/Cookies", "Local Storage", "IndexedDB", "DIPS", "Cache", "config.json", "claude_desktop_config.json"):
         try:

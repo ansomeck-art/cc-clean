@@ -4,10 +4,10 @@ import os
 MAX_LOG_BYTES = 4 * 1024 * 1024
 LOG_MARKERS = (
     ("region", ("region_blocked", "isn't available in your region", "app-unavailable-in-region")),
-    ("banned", ("account_banned", "bad_device_id")),
+    ("banned", ("account_banned",)),
     ("evicted", ("Claude-Login-Ended-By", "login_limit_reached")),
     ("telemetry", ("[EventLogging] Batch flush FAILED", "desktop_telemetry_upload_lost", "[EventLogging] POST threw")),
-    ("device", ("[device-registry]",)),
+    ("device", ("bad_device_id", "[device-registry]")),
     ("stripe", ("Failed to load Stripe.js",)),
     ("network", ("ERR_NETWORK_CHANGED",)),
 )
