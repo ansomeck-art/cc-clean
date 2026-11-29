@@ -19,6 +19,7 @@
             <span id="platformBadge" class="badge info">平台识别中...</span>
           </div>
           <p id="appSubtitle" class="subtitle">本机直采 11 大 GeoIP / WHOIS / 全域名分流 / Fake-IP / UDP STUN / 系统指纹 / 浏览器 WebRTC &amp; 语音字体实测（只读体检 · 可选 Claude 进程保护 · 零敏感值输出）</p>
+          <p id="probeSourceNotice" class="section-sub">打开页面会自动进行一次全面体检，由 RegionGuard 主动发出公开网络探测；不需要启动 Claude。后台监控开启时，Pulse 也会独立复核网络。</p>
         </div>
       </div>
       <div class="controls">
@@ -254,8 +255,8 @@
       <div class="card">
         <div class="section-head compact">
           <div>
-            <h2>全域名分流与第三方风控接口检测</h2>
-            <p class="section-sub">核查 Anthropic 全系域名（含 releases / downloads / claudeusercontent / claudemcpcontent）、Cloudflare 验证域、Stripe / hCaptcha / Datadog / Sentry / OAuth 与国内探测点</p>
+            <h2>RegionGuard 主动网络探测</h2>
+            <p class="section-sub">由本工具在全面体检时请求 Anthropic、Cloudflare、Stripe、hCaptcha 等公开检测地址，不带 Claude 账号凭据、不启动 Claude。这些是本工具的探测结果；Claude 当前实际连接请看“后台连接观察”。请求失败、HTTP 无 trace 与已证实出口差异分别显示。</p>
           </div>
         </div>
         <div class="table-scroll">

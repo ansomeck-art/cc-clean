@@ -20,6 +20,12 @@ const render = (row, domain = false) => {
 
 assert.match(render({ domain: 'downloads.claude.ai', ok: false, reachable: true, trace_available: false }, true), /badge info/);
 assert.doesNotMatch(render({ domain: 'downloads.claude.ai', ok: false, reachable: true, trace_available: false }, true), /badge pass/);
+assert.match(render({ domain: 'api.anthropic.com', ok: false, reachable: true, trace_available: false,
+  trace_state: 'invalid' }, true), /badge warn/);
+assert.doesNotMatch(render({ domain: 'api.anthropic.com', ok: false, reachable: false,
+  trace_available: false, trace_state: 'unavailable' }, true), /badge fail/);
+assert.match(render({ domain: 'api.anthropic.com', ok: true, reachable: true, trace_available: true,
+  trace_state: 'verified', ip: '8.8.8.8', loc: 'CN' }, true), /badge fail/);
 assert.match(render({ name: 'Statsig', domain: 'statsig.anthropic.com', category: 'legacy', ok: false,
   status: 'INFO', retired: true, note: '公共 DNS 返回 NXDOMAIN' }), /badge info/);
 assert.match(render({ name: 'Statsig', domain: 'statsig.anthropic.com', category: 'legacy', ok: false,

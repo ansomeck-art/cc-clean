@@ -1247,14 +1247,14 @@
       .map((r) => {
         const isCnProbe = r.colo === "CN-test";
         let st = "ERR";
-        if (r.ok) {
+        if (r.ok === true && (!r.trace_state || r.trace_state === "verified")) {
           if (isCnProbe) {
             st = r.ip === (report.egress_summary && report.egress_summary.ip) ? "PASS" : "INFO";
           } else {
             st = r.loc === targetCode ? "PASS" : "FAIL";
           }
-        } else if (r.reachable && r.trace_available === false) {
-          st = "INFO";
+        } else if (r.reachable === true && r.trace_available === false) {
+          st = !r.trace_state || r.trace_state === "missing" ? "INFO" : "WARN";
         }
         const rowCls = st === "FAIL" ? "row-danger" : "";
         return `<tr class="${rowCls}">

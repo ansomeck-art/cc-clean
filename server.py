@@ -41,7 +41,8 @@ from client_version import ClaudeVersionObserver
 from traffic_watch import ClaudeTrafficWatch
 from native_connections import native_backend_available
 from protection import FastProtector
-from scan_diagnostics import mac_killswitch_check, proxy_latency_check
+from scan_diagnostics import (DOMAIN_CONSISTENCY_DOMAINS, domain_consistency_check,
+                              mac_killswitch_check, proxy_latency_check)
 from reputation_diagnostics import build_reputation_diagnostics
 from audit_common import count_log_tail, safe_parse_clash_yaml, safe_parse_surge_conf, inspect_telemetry
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -1125,37 +1126,64 @@ def _ntp_probe(host: str = "", port: int = 123) -> Dict[str, Any]:
 def _trace_domain(domain: str) -> Dict[str, Any]:
     ok, body, ms, err = curl_fetch(f"https://{domain}/cdn-cgi/trace", timeout=6)
     if not ok:
+        error_kind, error_label = 'unavailable', '请求未完成；出口未核验'
+        if isinstance(err, str) and re.search(r'\bcurl:\s*\(60\)', err[:4096]):
+            error_kind, error_label = 'certificate_error', 'TLS 证书校验未通过；出口未核验'
+        elif isinstance(err, str) and re.search(r'\bcurl:\s*\(35\)', err[:4096]):
+            error_kind, error_label = 'tls_error', 'TLS 连接未完成；出口未核验'
+        else:
+            codes = classify_http(error=err).get('reason_codes', [])
+            if 'network_timeout' in codes:
+                error_kind, error_label = 'network_timeout', '请求超时；出口未核验'
+            elif 'network_error' in codes:
+                error_kind, error_label = 'network_error', '网络连接失败；出口未核验'
         return {
             "domain": domain,
             "ip": "",
             "loc": "",
             "colo": "",
-            "warp": "off",
+            "warp": "unknown",
             "latency_ms": ms,
             "ok": False,
-            "error": err,
+            "reachable": False,
+            "trace_available": False,
+            "trace_state": "unavailable",
+            "probe_source": "regionguard",
+            "probe_error_kind": error_kind,
+            "error": error_label,
         }
     parsed = parse_cf_trace(body)
     try:
-        trace_available = bool(ipaddress.ip_address(parsed.get("ip", "")).is_global and
-                               re.fullmatch(r"[A-Z]{2}", parsed.get("loc", "")))
+        address = ipaddress.ip_address(parsed.get("ip", ""))
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        trace_available = bool(address.is_global and not address.is_multicast and not address.is_reserved and
+                               not address.is_loopback and not address.is_link_local and not address.is_unspecified and
+                               '%' not in parsed.get('ip', '') and
+                               re.fullmatch(r"[A-Z]{2}", parsed.get("loc", "")) and
+                               parsed.get("loc") not in {'XX', 'ZZ'})
     except ValueError:
         trace_available = False
+    trace_keys = {'ip', 'loc', 'colo', 'http', 'tls', 'warp', 'gateway', 'sni'}
+    trace_state = 'verified' if trace_available else ('invalid' if trace_keys.intersection(parsed) else 'missing')
     return {
         "domain": domain,
-        "ip": parsed.get("ip", ""),
-        "loc": parsed.get("loc", ""),
-        "colo": parsed.get("colo", ""),
-        "http": parsed.get("http", ""),
-        "tls": parsed.get("tls", ""),
-        "warp": parsed.get("warp", "off"),
-        "gateway": parsed.get("gateway", "off"),
-        "sni": parsed.get("sni", ""),
+        "ip": str(address) if trace_available else "",
+        "loc": parsed.get("loc", "") if trace_available else "",
+        "colo": parsed.get("colo", "") if trace_available and re.fullmatch(r'[A-Z]{3}', parsed.get('colo', '')) else "",
+        "http": parsed.get("http", "") if trace_available and parsed.get('http') in {'http/1.0', 'http/1.1', 'http/2', 'http/3'} else "",
+        "tls": parsed.get("tls", "") if trace_available and parsed.get('tls') in {'TLSv1.0', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3'} else "",
+        "warp": (parsed.get("warp", "unknown") if parsed.get('warp') in {'on', 'plus', 'off'} else "unknown") if trace_available else "",
+        "gateway": (parsed.get("gateway", "unknown") if parsed.get('gateway') in {'on', 'off'} else "unknown") if trace_available else "",
+        "sni": (parsed.get("sni", "unknown") if parsed.get('sni') in {'plaintext', 'encrypted', 'off'} else "unknown") if trace_available else "",
         "latency_ms": ms,
         "ok": trace_available,
         "reachable": True,
         "trace_available": trace_available,
-        "error": "" if trace_available else "HTTP 可达，但未提供 Cloudflare trace，出口未核验",
+        "trace_state": trace_state,
+        "probe_source": "regionguard",
+        "error": "" if trace_available else ('HTTP 可达，但响应中的 trace 字段无效或不完整；出口未核验'
+                                               if trace_state == 'invalid' else 'HTTP 可达，但未提供 Cloudflare trace，出口未核验'),
     }
 
 
@@ -1478,19 +1506,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         target_code = "SG"
     target_cfg = TARGETS[target_code]
 
-    cf_domains = [
-        "claude.ai",
-        "api.anthropic.com",
-        "assets.claude.ai",
-        "downloads.claude.ai",
-        "a-api.anthropic.com",
-        "console.anthropic.com",
-        "platform.claude.com",
-        "code.claude.com",
-        "releases.claude.com",
-        "sandbox.claudemcpcontent.com",
-        "challenges.cloudflare.com",
-    ]
+    cf_domains = list(DOMAIN_CONSISTENCY_DOMAINS)
 
     payment_observer = PaymentRouteObserver().start() if IS_MACOS else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=44) as pool:
@@ -1676,7 +1692,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
     # -----------------------------------------------------------------------
     # Build Category 1: ip_reputation
     # -----------------------------------------------------------------------
-    cf_warp = str(primary_trace.get("warp", "off") or "off").lower()
+    cf_warp = str(primary_trace.get("warp", "unknown") or "unknown").lower()
     cf_row = {
         "source": "Cloudflare (claude.ai)",
         "ip": primary_trace.get("ip", ""),
@@ -1684,8 +1700,8 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         "city": f"colo={primary_trace.get('colo', '')}",
         "region": "",
         "timezone": "",
-        "org": f"{primary_trace.get('http', '')} / {primary_trace.get('tls', '')}" + (f" / WARP={cf_warp}" if cf_warp != "off" else ""),
-        "proxy": cf_warp != "off",
+        "org": f"{primary_trace.get('http', '')} / {primary_trace.get('tls', '')}" + (f" / WARP={cf_warp}" if cf_warp in {"on", "plus"} else ""),
+        "proxy": True if cf_warp in {"on", "plus"} else (False if cf_warp == "off" else None),
         "latency_ms": primary_trace.get("latency_ms", 0),
         "status": "OK" if primary_trace.get("ok") else "ERR",
         "error": primary_trace.get("error", ""),
@@ -1759,7 +1775,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
                     "cf_trace",
                     "Cloudflare 入口归属与接入机房 (claude.ai)",
                     "PASS",
-                    f"IP={egress_ip} | loc={cf_loc} | colo={cf_colo}" + (f" | WARP={cf_warp}" if cf_warp != "off" else ""),
+                    f"IP={egress_ip} | loc={cf_loc} | colo={cf_colo}" + (f" | WARP={cf_warp}" if cf_warp in {"on", "plus"} else ""),
                     f"Cloudflare 边缘识别国家码与本土机房均与目标地区 {target_cfg['code']} 一致。",
                 )
             )
@@ -1946,38 +1962,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
     leak_checks: List[Dict[str, str]] = []
     domain_matrix = domain_rows + cn_rows
 
-    cf_ok = [r for r in domain_rows if r["ok"] and r.get("ip") and r.get("loc")]
-    no_trace = [r["domain"] for r in domain_rows if r.get("reachable") and not r.get("trace_available")]
-    cf_bad = [r for r in domain_rows if r["domain"] not in no_trace and
-              (not r["ok"] or r.get("loc") != target_cfg["code"])]
-    cf_ips = {r["ip"] for r in cf_ok if r["ip"]}
-    cf_locs = {r["loc"] for r in cf_ok if r["loc"]}
-    if not cf_bad and len(cf_ips) == 1 and cf_locs == {target_cfg["code"]}:
-        leak_checks.append(
-            make_check(
-                "domain_consistency",
-                "Anthropic / Cloudflare 全域名出口一致性",
-                "INFO" if no_trace else "PASS",
-                f"{len(cf_ok)}/{len(domain_rows)} 域名已核验经 {next(iter(cf_ips))} ({target_cfg['code']})",
-                "已返回 trace 的域名出口一致。" + ("以下域名未提供 trace，无法核验出口：" + "、".join(no_trace) if no_trace else "全部域名均已核验。"),
-            )
-        )
-    else:
-        bad_doms = [
-            f"{r['domain']}({r.get('loc') or r.get('error')})"
-            for r in domain_rows
-            if r["domain"] not in no_trace and (not r["ok"] or r.get("loc") != target_cfg["code"])
-        ]
-        leak_checks.append(
-            make_check(
-                "domain_consistency",
-                "Anthropic / Cloudflare 全域名出口一致性",
-                "FAIL",
-                f"存在分流/失败域名: {', '.join(bad_doms) if bad_doms else f'多出口 IP {cf_ips}'}",
-                "部分 Anthropic 或 Cloudflare 域名未走同一目标节点，会导致服务端与验证服务看到不同 IP/国家。",
-                "核对 Anthropic 与验证服务的分流规则；Stripe 专用 VPN 路由由支付分流项单独核验。",
-            )
-        )
+    leak_checks.append(domain_consistency_check(domain_rows, target_cfg["code"]))
 
     # Multi-Group Proxy Split-Exit Detection (AI Group IP vs Default Overseas Proxy Group IP!)
     default_probes = [
@@ -2904,7 +2889,7 @@ _load_pulse_history()
 # HTTP Server (Strictly Read-Only Detection & Scoring)
 # ---------------------------------------------------------------------------
 class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "RegionGuard/3.5.1"
+    server_version = "RegionGuard/3.5.2"
 
     def log_message(self, format: str, *args: Any) -> None:
         return

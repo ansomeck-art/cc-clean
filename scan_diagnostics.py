@@ -5,6 +5,7 @@ counts cannot prove that the OS blocks traffic after a tunnel disappears.
 HTTP durations are existing whole-request measurements, not per-phase RTTs.
 """
 
+import ipaddress
 import math
 import re
 
@@ -13,6 +14,12 @@ MAX_HTTP_SAMPLES = 128
 MAX_POWER_TEXT = 64 * 1024
 _POWER_KEYS = frozenset(("powernap", "tcpkeepalive", "womp"))
 _POWER_PROFILES = frozenset(("Battery Power", "AC Power", "UPS Power"))
+DOMAIN_CONSISTENCY_DOMAINS = (
+    "claude.ai", "api.anthropic.com", "assets.claude.ai", "downloads.claude.ai",
+    "a-api.anthropic.com", "console.anthropic.com", "platform.claude.com",
+    "code.claude.com", "releases.claude.com", "sandbox.claudemcpcontent.com",
+    "challenges.cloudflare.com",
+)
 
 
 def _check(cid, title, status, observed, detail, advice="", severity="low"):
@@ -192,3 +199,125 @@ def power_wake_check(output, readable=True):
                       "缺少可识别电源配置/字段或字段格式不完整，不能把缺失值视为关闭。" + limitation)
     return _check("power_wake", title, "PASS", observed,
                   "各已读取配置中的三类检查项均明确为关闭。" + limitation)
+
+
+def _trace_country(value):
+    if type(value) is str and re.fullmatch(r"[A-Z]{2}", value) and value not in {"XX", "ZZ"}:
+        return value
+    return None
+
+
+def _trace_address(value):
+    if type(value) is not str or len(value) > 45 or "%" in value:
+        return None
+    try:
+        address = ipaddress.ip_address(value)
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        if (address.is_global and not address.is_multicast and not address.is_unspecified
+                and not address.is_loopback and not address.is_link_local and not address.is_reserved):
+            return address
+    except ValueError:
+        pass
+    return None
+
+
+def domain_consistency_check(domain_rows, target_code):
+    """Classify the fixed public-domain probe batch without emitting raw values.
+
+    Proven differences among valid traces (or against the target country) take
+    precedence over partial observations.  A failed HTTP request is uncertainty,
+    never proof of a different exit.  New explicit trace_state classifications
+    are honored; successful legacy fixtures may omit the added metadata flags.
+    """
+    expected = frozenset(DOMAIN_CONSISTENCY_DOMAINS)
+    target = _trace_country(target_code)
+    seen = set()
+    verified = set()
+    no_trace = set()
+    unknown_domains = set()
+    country_mismatch = set()
+    addresses, countries = set(), set()
+    unknown_count = 0
+    duplicate_count = 0
+    foreign_count = 0
+    if not isinstance(domain_rows, (list, tuple)):
+        rows = ()
+        unknown_count = 1
+    else:
+        rows = domain_rows[:MAX_HTTP_SAMPLES]
+        unknown_count = max(0, len(domain_rows) - MAX_HTTP_SAMPLES)
+    for row in rows:
+        if not isinstance(row, dict):
+            unknown_count += 1
+            continue
+        domain = row.get("domain")
+        if type(domain) is not str or domain not in expected:
+            foreign_count += 1
+            continue
+        if domain in seen:
+            duplicate_count += 1
+        seen.add(domain)
+        state = row.get("trace_state")
+        explicit_state = "trace_state" in row
+        state_valid = not explicit_state or (type(state) is str and state in {"verified", "missing"})
+        address = _trace_address(row.get("ip"))
+        country = _trace_country(row.get("loc"))
+        verified_flags = (row.get("ok") is True
+                          and ("reachable" not in row or row["reachable"] is True)
+                          and ("trace_available" not in row or row["trace_available"] is True))
+        if state_valid and state != "missing" and verified_flags and address is not None and country is not None:
+            verified.add(domain)
+            addresses.add(address)
+            countries.add(country)
+            if target is not None and country != target:
+                country_mismatch.add(domain)
+            continue
+        # Missing HTML/unsupported endpoints are distinct from partial or bad
+        # traces.  Default "off" values exist in the legacy producer, so they
+        # are absence markers; any other trace payload makes the result unknown.
+        absent_fields = all(type(row.get(key, "")) is str and row.get(key, "") == ""
+                            for key in ("ip", "loc", "colo", "http", "tls", "sni"))
+        absent_flags = all(type(row.get(key, "off")) is str and row.get(key, "off") in {"", "off"}
+                           for key in ("warp", "gateway"))
+        missing_flags = (row.get("ok") is False and row.get("reachable") is True
+                         and row.get("trace_available") is False)
+        if state_valid and state != "verified" and missing_flags and absent_fields and absent_flags:
+            no_trace.add(domain)
+        else:
+            unknown_count += 1
+            unknown_domains.add(domain)
+    missing = expected - seen
+    observed = ("已核验 %d/11 域；HTTP 无 trace %d 域；未知 %d 项；"
+                "缺失 %d 域；重复 %d 项；外域/无效域 %d 项") % (
+                    len(verified), len(no_trace), unknown_count, len(missing), duplicate_count, foreign_count)
+    title = "Anthropic / Cloudflare 全域名出口一致性"
+    country_difference = bool(country_mismatch) or len(countries) > 1
+    ip_difference = len(addresses) > 1
+    if country_difference or ip_difference:
+        reasons = []
+        if country_difference:
+            reasons.append("已核验 trace 的国家与目标或其他已核验域名不同")
+        if ip_difference:
+            reasons.append("已核验 trace 存在多个不同公网出口地址")
+        affected = country_mismatch if country_mismatch and not ip_difference else verified
+        detail = "；".join(reasons) + "。相关域名：" + "、".join(sorted(affected)) + "。"
+        detail += ("未知/缺失样本不抹除已证实差异；该结果仅描述本批有效 trace，"
+                   "不能据此确定分流原因、物理直连或未经核验域名的出口。")
+        return _check("domain_consistency", title, "FAIL", observed, detail,
+                      "核对已核验域名的出口选择；请求失败与未知样本需另行核实，不能当作地区证据。", "high")
+    if unknown_count or missing or duplicate_count or foreign_count or target is None:
+        detail = ("存在请求失败、无效/未知 trace 或不完整/重复样本，出口一致性尚未完整核验；"
+                  "这些缺口不能证明不同 IP、不同国家或地区泄漏。")
+        affected = unknown_domains | missing
+        if affected:
+            detail += "待核验域名：" + "、".join(sorted(affected)) + "。"
+        return _check("domain_consistency", title, "WARN", observed, detail,
+                      "保留未知，核对公开探测的连通性；本项不自动重试或更改代理配置。", "high")
+    if no_trace:
+        return _check("domain_consistency", title, "INFO", observed,
+                      "HTTP 可达但未提供 trace，以下域名出口未知：" + "、".join(sorted(no_trace)) +
+                      "。已返回有效 trace 的样本未发现差异，不能据此声称全部域名已核验。")
+    return _check("domain_consistency", title, "PASS", observed,
+                  "固定 11 个域名均返回有效 trace，本批样本的公网出口及国家一致，且国家与目标一致。"
+                  "该结果不代表所有 Claude 流量或未来连接的覆盖证明。")

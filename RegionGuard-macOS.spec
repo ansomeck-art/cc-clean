@@ -27,7 +27,7 @@ app = BUNDLE(
     collection, name='RegionGuard.app', bundle_identifier='com.regionguard.menubar',
     info_plist={
         'CFBundleName': 'RegionGuard', 'CFBundleDisplayName': 'Region Guard',
-        'CFBundleShortVersionString': '3.5.1', 'CFBundleVersion': '13',
+        'CFBundleShortVersionString': '3.5.2', 'CFBundleVersion': '14',
         'LSUIElement': True, 'NSHighResolutionCapable': True,
         'NSPrincipalClass': 'NSApplication',
         'NSUserNotificationAlertStyle': 'alert',

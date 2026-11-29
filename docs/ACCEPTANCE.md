@@ -297,3 +297,22 @@ REGIONGUARD_BUILD_ARCH=universal2 ./build-macos-app.sh
 - 六项仍为第三方代理标记分歧、实际 HTTP 耗时、系统级断隧道阻断未验证、服务历史记录、电源唤醒开启、遥测历史日志。未知与真实环境状态不伪报通过；本轮不改变代理、系统电源或已有证书信任。Windows 与独立 Apple Silicon 仍未作真机验收。
 
 机器证据保留在私有、未提交的 `build/warning-audit/`；旧版备份为 `build/regionguard-before-3.5.1-20261128-b9kg320u/`。公开验收记录不含用户 IP、DNS 地址、账号/设备标识或日志正文。
+
+## 3.5.2 主动探测来源与不完整出口证据
+
+2026-11-28 用户报告高危重现。真实 Safari 旧结果中 api.anthropic.com 连接建立失败，另一次全面体检为 downloads.claude.ai 超时；后台仍为 US/safe，没有明确 CN 文件风险或真实 Claude 终止指令。旧聚合将请求失败与已证实的出口差异混为 FAIL，并断言发生不同 IP/国家，属于证据归类缺陷。
+
+- 新增固定 11 域的纯聚合检查，按可信 trace 的公网 IP 与国家判断：已证实国家或 IP 差异优先保留 FAIL/high；失败、无效/部分 trace、缺行、重复与外域使范围未完整核验，返回 WARN；完整 HTTP 无 trace 为 INFO，不能算已核验通过。IPv6 文本规范化，XX/ZZ 与非公网/组播地址不成为国家或出口差异证据。主域名失败时，其他可信 trace 的差异仍可触发 FAIL，不使用 GeoIP fallback 充当主 trace。
+- trace 结果固定标明 `probe_source=regionguard` 和 verified/missing/invalid/unavailable。失败仅输出固定连接、超时或 TLS 分类，不返回该探测的原始 stderr；无效 trace 字段清空，协议元数据白名单投影。没有关闭 TLS 验证、增加重试、改路由或变更 Pulse/进程保护策略。
+- 页面注明打开时自动全面体检、后台 Pulse 独立复核；网络表为 RegionGuard 主动公开探测，不带 Claude 账号凭据、不启动 Claude。真实客户端连接仍由独立后台观察报告，未检测到进程时明确标注。
+- 单独两轮公开 api.anthropic.com trace 均返回 HTTP 200/US，约 3.34–3.36 秒；downloads 的同一路径返回 404 且无 trace。该测量仅反映这两轮公开请求，不证明服务账号可用、支付获批或故障永久消失。
+
+### 3.5.2 门禁与运行结果
+
+- Python 3.12 **594 项全部通过**；Python 3.9 运行 594 项，592 项通过、2 项可选历史加密夹具按预期跳过。新增 33 项聚合与生产者契约回归；既有代理、文件、隐私和 Windows 兼容门禁保留。**7 组 CJS**通过，包括无 trace INFO、无效 trace WARN、请求失败不显示为已证实分流及真实 CN trace 仍 FAIL。
+- 原生 UI、网络/文件/连接与自有子进程保护冒烟通过。3.5.2 build 14 为 **x86_64 / Ad-hoc 签名、未公证**；只读 DMG **19 项验收通过**，签名和 SHA-256 校验通过。没有 Windows 或独立 Apple Silicon 真机验收。
+- 已更新并运行本机 `dist/RegionGuard.app`；原 US / 公网 15 秒 / 本地 50ms / 连接 500ms 偏好逐字节保留。后台 safe、未检测到已验证 Claude 进程、真实终止指令 0；发布 HTML/JS 与源码逐字节一致。当前菜单栏计算状态为黄色，后台红/黄/绿/暂停仍按实时监控判定，独立于全面体检分数。
+- 用户实际 Safari 已刷新并确认主动探测来源说明；新一轮有效 trace 8/11、HTTP 无 trace 2 域、未知 1 域（code.claude.com），聚合为 WARN 而非出口差异 FAIL。原失败样本以新聚合重放也保持 WARN，未隐藏尚未核验的域名。
+- 只读代理审阅发现专用支付规则例外，已在 RegionGuard 私有目录准备将其统一到当前选定主出口的变更提案；**尚未写入或重载第三方代理配置**。配置路径不同不等于已证实最终公网 IP 不同；实际配置修改需用户明确允许覆盖原只读限制。
+
+私有机器证据与待审提案：`build/warning-recheck/`。旧版备份：`build/regionguard-before-3.5.2-20261128-jzquz5gi/`。未向公开仓库提交运行日志、真实网络地址、节点名称、账号/设备标识或代理配置原文。
