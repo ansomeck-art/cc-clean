@@ -222,6 +222,101 @@ def _trace_address(value):
     return None
 
 
+_EDNS_TARGETS = frozenset(('US', 'SG', 'JP', 'GB', 'TW', 'AU', 'CA', 'DE'))
+_EDNS_RESTRICTED = frozenset(('CN', 'HK', 'MO'))
+_EDNS_COUNTRY_NAMES = {
+    'US': ('United States of America', 'United States', 'USA', 'US'),
+    'SG': ('Singapore', 'SG'),
+    'JP': ('Japan', 'JP'),
+    'GB': ('United Kingdom', 'Great Britain', 'Britain', 'England', 'UK', 'GB'),
+    'TW': ('Taiwan', 'TW'),
+    'AU': ('Australia', 'AU'),
+    'CA': ('Canada', 'CA'),
+    'DE': ('Germany', 'DE'),
+    'CN': ("People's Republic of China", 'China', 'PRC', 'CN'),
+    'HK': ('Hong Kong', 'HK'),
+    'MO': ('Macao', 'Macau', 'MO'),
+}
+
+
+def _edns_country(value, *, prefix=False):
+    """Recognize fixed country labels, never ISP/city/substring guesses."""
+    if type(value) is not str or not value or len(value) > 512:
+        return None
+    value = value.strip()
+    for country, labels in _EDNS_COUNTRY_NAMES.items():
+        for label in labels:
+            tail = r'(?:$|\s*[-,;/|(\[])' if prefix else r'$'
+            if re.match(re.escape(label) + tail, value, re.IGNORECASE):
+                return country
+    # Explicit structured country-code fields may report another country. This
+    # cannot produce PASS because only the supported target codes are accepted.
+    if not prefix:
+        return _trace_country(value.upper())
+    return None
+
+
+def edns_check(ok, data, egress_ip='', target_code='US'):
+    """Classify this public DNS test without echoing addresses or provider text.
+
+    A resolver's country report concerns only the tested lookup, not all DNS or
+    Claude traffic. Invalid/missing input remains unverified; a confirmed
+    CN/HK/MO label wins over target-country text or equal exit addresses.
+    """
+    title = 'DNS 出口 / EDNS 防泄漏测试'
+    limitation = ('仅代表本次公开测试中权威端报告的解析出口；'
+                  '不能证明所有 DNS、Claude 连接或断隧道后的流量均无泄漏。')
+    advice = '可在保持配置不变时重测；本程序不会修改 DNS、路由或代理。'
+    dns = data.get('dns') if type(data) is dict else None
+    geo = dns.get('geo') if type(dns) is dict else None
+    address = _trace_address(dns.get('ip')) if type(dns) is dict else None
+    valid_geo = (type(geo) is str and 0 < len(geo) <= 512 and bool(geo.strip())
+                 and not any(ord(char) < 32 or ord(char) == 127 for char in geo))
+    if ok is not True or address is None or not valid_geo:
+        return _check('edns_leak', title, 'WARN', 'DNS 探测未获有效完整结果；出口未核验',
+                      '请求未完成或响应字段缺失/格式无效，不据此判断 DNS 位于中国或发生泄漏。'
+                      + limitation, advice)
+    countries = set()
+    geo_country = _edns_country(geo, prefix=True)
+    if geo_country is not None:
+        countries.add(geo_country)
+    malformed_country = False
+    for key in ('countryCode', 'country_code', 'country'):
+        if key not in dns:
+            continue
+        value = dns[key]
+        country = _edns_country(value)
+        if key != 'country' and (type(value) is not str or not re.fullmatch(r'[A-Za-z]{2}', value)):
+            country = None
+        if country is None:
+            malformed_country = True
+        else:
+            countries.add(country)
+    if countries.intersection(_EDNS_RESTRICTED):
+        return _check('edns_leak', title, 'FAIL', '本次 DNS 测试报告明确 CN/HK/MO 地区标记',
+                      '有效解析出口响应含明确受检地区国家标记；相同地址或其他目标国家词不能覆盖此证据。'
+                      + limitation, '核对代理客户端的 DNS 接管配置；本程序不自动修改。', 'critical')
+    if type(target_code) is not str or target_code not in _EDNS_TARGETS:
+        return _check('edns_leak', title, 'WARN', '目标地区未获确认；DNS 出口未完成核验',
+                      limitation, advice)
+    if malformed_country or len(countries) > 1:
+        return _check('edns_leak', title, 'WARN', 'DNS 地区字段无效或存在冲突；待复核',
+                      '不将部分目标国家词视为全部字段已核验。' + limitation, advice)
+    if countries == {target_code}:
+        return _check('edns_leak', title, 'PASS', '本次测试报告的 DNS 国家与目标地区一致',
+                      '有效公网解析出口及明确国家标记已核验。' + limitation)
+    if countries:
+        return _check('edns_leak', title, 'WARN', '本次测试报告的 DNS 国家与目标地区不同',
+                      '国家差异不等于已确认中国出口，也不要求 DNS 解析器与 HTTP 使用同一地址。'
+                      + limitation, advice)
+    if address == _trace_address(egress_ip):
+        return _check('edns_leak', title, 'INFO', '本次解析出口地址与主出口相同；国家未确认',
+                      '地址一致不能替代国家核验。' + limitation)
+    return _check('edns_leak', title, 'WARN', 'DNS 响应有效，但国家尚未确认',
+                  '仅凭运营商名称、mobile、telecom 或地址不同不能判定中国 DNS 泄漏。'
+                  + limitation, advice)
+
+
 def domain_consistency_check(domain_rows, target_code):
     """Classify the fixed public-domain probe batch without emitting raw values.
 

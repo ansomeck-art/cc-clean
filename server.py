@@ -41,7 +41,7 @@ from client_version import ClaudeVersionObserver
 from traffic_watch import ClaudeTrafficWatch
 from native_connections import native_backend_available
 from protection import FastProtector
-from scan_diagnostics import (DOMAIN_CONSISTENCY_DOMAINS, domain_consistency_check,
+from scan_diagnostics import (DOMAIN_CONSISTENCY_DOMAINS, domain_consistency_check, edns_check,
                               mac_killswitch_check, proxy_latency_check)
 from reputation_diagnostics import build_reputation_diagnostics
 from audit_common import count_log_tail, safe_parse_clash_yaml, safe_parse_surge_conf, inspect_telemetry
@@ -2133,56 +2133,8 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         leak_checks.append(make_check("cn_split_check", "国内探测点路由方向", "INFO", "探测超时或不可达", "未获取到国内探测点返回值。"))
 
     # EDNS / DNS leak
-    edns_ok, edns_data, edns_ms, edns_err = edns_res
-    if edns_ok and isinstance(edns_data, dict) and isinstance(edns_data.get("dns"), dict):
-        dns_ip = edns_data["dns"].get("ip", "")
-        dns_geo = edns_data["dns"].get("geo", "")
-        is_restricted_dns = any(k in dns_geo.lower() for k in ["china", "hong kong", "beijing", "shanghai", "guangdong", "shenzhen", "telecom", "unicom", "mobile"])
-        is_target_dns = dns_ip == egress_ip or any(kw in dns_geo.lower() for kw in target_cfg.get("keywords", []))
-        if is_target_dns:
-            leak_checks.append(
-                make_check(
-                    "edns_leak",
-                    "DNS 出口 / EDNS 防泄漏测试",
-                    "PASS",
-                    f"{dns_ip} ({dns_geo})",
-                    "权威 DNS 看到的解析出口与当前目标代理一致，无本地 DNS 泄漏。",
-                )
-            )
-        elif is_restricted_dns:
-            leak_checks.append(
-                make_check(
-                    "edns_leak",
-                    "DNS 出口 / EDNS 防泄漏测试",
-                    "FAIL",
-                    f"{dns_ip} ({dns_geo})",
-                    "检测到 DNS 解析出口位于受限/本地运营商网络！",
-                    "开启代理 DNS 接管（fake-ip / redir-host）并将上游 DNS 改为海外 DoH/DoT。",
-                    severity="critical",
-                )
-            )
-        else:
-            leak_checks.append(
-                make_check(
-                    "edns_leak",
-                    "DNS 出口 / EDNS 防泄漏测试",
-                    "WARN",
-                    f"{dns_ip} ({dns_geo})",
-                    f"DNS 解析出口 ({dns_geo}) 与主代理 IP ({egress_ip}) 不同，但未见明显受限地区运营商。",
-                    severity="low",
-                )
-            )
-    else:
-        leak_checks.append(
-            make_check(
-                "edns_leak",
-                "DNS 出口 / EDNS 防泄漏测试",
-                "WARN",
-                f"查询超时/失败 ({edns_err})",
-                "edns.ip-api.com 未在时限内响应（可能受网络波动影响），可重新扫描确认。",
-                severity="low",
-            )
-        )
+    edns_ok, edns_data, _, _ = edns_res
+    leak_checks.append(edns_check(edns_ok, edns_data, egress_ip, target_code))
 
     # IPv6 leak check (avoid false positive when curl -6 is mapped through IPv4 proxy without real IPv6)
     v6_ok, v6_body, _, v6_err = ipv6_res
@@ -2889,7 +2841,7 @@ _load_pulse_history()
 # HTTP Server (Strictly Read-Only Detection & Scoring)
 # ---------------------------------------------------------------------------
 class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "RegionGuard/3.5.2"
+    server_version = "RegionGuard/3.5.3"
 
     def log_message(self, format: str, *args: Any) -> None:
         return
