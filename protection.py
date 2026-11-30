@@ -39,6 +39,16 @@ REASONS = {
     'telemetry_pending': '本地文件风险解除，正在重新确认出口',
 }
 
+# Kill policies. 'fail_closed' is the historical library default (any unconfirmed
+# condition terminates). The application uses 'alert' (never terminate) or
+# 'hard_leak' (terminate only on an explicit, observed leak). Pending, stale,
+# unreachable or unknown states alone must never terminate under these two.
+KILL_POLICIES = ('alert', 'hard_leak', 'fail_closed')
+HARD_LEAK_REASONS = frozenset(('restricted_egress', 'ipv4_bypass', 'ipv6_bypass', 'tun_down',
+                               'connection_route_bypass', 'telemetry_cn_country',
+                               'telemetry_cn_locale', 'telemetry_cn_timezone'))
+PENDING_REASONS = frozenset(('remote_pending', 'wake_pending', 'route_pending', 'telemetry_pending'))
+
 TELEMETRY_COVERAGE = '8 组固定来源；地区字段、日志码及元数据分开观察；不读取 Cookie 值、设备 ID、MCP 配置内容或离线队列正文'
 TELEMETRY_REASONS = frozenset(code for code in REASONS if code.startswith('telemetry_') and code != 'telemetry_pending')
 TELEMETRY_RISK_REASONS = frozenset(code for code in TELEMETRY_REASONS if code.startswith('telemetry_cn_'))
@@ -66,7 +76,11 @@ def now():
 class FastProtector:
     def __init__(self, network_factory=DarwinNetwork, process_factory=ClaudeProcesses,
                  supported=None, clock=time.monotonic, callback=None,
-                 telemetry_factory=ClaudeArtifactWatch, connection_provider=None, connection_acknowledge=None):
+                 telemetry_factory=ClaudeArtifactWatch, connection_provider=None, connection_acknowledge=None,
+                 kill_policy='fail_closed'):
+        if kill_policy not in KILL_POLICIES:
+            raise ValueError('unknown kill policy')
+        self._kill_policy = kill_policy
         self.supported = sys.platform == 'darwin' if supported is None else supported
         self.network_factory, self.process_factory = network_factory, process_factory
         self.telemetry_factory = telemetry_factory
@@ -97,6 +111,7 @@ class FastProtector:
         self._last_local_at = None
         self._state = dict(enabled=False, supported=self.supported, running=False, status='paused',
                            poll_interval_ms=100, reason_codes=[], reasons=[], interfaces=[],
+                           kill_policy=kill_policy, action_reason_codes=[],
                            last_sample_ms=0, last_action_ms=0, samples=0, terminated_total=0,
                            last_action=None, event_seq=0, route_events=False, last_check_at=None, local_safe=None,
                            kernel_backend_available=False, process_backend_available=False,
@@ -109,6 +124,25 @@ class FastProtector:
 
     def set_callback(self, callback):
         self.callback = callback
+
+    def set_kill_policy(self, policy):
+        """Switch between alert-only, hard-leak termination and the legacy fail-closed policy."""
+        if policy not in KILL_POLICIES:
+            raise ValueError('unknown kill policy')
+        with self._action_lock:
+            with self._lock:
+                changed = policy != self._kill_policy
+                self._kill_policy = policy
+                self._state['kill_policy'] = policy
+                if changed:
+                    self._last_failed_action = None
+        if changed:
+            self._refresh.set()
+            self._enqueue()
+
+    def kill_policy(self):
+        with self._lock:
+            return self._kill_policy
 
     def _pause_file_status(self):
         """Caller holds the state lock; old evidence never looks active after stop."""
@@ -496,12 +530,21 @@ class FastProtector:
                     codes.append('remote_stale')
                 else:
                     codes.extend(self._remote['codes'])
-                if self._processes is None:
-                    codes.append('process_unknown')
+                policy = self._kill_policy
+                if policy == 'fail_closed':
+                    if self._processes is None:
+                        codes.append('process_unknown')
+                    kill_codes = list(codes)
+                elif policy == 'hard_leak':
+                    kill_codes = [code for code in codes if code in HARD_LEAK_REASONS]
+                    if kill_codes and self._processes is None:
+                        codes.append('process_unknown')
+                else:
+                    kill_codes = []  # alert: report only, never signal a process
             action = None
-            if codes:
+            counts = dict(terminated=0, rejected=0, denied=0, gone=0)
+            if kill_codes:
                 action_started = self.clock()
-                counts = dict(terminated=0, rejected=0, denied=0, gone=0)
                 try:
                     candidates = self._processes.candidates()
                     for identity in candidates:
@@ -527,7 +570,14 @@ class FastProtector:
                 action_ms = 0
             with self._lock:
                 codes = sorted(set(code for code in codes if code in REASONS))
-                self._state.update(status='blocked' if codes else 'safe',
+                if policy == 'fail_closed':
+                    status = 'blocked' if codes else 'safe'
+                elif any(code not in PENDING_REASONS for code in codes):
+                    status = 'blocked'  # a risk is observed; under 'alert' nothing is terminated
+                else:
+                    status = 'checking' if codes else 'safe'
+                self._state.update(status=status, kill_policy=policy,
+                                   action_reason_codes=sorted(set(code for code in kill_codes if code in REASONS)),
                                    reason_codes=codes, reasons=[REASONS[code] for code in codes],
                                    interfaces=local.get('interfaces') or [], last_check_at=now(), local_safe=bool(local.get('safe')),
                                    last_sample_ms=round((sampled_at - started) * 1000, 3),
@@ -540,7 +590,8 @@ class FastProtector:
                     self._state['last_action'] = action
                     self._state['terminated_total'] += action['terminated']
                 signature = (self._state['status'], tuple(codes), telemetry['state'], tuple(telemetry['field_types']),
-                             tuple(telemetry['risk_source_ids']), tuple((source['id'], source['state']) for source in telemetry['sources']))
+                             tuple(telemetry['risk_source_ids']), tuple((source['id'], source['state']) for source in telemetry['sources']),
+                             policy)
                 changed = signature != self._last_signature or action is not None
                 if changed:
                     self._state['event_seq'] += 1

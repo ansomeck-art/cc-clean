@@ -55,14 +55,19 @@ def status_view(snapshot):
     tunnels = latest.get('utun_ips') or []
     tunnel = ' / '.join(tunnels[:3]) if tunnels else '未确认'
     if armed:
-        status += f" · 强退指令 {protection.get('terminated_total', 0)} 次"
+        policy = protection.get('kill_policy')
+        if policy == 'alert':
+            status += " · 仅告警（不强退）"
+        else:
+            status += f" · 强退指令 {protection.get('terminated_total', 0)} 次"
         process_unconfirmed = any(code in protection.get('reason_codes', []) for code in ('process_unknown', 'termination_denied'))
         if protection.get('status') == 'error':
             cadence = "进程保护失效 · 自动退出不可用 · 请先手动退出 Claude"
         elif process_unconfirmed:
             cadence = "进程处理未确认 · 请先手动退出 Claude"
         else:
-            cadence = f"本地 {protection.get('poll_interval_ms', 100)}ms · 公网 {snapshot.get('interval_sec', 30)}s · 自动退出开启"
+            mode_label = {'alert': '仅告警，不自动退出', 'hard_leak': '仅明确泄漏时自动退出'}.get(policy, '自动退出开启')
+            cadence = f"本地 {protection.get('poll_interval_ms', 100)}ms · 公网 {snapshot.get('interval_sec', 30)}s · {mode_label}"
         file_label = {'checking': '核验中（仅提示）', 'observed': '待观察（不强退）', 'safe': '受检字段未见指定风险', 'risk': '地区风险',
                       'unknown': '无法核验', 'missing': '未发现/未验证', 'stopped': '已停止'}.get(telemetry.get('state'))
         if isinstance(sources, list) and len(sources) == 8:
@@ -136,8 +141,12 @@ class NotificationGate:
             message = '；'.join(guard.get('reasons') or [])
             if guard.get('status') == 'error':
                 return ('Region Guard · 保护失效', '自动退出不可用，请手动退出 Claude。' + message[:300]) if enabled else None
+            if guard.get('kill_policy') == 'alert':
+                return ('Region Guard · 风险告警', (message[:360] + '（仅告警模式，未退出 Claude）')) if enabled else None
             return ('Region Guard · 进程保护', message[:400]) if enabled else None
         if recovered:
+            if guard.get('kill_policy') == 'alert':
+                return ('Region Guard · 风险解除', '先前告警的条件已恢复正常。') if enabled else None
             return ('Region Guard · 安全条件恢复', 'Claude 不会自动重启；请在确认守护状态正常后手动打开。') if enabled else None
         return None
 

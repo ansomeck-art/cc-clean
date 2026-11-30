@@ -1546,7 +1546,10 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     # 15. MITM Root CA Certificates (CurrentUser & LocalMachine Root)
     mitm_hits: List[str] = []
-    mitm_kw = ("charles", "proxyman", "mitmproxy", "fiddler", "burp", "whistle", "http toolkit", "reqable")
+    mitm_kw = (
+        "regionguard", "telemetry filter", "restricted https ca",
+        "charles", "proxyman", "mitmproxy", "fiddler", "burp", "whistle", "http toolkit", "reqable",
+    )
     for args in [["certutil", "-store", "-user", "Root"], ["certutil", "-store", "Root"]]:
         rc_c, c_out, _ = _run_win_cmd(args, timeout=5)
         if rc_c == 0 and c_out:
@@ -1560,15 +1563,15 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
             _make_check(
                 "mitm_trust_certs",
                 "自定义 MITM 抓包根证书检测",
-                "WARN",
-                f"发现 {len(mitm_hits)} 条抓包证书记录",
-                f"命中: {'; '.join(mitm_hits[:4])}。HTTPS 解密会破坏浏览器与 Electron 的 JA3/JA4 TLS 指纹。",
-                "使用 Claude 时务必关闭所有抓包代理与 HTTPS 解密。",
-                severity="high",
+                "FAIL",
+                f"发现 {len(mitm_hits)} 条调试代理或历史遗留 SSL 根证书",
+                f"命中: {'; '.join(mitm_hits[:4])}。受信任的调试代理/历史遗留 SSL 根证书存在安全风险，若转发 HTTPS 也会破坏原生 TLS 指纹。",
+                "在 certmgr.msc -> 受信任的根证书颁发机构 中撤销并删除对应调试/遗留根证书及私钥。",
+                severity="critical",
             )
         )
     else:
-        checks.append(_make_check("mitm_trust_certs", "自定义 MITM 抓包根证书检测", "PASS", "未发现常见抓包工具根证书", "Windows 信任根证书库未发现 Fiddler / Charles / mitmproxy 等抓包根证书。"))
+        checks.append(_make_check("mitm_trust_certs", "自定义 MITM 抓包根证书检测", "PASS", "未发现常见抓包工具或历史遗留 SSL 根证书", "Windows 信任根证书库未发现 Fiddler / Charles / mitmproxy / RegionGuard 等根证书。"))
 
     # 16. Hardware MachineGuid, Advertising ID & WSL2 Awareness (strictly masked)
     has_guid = bool(_read_reg("HKEY_LOCAL_MACHINE", r"SOFTWARE\Microsoft\Cryptography", "MachineGuid", ""))

@@ -262,6 +262,51 @@ select:focus {
   box-shadow: var(--shadow-sm);
 }
 
+/* Pre-Flight Gate */
+.preflight-gate {
+  border-radius: var(--radius-md);
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+.preflight-gate.gate-go {
+  background: var(--pass-bg);
+  border-color: var(--pass-border);
+  color: var(--pass-ink);
+}
+.preflight-gate.gate-caution {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-ink);
+}
+.preflight-gate.gate-block {
+  background: var(--fail-bg);
+  border-color: var(--fail-border);
+  color: var(--fail-ink);
+}
+.preflight-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.94rem;
+}
+.preflight-reasons {
+  margin-top: 8px;
+  font-size: 0.85rem;
+  line-height: 1.55;
+}
+.preflight-reasons ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.preflight-note {
+  margin: 8px 0 0;
+  font-size: 0.78rem;
+  opacity: 0.86;
+}
+
 /* Cards */
 .card {
   background: var(--bg-card);

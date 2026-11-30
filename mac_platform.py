@@ -55,6 +55,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 from proxy_runtime import HakoRuntime
+from service_diagnostics import DIAGNOSTIC_KEYS, DIAGNOSTIC_LABELS, MAX_LOG_BYTES, inspect_log_diagnostics
 from audit_common import (check, cn_dns, count_log_tail, inspect_telemetry, read_json,
                           risk_root, risk_tags, safe_locale, simplified,
                           safe_parse_clash_yaml, safe_parse_surge_conf, RESTRICTED_TZS)
@@ -650,6 +651,141 @@ def inspect_device_registry(path):
     return result
 
 
+def inspect_claude_main_log_checks(log_path):
+    """Read-only tail audit of Claude Desktop main.log: startup proxy path & refusal class."""
+    path = Path(log_path)
+    try:
+        st = _state(path)
+    except OSError:
+        st = None
+    if st is None or not stat.S_ISREG(st.st_mode):
+        return (
+            check('claude_startup_proxy', 'Claude 启动代理路径（日志实测）', 'INFO',
+                  '未发现 Claude main.log', '未找到桌面端启动日志，无法确认启动时是否经过本地代理。'),
+            check('claude_service_refusal', 'Claude 服务端拒绝原因细分（main.log）', 'INFO',
+                  '未发现 Claude main.log', '未找到桌面端运行日志。'),
+        )
+    try:
+        with open(path, 'rb') as handle:
+            if st.st_size > MAX_LOG_BYTES:
+                handle.seek(-MAX_LOG_BYTES, os.SEEK_END)
+            raw = handle.read(MAX_LOG_BYTES)
+    except OSError:
+        return (
+            check('claude_startup_proxy', 'Claude 启动代理路径（日志实测）', 'INFO',
+                  'main.log 不可读取', '受权限或 IO 限制无法读取 Claude 启动日志。'),
+            check('claude_service_refusal', 'Claude 服务端拒绝原因细分（main.log）', 'INFO',
+                  'main.log 不可读取', '受权限或 IO 限制无法读取 Claude 运行日志。'),
+        )
+    text = raw.decode('utf-8', errors='replace')
+    # 1. Startup proxy resolution path (never expose raw proxy address/port)
+    proxy_modes = re.findall(r'\[bootPreconnect\]\s+proxy for https://claude\.ai resolved in \d+\s*ms\s*\(([^)]{1,120})\)', text)
+    if not proxy_modes:
+        proxy_chk = check('claude_startup_proxy', 'Claude 启动代理路径（日志实测）', 'INFO',
+                          '日志尾部未发现 bootPreconnect 代理记录',
+                          '仅检查最近 512KB 日志，未出现启动代理决策行。')
+    else:
+        latest_raw = proxy_modes[-1].strip().lower()
+        direct_count = sum(1 for m in proxy_modes if m.strip().lower() == 'direct')
+        if latest_raw == 'direct':
+            proxy_chk = check(
+                'claude_startup_proxy',
+                'Claude 启动代理路径（日志实测）',
+                'PASS',
+                f'最近启动为 direct（共 {len(proxy_modes)} 次记录，其中 direct {direct_count} 次）',
+                'Claude 自身启动日志显示未经过本地 HTTP/HTTPS 代理（直走系统网络/TUN 栈，未被本地解密代理转发）。',
+            )
+        elif any(tok in latest_raw for tok in ('127.0.0.1', 'localhost', '::1')):
+            proxy_chk = check(
+                'claude_startup_proxy',
+                'Claude 启动代理路径（日志实测）',
+                'WARN',
+                f'最近启动经过本机代理转发（共 {len(proxy_modes)} 次记录，direct {direct_count} 次）',
+                'Claude 启动日志显示请求经本机代理地址转发（已脱敏，不输出端口）。请确认仅为你本机 Clash/Surge 代理而非 HTTPS 解密代理。',
+                severity='high',
+            )
+            proxy_chk['fix_advice'] = '核对系统代理与环境变量，确保未将 Claude 转发至任何 HTTPS MITM 抓包/解密代理。'
+        else:
+            proxy_chk = check(
+                'claude_startup_proxy',
+                'Claude 启动代理路径（日志实测）',
+                'WARN',
+                f'最近启动经过显式代理转发（非 direct，共 {len(proxy_modes)} 次记录）',
+                'Claude 启动日志显示流量经显式代理转发（已脱敏）。请确认该代理未做 HTTPS 解密。',
+                severity='low',
+            )
+
+    # 2. Structured refusal / disconnect classification via service_diagnostics
+    diag = inspect_log_diagnostics(raw)
+    dcounts = diag.get('diagnostics') or {}
+    refused_403 = len(re.findall(r'\[my-access\]\s+API returned 403\s*\(refused\)', text))
+    involuntary_logout = len(re.findall(r'at the logout page\s*\(involuntary=1:\s*yes', text))
+    summary_parts = [f"{DIAGNOSTIC_LABELS[k]}={dcounts[k]}" for k in DIAGNOSTIC_KEYS if dcounts.get(k)]
+    if refused_403:
+        summary_parts.append(f'my-access 403 refused={refused_403}')
+    if involuntary_logout:
+        summary_parts.append(f'强制登出={involuntary_logout}')
+    observed_str = '；'.join(summary_parts) if summary_parts else '最近 512KB 日志无拒绝或异常错误码'
+
+    if dcounts.get('region_denied'):
+        ref_chk = check(
+            'claude_service_refusal',
+            'Claude 服务端拒绝原因细分（main.log）',
+            'FAIL',
+            observed_str,
+            '日志出现明确地区拒绝代码（非普通权限 403）。请核查出口国家与路由。',
+            severity='high',
+        )
+    elif dcounts.get('account_banned'):
+        ref_chk = check(
+            'claude_service_refusal',
+            'Claude 服务端拒绝原因细分（main.log）',
+            'FAIL',
+            observed_str,
+            '日志出现明确 account_banned 代码。若认为误封请通过官方支持渠道申诉（support.claude.com）。',
+            severity='high',
+        )
+    elif dcounts.get('permission_denied') or refused_403 or involuntary_logout:
+        ref_chk = check(
+            'claude_service_refusal',
+            'Claude 服务端拒绝原因细分（main.log）',
+            'WARN',
+            observed_str,
+            '检测到账号/组织权限级拒绝（403 refused / permission_error）或强制登出，未出现地区拦截代码。'
+            '这表明拒绝发生在服务端账号层，而不是本机地区或普通网络断流；本地日志无法得知服务端具体原因。',
+            severity='high',
+        )
+        ref_chk['fix_advice'] = '如认为账号被误限或误封，请通过官方申诉渠道（support.claude.com）核实；切勿把普通权限拒绝误当网络故障而反复重登。'
+    elif dcounts.get('ip_restricted'):
+        ref_chk = check(
+            'claude_service_refusal',
+            'Claude 服务端拒绝原因细分（main.log）',
+            'WARN',
+            observed_str,
+            '日志出现明确 IP 访问限制提示（可能为组织 IP 白名单或服务端限流），非地区封锁。',
+            severity='low',
+        )
+    elif any(dcounts.get(k) for k in ('edge_challenge', 'network_timeout', 'network_error', 'http_forbidden_unknown', 'http_error')):
+        ref_chk = check(
+            'claude_service_refusal',
+            'Claude 服务端拒绝原因细分（main.log）',
+            'WARN',
+            observed_str,
+            '日志尾部存在普通网络错误、人机挑战或原因未明的 HTTP 错误，未见地区拒绝或明确封禁代码。',
+            severity='low',
+        )
+    else:
+        ref_chk = check(
+            'claude_service_refusal',
+            'Claude 服务端拒绝原因细分（main.log）',
+            'PASS',
+            observed_str,
+            '最近 512KB 日志未检出地区拒绝、权限拒绝、强制登出或封禁代码（历史零计数不代表服务端未来状态）。',
+            severity='low',
+        )
+    return proxy_chk, ref_chk
+
+
 def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     home = _home(home)
     checks, inventory = [], []
@@ -721,6 +857,9 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     log_check["fix_advice"] = "仅在客户端复现当前错误，再对照本次公开探测和连接观察核查；不清理日志、安装标识或 Cookie。"
     checks.append(log_check)
     inv("运行日志", "~/Library/Logs/Claude/*.log", "历史日志窗口分类计数；不代表当前连接状态", observed, status)
+    proxy_chk, refusal_chk = inspect_claude_main_log_checks(logdir / "main.log")
+    checks.append(proxy_chk)
+    checks.append(refusal_chk)
     # Known third-party paths: existence only, no credential databases or broad TCC enumeration.
     for name in ("Cookies", "Network/Cookies", "Local Storage", "IndexedDB", "DIPS", "Cache", "config.json", "claude_desktop_config.json"):
         try:
@@ -775,6 +914,114 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     return dict(title="Claude v6 与全浏览器只读审计", checks=checks, inventory=inventory)
 
 
+KNOWN_MITM_CERT_KEYWORDS = (
+    'regionguard', 'telemetry filter', 'restricted https ca',
+    'charles', 'fiddler', 'mitmproxy', 'proxyman', 'burp',
+    'whistle', 'reqable', 'http toolkit',
+)
+
+
+def parse_trust_settings(dump_text):
+    """Parse `security dump-trust-settings` output into SSL-trusted cert records."""
+    trusted_mitm, trusted_other, denied_or_non_ssl = [], [], 0
+    if not dump_text:
+        return dict(mitm_ssl_roots=trusted_mitm, other_ssl_roots=trusted_other, other_entries=denied_or_non_ssl)
+    blocks = re.split(r'(?m)^Cert\s+\d+\s*:\s*', dump_text)
+    for block in blocks[1:]:
+        lines = block.splitlines()
+        if not lines:
+            continue
+        name = lines[0].strip()[:96]
+        body = "\n".join(lines[1:])
+        m_num = re.search(r'Number of trust settings\s*:\s*(\d+)', body)
+        num_settings = int(m_num.group(1)) if m_num else None
+        ssl_root = False
+        if num_settings == 0:
+            # In macOS SecTrustSettings, an empty trust-settings array means always trust as root.
+            ssl_root = True
+        else:
+            settings = re.split(r'(?m)^\s*Trust Setting\s+\d+\s*:', body)[1:]
+            for item in settings:
+                policy_m = re.search(r'Policy OID\s*:\s*(.+)', item)
+                result_m = re.search(r'Result Type\s*:\s*(.+)', item)
+                policy = policy_m.group(1).strip().upper() if policy_m else 'ALL'
+                result = result_m.group(1).strip() if result_m else 'kSecTrustSettingsResultTrustRoot'
+                is_ssl = (policy in ('ALL', 'SSL', 'TP_SSL')) or ('SSL' in policy)
+                is_root = result in ('kSecTrustSettingsResultTrustRoot', 'kSecTrustSettingsResultTrustAsRoot')
+                if is_ssl and is_root:
+                    ssl_root = True
+                    break
+        if ssl_root:
+            low = name.lower()
+            if any(word in low for word in KNOWN_MITM_CERT_KEYWORDS):
+                if name not in trusted_mitm:
+                    trusted_mitm.append(name)
+            else:
+                if name not in trusted_other:
+                    trusted_other.append(name)
+        else:
+            denied_or_non_ssl += 1
+    return dict(mitm_ssl_roots=trusted_mitm, other_ssl_roots=trusted_other, other_entries=denied_or_non_ssl)
+
+
+def inspect_custom_root_trust(run_cmd_fn):
+    """Audit both user and admin macOS trust settings for SSL MITM / retired RegionGuard roots."""
+    mitm_roots, other_roots = [], []
+    readable_any = False
+    for args in (['/usr/bin/security', 'dump-trust-settings'], ['/usr/bin/security', 'dump-trust-settings', '-d']):
+        rc, out, err = run_cmd_fn(args, timeout=4)
+        combined_err = (out + '\n' + err).lower()
+        if rc == 0:
+            readable_any = True
+            parsed = parse_trust_settings(out)
+            for name in parsed['mitm_ssl_roots']:
+                if name not in mitm_roots:
+                    mitm_roots.append(name)
+            for name in parsed['other_ssl_roots']:
+                if name not in other_roots:
+                    other_roots.append(name)
+        elif 'no trust settings were found' in combined_err or 'could not be found' in combined_err:
+            readable_any = True
+    if mitm_roots:
+        c = check(
+            'custom_root_trust',
+            '自定义 SSL 根证书信任状态',
+            'FAIL',
+            f"发现 {len(mitm_roots)} 张受信任的调试/历史遗留 SSL 根证书：{'、'.join(mitm_roots[:4])}",
+            '上述证书被系统信任为 SSL 根证书（即便当前未运行解密代理，残留的受信任根证书与私钥仍是严重安全风险，也会导致客户端信任链异常）。不自动修改钥匙串。',
+            severity='critical',
+        )
+        c['fix_advice'] = '先用 security remove-trusted-cert 撤销信任，再用 security delete-certificate 删除证书，并在「钥匙串访问 -> 登录 -> 密钥」删除对应私钥。'
+        c['fix_cmd'] = 'for n in "RegionGuard Telemetry Filter" "RegionGuard Restricted HTTPS CA"; do security find-certificate -c "$n" -p > /tmp/rg.pem 2>/dev/null && security remove-trusted-cert /tmp/rg.pem; done; rm -f /tmp/rg.pem'
+        return c
+    if other_roots:
+        return check(
+            'custom_root_trust',
+            '自定义 SSL 根证书信任状态',
+            'WARN',
+            f"发现 {len(other_roots)} 张其他自定义 SSL 根证书（可能为企业或本地开发证书）",
+            '未命中已知抓包代理或 RegionGuard 历史证书，但存在其他受信任的自定义 SSL 根；请自行确认是否为可信企业/开发证书。',
+            severity='low',
+        )
+    if readable_any:
+        return check(
+            'custom_root_trust',
+            '自定义 SSL 根证书信任状态',
+            'PASS',
+            '未发现受信任的调试代理或历史遗留 SSL 根证书',
+            '用户级与系统管理员级信任库均未发现已知抓包代理或 RegionGuard 历史 SSL 根证书。',
+            severity='low',
+        )
+    return check(
+        'custom_root_trust',
+        '自定义 SSL 根证书信任状态',
+        'INFO',
+        '信任设置不可读取',
+        '无法读取 security dump-trust-settings 输出，请手动在钥匙串访问中核对。',
+        severity='low',
+    )
+
+
 def _extra_system_checks(run_cmd_fn, home):
     """Retain legacy environment observations, projecting only state categories."""
     checks = []
@@ -796,11 +1043,7 @@ def _extra_system_checks(run_cmd_fn, home):
                 pass
     checks.append(check('mac_dns_state', '系统解析器上游（脱敏）', 'INFO' if rc or not total else ('WARN' if domestic else 'PASS'),
                         f'解析器地址={total}; 国内公共DNS={domestic}; 私网DNS={private}', '私网解析器与物理网卡并存需结合 TUN 路由复核；不展示解析器地址。'))
-    rc, trust, _ = run_cmd_fn(['/usr/bin/security', 'dump-trust-settings'], timeout=4)
-    mitm = any(word in trust.lower() for word in ('charles', 'fiddler', 'mitmproxy', 'proxyman', 'burp'))
-    checks.append(check('custom_root_trust', '自定义证书信任状态', 'WARN' if mitm else 'INFO',
-                        '检测到调试代理证书信任特征' if mitm else ('不可读取/未配置' if rc else '未发现已知调试代理特征'),
-                        '证书存在不证明当前正在解密流量；不读取私钥、不安装证书、不修改信任设置。'))
+    checks.append(inspect_custom_root_trust(run_cmd_fn))
     ntp_count, domestic_ntp, ntp_unknown = 0, 0, False
     try:
         with open('/etc/ntp.conf', encoding='utf-8', errors='replace') as handle:

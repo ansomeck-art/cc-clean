@@ -44,6 +44,16 @@
     <!-- Alert Banner (hidden by default) -->
     <div id="alertBanner" class="alert-banner hidden" role="alert"></div>
 
+    <!-- Pre-Flight Hard-Fact Gate (Backend + Browser Live Merge) -->
+    <section id="preflightGate" class="preflight-gate hidden" aria-live="polite">
+      <div class="preflight-head">
+        <span id="preflightBadge" class="badge info">--</span>
+        <strong id="preflightTitle">启动前硬事实门禁评估中...</strong>
+      </div>
+      <div id="preflightReasons" class="preflight-reasons"></div>
+      <p id="preflightNote" class="preflight-note"></p>
+    </section>
+
     <!-- Top Summary Cards -->
     <section class="summary-grid">
       <div class="card score-card">
@@ -144,13 +154,19 @@
       </div>
 
       <div class="protection-controls">
-        <label class="notify-toggle"><input type="checkbox" id="protectionEnabled" checked /> 异常时自动强制退出 Claude</label>
+        <label class="notify-toggle"><input type="checkbox" id="protectionEnabled" checked /> 开启本地实时守护</label>
+        <label class="select-wrap" for="protectionMode"><span>守护策略</span>
+          <select id="protectionMode">
+            <option value="alert" selected>仅告警（不强退）</option>
+            <option value="hard_leak">仅明确泄漏时强退 Claude</option>
+          </select>
+        </label>
         <label class="select-wrap" for="localGuardInterval"><span>本地检测</span>
           <select id="localGuardInterval"><option value="50">50 毫秒</option><option value="100" selected>100 毫秒</option><option value="250">250 毫秒</option><option value="500">500 毫秒</option></select>
         </label>
         <span id="protectionStatus" class="badge info" role="status" aria-live="polite">进程保护状态读取中</span>
         <span id="localTelemetryStatus" class="badge info" role="status" aria-live="polite">本地文件：读取中</span>
-        <p class="section-sub">文件保护仅在观察到明确中国大陆字段时退出 Claude Desktop 及其 Helper；缺少文化/地区字段、核验中、格式未知或结果陈旧只提示待观察。网络守护独立保留严格策略。强退可能丢失未保存内容，不会自动重开；暂停监控或关闭此开关后不再终止进程。</p>
+        <p class="section-sub">默认「仅告警（不强退）」只做实时提醒；切到「仅明确泄漏时强退」后，也仅在命中明确硬泄漏（出口进入受限区、公网路由或 Claude 连接绕过 TUN、TUN 掉线、本地文件出现明确中国大陆字段）时终止 Claude，不因网络超时、唤醒等待或缺少字段误杀。</p>
         <p id="localTelemetryDetails" class="section-sub"></p>
         <p class="section-sub">八组来源分别进行地区字段、仅元数据或日志码观察。仅元数据来源不核验地区；不读取 Cookie 值、安装标识值、MCP 配置正文或名称、离线队列正文。100ms 是检查周期，不能保证早于首次写入或上传。</p>
         <p id="protectionAction" class="section-sub" role="status" aria-live="polite"></p>

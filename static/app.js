@@ -52,6 +52,8 @@
     }
     const localInterval = $("localGuardInterval");
     if (localInterval && [50, 100, 250, 500].includes(prefs.local_interval_ms)) localInterval.value = String(prefs.local_interval_ms);
+    const protectionMode = $("protectionMode");
+    if (protectionMode && ["alert", "hard_leak"].includes(prefs.protection_mode)) protectionMode.value = prefs.protection_mode;
     const mode = $("runModeBadge");
     if (mode) mode.textContent = prefs.run_mode === "menubar" ? "菜单栏常驻模式" : "CLI 终端模式";
   }
@@ -453,20 +455,36 @@
       fix_cmd: "",
     });
 
-    // 0b. Browser IPv6-Only Direct Leak Check
+    // 0b. Browser IPv6-Only Direct Leak Check (distinguish dual-stack proxy node via fake-ip vs real local IPv6 leak)
+    const osChecks = (backendReport && backendReport.categories && backendReport.categories.os_system && backendReport.categories.os_system.checks) || [];
+    const localV6Off = osChecks.some((c) => c.id === "mac_ipv6_disabled" && c.status === "PASS")
+      && osChecks.some((c) => c.id === "mac_physical_ipv6" && c.status === "PASS");
     if (browserV6Only) {
-      checks.push({
-        id: "browser_ipv6_direct",
-        title: "浏览器 IPv6 直出泄漏实测 (api6.ipify.org)",
-        status: "FAIL",
-        severity: "critical",
-        observed: `浏览器可直连 IPv6: ${browserV6Only}`,
-        detail: "浏览器通过 IPv6 协议栈直接获取到了公网 IPv6 出口（即便 IPv4 走代理，现代浏览器的 Happy Eyeballs / QUIC 也会优先尝试 IPv6 直连，直接暴露真实宽带位置！）。",
-        fix_advice: isWin
-          ? "在 Windows 网络适配器属性中取消勾选「Internet 协议版本 6 (TCP/IPv6)」，并在 Clash 中设 ipv6: false。"
-          : "在 macOS 网络设置中关闭 IPv6，并在 Clash 中设 ipv6: false。",
-        fix_cmd: "",
-      });
+      if (localV6Off) {
+        checks.push({
+          id: "browser_ipv6_direct",
+          title: "浏览器 IPv6 通道实测 (api6.ipify.org)",
+          status: "INFO",
+          severity: "low",
+          observed: `远端代理节点双栈出口 IPv6: ${browserV6Only}（本机物理网卡 IPv6 已关闭）`,
+          detail: "本机物理网卡已关闭 IPv6 且无公网 IPv6；浏览器是通过 Clash fake-ip 走代理隧道由远端节点连出 IPv6，不属于本机宽带 IPv6 直连泄漏。",
+          fix_advice: "",
+          fix_cmd: "",
+        });
+      } else {
+        checks.push({
+          id: "browser_ipv6_direct",
+          title: "浏览器 IPv6 直出泄漏实测 (api6.ipify.org)",
+          status: "FAIL",
+          severity: "critical",
+          observed: `浏览器可直连 IPv6: ${browserV6Only}`,
+          detail: "浏览器通过 IPv6 协议栈获取到了公网 IPv6 出口，且本机物理网卡未确认关闭 IPv6（现代浏览器的 Happy Eyeballs / QUIC 可能优先尝试 IPv6 直连，存在暴露真实宽带位置的风险）。",
+          fix_advice: isWin
+            ? "在 Windows 网络适配器属性中取消勾选「Internet 协议版本 6 (TCP/IPv6)」，并在 Clash 中设 ipv6: false。"
+            : "在 macOS 网络设置中关闭 IPv6，并在 Clash 中设 ipv6: false。",
+          fix_cmd: "",
+        });
+      }
     } else {
       checks.push({
         id: "browser_ipv6_direct",
@@ -1035,6 +1053,64 @@
     return { title: "浏览器实时指纹实测 (当前浏览器直采)", checks };
   }
 
+  function renderPreflightGate(report, browserCat) {
+    const box = $("preflightGate");
+    const badge = $("preflightBadge");
+    const title = $("preflightTitle");
+    const reasonsEl = $("preflightReasons");
+    const noteEl = $("preflightNote");
+    if (!box || !report) return;
+    const base = report.preflight_gate || { status: "GO", block_reasons: [], caution_reasons: [], note: "" };
+    const blockReasons = Array.isArray(base.block_reasons) ? [...base.block_reasons] : [];
+    const cautionReasons = Array.isArray(base.caution_reasons) ? [...base.caution_reasons] : [];
+
+    if (browserCat && Array.isArray(browserCat.checks)) {
+      for (const chk of browserCat.checks) {
+        if (chk.id === "browser_ip_match" && chk.status === "FAIL") {
+          blockReasons.push(`浏览器直出 IP 与后端代理出口分叉（${chk.observed || "不一致"}）`);
+        } else if (chk.id === "browser_webrtc" && chk.status === "FAIL") {
+          blockReasons.push(`浏览器 WebRTC 暴露与代理不同的公网 IP（${chk.observed || ""}）`);
+        } else if (chk.id === "browser_timezone" && chk.status === "FAIL" && chk.severity === "critical") {
+          blockReasons.push(`浏览器 JS 时区暴露受限地区（${chk.observed || ""}）`);
+        } else if (chk.id === "browser_geolocation" && chk.status === "FAIL") {
+          blockReasons.push("浏览器 Geolocation 定位权限已授权 (granted)");
+        } else if (chk.id === "browser_timezone" && chk.status === "FAIL") {
+          cautionReasons.push(`浏览器 JS 时区与目标地区不一致（${chk.observed || ""}）`);
+        }
+      }
+    }
+
+    const status = blockReasons.length ? "BLOCK" : (cautionReasons.length ? "CAUTION" : "GO");
+    box.classList.remove("hidden", "gate-go", "gate-caution", "gate-block");
+    if (status === "BLOCK") {
+      box.classList.add("gate-block");
+      if (badge) { badge.className = "badge fail"; badge.textContent = "红灯 · 暂不建议打开"; }
+      if (title) title.textContent = `命中 ${blockReasons.length} 项硬事实异常，请先处理后再打开或登录 Claude`;
+    } else if (status === "CAUTION") {
+      box.classList.add("gate-caution");
+      if (badge) { badge.className = "badge warn"; badge.textContent = "黄灯 · 建议复核"; }
+      if (title) title.textContent = `硬条件已通过，但有 ${cautionReasons.length} 项参考提醒`;
+    } else {
+      box.classList.add("gate-go");
+      if (badge) { badge.className = "badge pass"; badge.textContent = "绿灯 · 硬条件通过"; }
+      if (title) title.textContent = "网络、路由、核心支付接口、系统设置与浏览器实测均未发现硬异常";
+    }
+
+    if (reasonsEl) {
+      const blocksHtml = blockReasons.length
+        ? `<div><strong>硬事实阻断项：</strong><ul>${blockReasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul></div>`
+        : "";
+      const cautionsHtml = cautionReasons.length
+        ? `<div><strong>黄灯参考项：</strong><ul>${cautionReasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul></div>`
+        : "";
+      reasonsEl.innerHTML = blocksHtml + cautionsHtml;
+    }
+    if (noteEl) {
+      const suffix = browserCat ? "（已合并浏览器直出 IP / WebRTC / JS 时区实测）" : "（正在等待浏览器实时采样完成后合并）";
+      noteEl.textContent = `${base.note || ""}${suffix}`;
+    }
+  }
+
   function renderSummary(report, browserCat) {
     const allCats = Object.values(report.categories || {});
     if (browserCat) allCats.push(browserCat);
@@ -1429,6 +1505,7 @@
       lastReport = report;
       browserCategory = null;
       applyPlatformUi(report);
+      renderPreflightGate(report, null);
       renderSummary(report, null);
       renderGeoipMatrix(report);
       renderDomainMatrix(report);
@@ -1443,6 +1520,7 @@
       lastReport = report;
       applyPlatformUi(report);
       browserCategory = browserResult;
+      renderPreflightGate(report, browserCategory);
       renderSummary(report, browserCategory);
       renderGeoipMatrix(report);
       renderDomainMatrix(report);
@@ -1766,6 +1844,7 @@
     if (!status) return;
     const checkbox = $("protectionEnabled");
     const interval = $("localGuardInterval");
+    const modeSelect = $("protectionMode");
     const action = $("protectionAction");
     if (!guard || typeof guard.supported !== "boolean") {
       protectionAvailable = false;
@@ -1777,6 +1856,7 @@
         checkbox.indeterminate = false;
       }
       if (interval) interval.disabled = true;
+      if (modeSelect) modeSelect.disabled = true;
       if (action) action.textContent = "";
       return;
     }
@@ -1788,6 +1868,10 @@
       else if (!preferenceSaving && typeof guard.enabled === "boolean") checkbox.checked = guard.enabled;
     }
     if (interval) interval.disabled = !guard.supported;
+    if (modeSelect) {
+      modeSelect.disabled = !guard.supported;
+      if (!preferenceSaving && ["alert", "hard_leak"].includes(guard.kill_policy)) modeSelect.value = guard.kill_policy;
+    }
     if (!guard.supported) {
       status.textContent = "此平台保留只读监测，未启用自动终止";
       status.className = "badge info";
@@ -1802,14 +1886,15 @@
       status.className = "badge info";
     } else {
       const blocked = guard.status === "blocked";
+      const policyTag = guard.kill_policy === "alert" ? "仅告警" : guard.kill_policy === "hard_leak" ? "硬泄漏强退" : "严格强退";
       const processUnconfirmed = blocked && (guard.reason_codes || []).some((code) =>
         code === "process_unknown" || code === "termination_denied");
       const condition = processUnconfirmed ? "进程处理未确认，请手动退出 Claude"
         : telemetry.state === "risk" ? "受检文件命中明确中国大陆字段"
-          : blocked ? "网络或进程保护条件未满足"
+          : blocked ? (guard.kill_policy === "alert" ? "检测到异常（仅告警，未强退）" : "网络或进程保护条件未满足")
             : guard.status === "safe" ? "网络已复核；文件未知仅待观察" : "网络条件校验中";
       status.className = `badge ${blocked || telemetry.state === "risk" ? "fail" : guard.status === "safe" ? "info" : "warn"}`;
-      status.textContent = `本地 ${guard.poll_interval_ms}ms · ${condition} · 最近采样 ${guard.last_sample_ms || 0}ms`;
+      status.textContent = `本地 ${guard.poll_interval_ms}ms · ${policyTag} · ${condition} · 最近采样 ${guard.last_sample_ms || 0}ms`;
     }
     if (action) action.textContent = `${(guard.reasons || []).join("；")}${guard.terminated_total ? ` · 累计强退指令 ${guard.terminated_total} 次` : ""}`;
   }
@@ -2111,6 +2196,9 @@
   if ($("localGuardInterval")) $("localGuardInterval").addEventListener("change", () => {
     savePreferences({ local_interval_ms: Number($("localGuardInterval").value) });
   });
+  if ($("protectionMode")) $("protectionMode").addEventListener("change", () => {
+    savePreferences({ protection_mode: $("protectionMode").value });
+  });
   if ($("notifyEnabled")) $("notifyEnabled").addEventListener("change", () => {
     savePreferences({ notify_enabled: $("notifyEnabled").checked });
   });
@@ -2165,6 +2253,7 @@
     $("protectionEnabled").indeterminate = true;
   }
   if ($("localGuardInterval")) $("localGuardInterval").disabled = true;
+  if ($("protectionMode")) $("protectionMode").disabled = true;
   prefsReady = refreshPreferences();
   monitorPollTimer = setInterval(() => {
     refreshPreferences();

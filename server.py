@@ -2393,6 +2393,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
     else:
         grade = "S"
     duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
+    preflight_gate = build_preflight_gate(categories, egress_summary, tp_results)
 
     return {
         "timestamp": now_iso(),
@@ -2413,13 +2414,122 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         "grade": grade,
         "total_penalty": penalty,
         "deductions": deductions,
+        "preflight_gate": preflight_gate,
+    }
+
+
+def build_preflight_gate(
+    categories: Dict[str, Any],
+    egress_summary: Dict[str, Any],
+    tp_results: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Compute hard-fact pre-flight readiness (GO / CAUTION / BLOCK).
+
+    Only verified hard facts can trigger BLOCK: restricted egress, TUN/route/DNS/IPv6/UDP
+    bypass, unreachable Stripe JS/API or explicit region redirect, restricted OS country/TZ,
+    or a known MITM/retired RegionGuard SSL root certificate. Noisy signals (bare-curl
+    cf-mitigated challenge, legacy statsig.anthropic.com, third-party Business classification)
+    are advisory CAUTION only and never block on their own.
+    """
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for cat in (categories or {}).values():
+        for chk in (cat.get("checks") or []):
+            cid = chk.get("id")
+            if cid:
+                by_id[cid] = chk
+
+    block_reasons: List[str] = []
+    caution_reasons: List[str] = []
+
+    def add_block(msg: str) -> None:
+        if msg and msg not in block_reasons:
+            block_reasons.append(msg)
+
+    def add_caution(msg: str) -> None:
+        if msg and msg not in caution_reasons:
+            caution_reasons.append(msg)
+
+    # 1. Egress in restricted country
+    eg_loc = str((egress_summary or {}).get("loc") or "").upper()
+    cf_chk = by_id.get("cf_trace") or {}
+    if eg_loc in RESTRICTED_COUNTRIES or (cf_chk.get("status") == "FAIL" and cf_chk.get("severity") == "critical"):
+        add_block(f"当前出口归属受限地区 ({eg_loc or '受限区'})")
+    elif cf_chk.get("status") == "FAIL":
+        add_caution(f"出口国家 ({eg_loc or '未知'}) 与当前所选目标地区不一致")
+
+    # 2. Hard network / route / DNS / IPv6 / UDP leaks
+    for cid, label in (
+        ("killswitch_routes", "未走 TUN 虚拟网卡或物理网卡路由优先于 TUN"),
+        ("ipv6_leak", "检测到真实 IPv6 直连或绕过目标地区泄漏"),
+        ("udp_stun_leak", "UDP STUN 出口与 TCP 代理不一致（存在 UDP 绕过泄漏）"),
+        ("edns_leak", "DNS/EDNS 解析出口命中 CN/HK/MO 受限地区"),
+    ):
+        chk = by_id.get(cid)
+        if chk and chk.get("status") == "FAIL":
+            add_block(label)
+
+    # 3. Hard payment / edge region failures (explicitly ignore legacy statsig & bare-curl cf_challenge)
+    stripe_failed = [
+        r.get("name", "Stripe")
+        for r in (tp_results or [])
+        if isinstance(r, dict)
+        and r.get("name") in {"Stripe JS", "Stripe API"}
+        and not r.get("ok")
+    ]
+    if stripe_failed:
+        add_block(f"核心支付接口不可达 ({'、'.join(stripe_failed)})")
+
+    edge_rows = [r for r in (tp_results or []) if isinstance(r, dict) and r.get("category") == "edge"]
+    if any(r.get("blocked") for r in edge_rows):
+        add_block("Claude 公开登录入口返回明确地区拒绝重定向")
+    elif any(r.get("cf_challenge") for r in edge_rows):
+        add_caution("无 Cookie 公开探测遇到 Cloudflare 人机挑战（不作为一票否决，以真实浏览器为准）")
+
+    # 4. Restricted OS country or timezone
+    for cid, label in (
+        ("sys_country", "系统级国家/地区仍设为受限地区"),
+        ("sys_timezone", "系统时区仍为受限地区（如 Asia/Shanghai）"),
+    ):
+        chk = by_id.get(cid)
+        if chk and chk.get("status") == "FAIL":
+            add_block(label)
+
+    # 5. Known MITM or retired RegionGuard SSL root certificates
+    for cid in ("custom_root_trust", "mitm_trust_certs"):
+        chk = by_id.get(cid)
+        if chk and chk.get("status") == "FAIL":
+            add_block(f"本机信任库存在调试代理或历史遗留 SSL 根证书（{chk.get('observed', '')}）")
+
+    # Non-blocking advisories
+    for cid, label in (
+        ("proxy_latency", "代理链路延迟偏高，易造成支付/验证码加载超时"),
+        ("claude_startup_proxy", "Claude 启动日志显示经过本地代理转发（请确认非 HTTPS 解密代理）"),
+        ("timezone_reboot", "修改系统时区后尚未重启，常驻进程可能缓存旧时区"),
+        ("auto_timezone", "自动设置时区仍开启"),
+        ("power_wake", "休眠后台唤醒设置可能造成代理瞬断"),
+        ("ip_reputation_signals", "第三方信誉库存在风险提示（仅供参考，不等于服务方结论）"),
+        ("geoip_consistency", "多 GeoIP 库对出口归属存在分歧"),
+    ):
+        chk = by_id.get(cid)
+        if chk and chk.get("status") in ("WARN", "FAIL"):
+            add_caution(label)
+
+    status = "BLOCK" if block_reasons else ("CAUTION" if caution_reasons else "GO")
+    return {
+        "status": status,
+        "block_reasons": block_reasons,
+        "caution_reasons": caution_reasons,
+        "note": "红灯仅依据受限出口、路由/DNS/IPv6/UDP 绕过、Stripe 核心不可达、受限系统设置或已知调试/遗留 SSL 根证书等硬事实；无 Cookie 弹盾、旧版 Statsig 与第三方商业段分类仅作黄灯参考。浏览器直出 IP 与 WebRTC 检查将在前端采样完成后合并。",
     }
 
 
 RUN_MODE = "cli"
 NATIVE_READY = False
 PREFS_DEFAULTS = {"target": "US", "interval_sec": 30, "auto_start_monitor": True, "notify_enabled": True,
-                  "protection_enabled": IS_MACOS, "local_interval_ms": 100}
+                  "protection_enabled": IS_MACOS, "local_interval_ms": 100, "protection_mode": "alert"}
+# 'alert': observe and notify only. 'hard_leak': terminate Claude only on an explicit,
+# observed leak (restricted egress, TUN/route bypass, CN fields in Claude's own files).
+PROTECTION_MODES = ("alert", "hard_leak")
 _PREFS_LOCK = threading.RLock()
 _PREFS = dict(PREFS_DEFAULTS)
 PULSE_LOCK = threading.Lock()
@@ -2459,6 +2569,8 @@ def _validate_prefs(changes):
     for key in ("auto_start_monitor", "notify_enabled", "protection_enabled"):
         if key in result and type(result[key]) is not bool:
             raise ValueError("preference must be boolean")
+    if "protection_mode" in result and result["protection_mode"] not in PROTECTION_MODES:
+        raise ValueError("protection mode must be alert or hard_leak")
     return result
 
 
@@ -2688,6 +2800,17 @@ class MonitorController:
             except Exception:
                 pass  # a UI listener cannot terminate the monitor
 
+    def _apply_kill_policy(self, prefs):
+        """Never let a missing/invalid preference fall back to the fail-closed library default."""
+        setter = getattr(self.protection, "set_kill_policy", None)
+        if not callable(setter):
+            return
+        mode = prefs.get("protection_mode")
+        try:
+            setter(mode if mode in PROTECTION_MODES else "alert")
+        except Exception:
+            pass
+
     def configure(self, target, interval, emit=True):
         with self._lock:
             changed = self._target != target or self._interval_sec != interval
@@ -2703,6 +2826,7 @@ class MonitorController:
                     self.traffic.invalidate(clear_actions=True)
                 except Exception:
                     self._traffic_error = '连接观察状态待复核'
+            self._apply_kill_policy(prefs)
             self.protection.configure(target, prefs["protection_enabled"], prefs["local_interval_ms"], interval)
             if (prefs["protection_enabled"] and not previous_protection.get("enabled")
                     and previous_protection.get("supported", True)):
@@ -2731,6 +2855,7 @@ class MonitorController:
             if self.protection is not None:
                 prefs = get_prefs()
                 try:
+                    self._apply_kill_policy(prefs)
                     self.protection.start(values["target"], prefs["protection_enabled"], prefs["local_interval_ms"], interval_sec)
                 except Exception:
                     with self._lock:
@@ -2829,7 +2954,8 @@ class MonitorController:
 
 
 PROTECTOR = FastProtector(connection_provider=CLAUDE_TRAFFIC.status,
-                          connection_acknowledge=CLAUDE_TRAFFIC.acknowledge)
+                          connection_acknowledge=CLAUDE_TRAFFIC.acknowledge,
+                          kill_policy="alert")
 MONITOR = MonitorController(protection=PROTECTOR, traffic=CLAUDE_TRAFFIC if IS_MACOS else None,
                             version_observer=CLIENT_VERSION if IS_MACOS else None)
 _load_prefs()
