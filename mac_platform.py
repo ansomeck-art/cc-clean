@@ -497,12 +497,19 @@ def scan_safari(home=None):
             domain = risk_root(str(row[0]).split(":")[0])
             if domain:
                 result[key][domain] = result[key].get(domain, 0) + 1
-    history_only = bool(result["itp_domains"] or result["history_domains"] or result["favicon_domains"])
-    result["status"] = "WARN" if result["domains"] else ("INFO" if history_only or result["denied"] or result["errors"] or result["limited"] else "PASS")
-    result["observed"] = TCC_DETAIL.split("。", 1)[0] if result["denied"] else f"站点残留={len(result['domains'])}; ITP={len(result['itp_domains'])}; 历史域={len(result['history_domains'])}"
-    result["detail"] = TCC_DETAIL if result["denied"] else ("部分数据不可读/扫描受限，未检出不代表无残留。" if result["errors"] or result["limited"] else "覆盖 Default 与 Custom/* 全部 Profile；只查询域名元数据，不读取 Cookie 值。")
-    if history_only and not result["domains"]:
-        result["detail"] += " ITP/历史/图标记录不等于仍保存登录凭据，也不能据此判定账号关联。"
+    # These are ordinary domain metadata, not evidence of active credentials,
+    # account correlation, a region restriction or a current network failure.
+    result["status"] = "INFO"
+    result["observed"] = f"站点域={len(result['domains'])}; ITP={len(result['itp_domains'])}; 历史域={len(result['history_domains'])}"
+    if result["denied"]:
+        result["observed"] += "; 部分读取未获验证（TCC）"
+        result["detail"] = "部分来源未获验证。" + TCC_DETAIL
+    elif result["errors"] or result["limited"]:
+        result["observed"] += "; 部分读取未获验证"
+        result["detail"] = "部分数据不可读/扫描受限，相关范围未获验证；未检出不代表无残留。"
+    else:
+        result["detail"] = "仅在固定 Safari Default 与 Custom/* 路径查询域名元数据，不读取 Cookie 值。"
+    result["detail"] += " 站点、ITP/历史/图标记录不等于仍保存登录凭据，也不能据此判定账号关联、地区风险或当前网络泄漏；零计数不证明安全。"
     return result
 
 
@@ -653,71 +660,88 @@ def inspect_device_registry(path):
 
 def inspect_claude_main_log_checks(log_path):
     """Read-only tail audit of Claude Desktop main.log: startup proxy path & refusal class."""
+    def historical_check(*args, **kwargs):
+        result = check(*args, **kwargs)
+        result['evidence_scope'] = 'historical'
+        return result
+
     path = Path(log_path)
+    state_unknown = False
     try:
         st = _state(path)
     except OSError:
         st = None
+        state_unknown = True
     if st is None or not stat.S_ISREG(st.st_mode):
+        unavailable = 'main.log 读取状态未知；未获验证' if state_unknown else '未发现常规 Claude main.log；未获验证'
         return (
-            check('claude_startup_proxy', 'Claude 启动代理路径（日志实测）', 'INFO',
-                  '未发现 Claude main.log', '未找到桌面端启动日志，无法确认启动时是否经过本地代理。'),
-            check('claude_service_refusal', 'Claude 服务端拒绝原因细分（main.log）', 'INFO',
-                  '未发现 Claude main.log', '未找到桌面端运行日志。'),
+            historical_check('claude_startup_proxy', 'Claude 历史日志窗口：启动代理决策', 'INFO',
+                             unavailable, '历史启动代理决策未获验证，不能判断当前连接路径。'),
+            historical_check('claude_service_refusal', 'Claude 历史日志窗口：服务拒绝分类', 'INFO',
+                             unavailable, '历史日志窗口未获验证，不能判断当前服务状态。'),
         )
     try:
+        window_limited = st.st_size > MAX_LOG_BYTES
         with open(path, 'rb') as handle:
-            if st.st_size > MAX_LOG_BYTES:
-                handle.seek(-MAX_LOG_BYTES, os.SEEK_END)
+            if window_limited:
+                # A tail beginning inside JSON/user content must not be parsed
+                # as an unstructured service-error line.
+                handle.seek(-MAX_LOG_BYTES - 1, os.SEEK_END)
+                previous = handle.read(1)
+            else:
+                previous = b'\n'
             raw = handle.read(MAX_LOG_BYTES)
+            if previous != b'\n':
+                raw = raw.partition(b'\n')[2]
     except OSError:
         return (
-            check('claude_startup_proxy', 'Claude 启动代理路径（日志实测）', 'INFO',
-                  'main.log 不可读取', '受权限或 IO 限制无法读取 Claude 启动日志。'),
-            check('claude_service_refusal', 'Claude 服务端拒绝原因细分（main.log）', 'INFO',
-                  'main.log 不可读取', '受权限或 IO 限制无法读取 Claude 运行日志。'),
+            historical_check('claude_startup_proxy', 'Claude 历史日志窗口：启动代理决策', 'INFO',
+                             'main.log 不可读取；未获验证', '受权限或 IO 限制，历史启动代理决策未获验证。'),
+            historical_check('claude_service_refusal', 'Claude 历史日志窗口：服务拒绝分类', 'INFO',
+                             'main.log 不可读取；未获验证', '受权限或 IO 限制，历史日志窗口未获验证，不能判断当前服务状态。'),
         )
     text = raw.decode('utf-8', errors='replace')
     # 1. Startup proxy resolution path (never expose raw proxy address/port)
     proxy_modes = re.findall(r'\[bootPreconnect\]\s+proxy for https://claude\.ai resolved in \d+\s*ms\s*\(([^)]{1,120})\)', text)
     if not proxy_modes:
-        proxy_chk = check('claude_startup_proxy', 'Claude 启动代理路径（日志实测）', 'INFO',
-                          '日志尾部未发现 bootPreconnect 代理记录',
-                          '仅检查最近 512KB 日志，未出现启动代理决策行。')
+        proxy_chk = historical_check('claude_startup_proxy', 'Claude 历史日志窗口：启动代理决策', 'INFO',
+                                     '历史日志窗口未发现启动代理记录；未获验证',
+                                     '仅检查尾部最多 512KiB 历史日志，未出现启动代理决策行，不能判断当前连接路径。')
     else:
         latest_raw = proxy_modes[-1].strip().lower()
         direct_count = sum(1 for m in proxy_modes if m.strip().lower() == 'direct')
         if latest_raw == 'direct':
-            proxy_chk = check(
+            proxy_chk = historical_check(
                 'claude_startup_proxy',
-                'Claude 启动代理路径（日志实测）',
-                'PASS',
-                f'最近启动为 direct（共 {len(proxy_modes)} 次记录，其中 direct {direct_count} 次）',
-                'Claude 自身启动日志显示未经过本地 HTTP/HTTPS 代理（直走系统网络/TUN 栈，未被本地解密代理转发）。',
+                'Claude 历史日志窗口：启动代理决策',
+                'INFO',
+                f'历史窗口最后一条启动决策为 direct（共 {len(proxy_modes)} 次记录，其中 direct {direct_count} 次）',
+                '仅反映该次启动的代理决策，不能证明当前连接经过 TUN、未被解密或全部流量已覆盖。',
             )
         elif any(tok in latest_raw for tok in ('127.0.0.1', 'localhost', '::1')):
-            proxy_chk = check(
+            proxy_chk = historical_check(
                 'claude_startup_proxy',
-                'Claude 启动代理路径（日志实测）',
+                'Claude 历史日志窗口：启动代理决策',
                 'WARN',
-                f'最近启动经过本机代理转发（共 {len(proxy_modes)} 次记录，direct {direct_count} 次）',
-                'Claude 启动日志显示请求经本机代理地址转发（已脱敏，不输出端口）。请确认仅为你本机 Clash/Surge 代理而非 HTTPS 解密代理。',
+                f'历史窗口最后一条启动决策经过本机代理（共 {len(proxy_modes)} 次记录，direct {direct_count} 次）',
+                '该次启动记录显示本机代理转发（不输出地址或端口）；本机代理存在不证明 HTTPS 解密，也不能判断当前连接路径。',
                 severity='high',
             )
-            proxy_chk['fix_advice'] = '核对系统代理与环境变量，确保未将 Claude 转发至任何 HTTPS MITM 抓包/解密代理。'
+            proxy_chk['fix_advice'] = '仅在复现当前问题时核对当前代理与连接观察；不根据历史代理决策修改系统配置。'
         else:
-            proxy_chk = check(
+            proxy_chk = historical_check(
                 'claude_startup_proxy',
-                'Claude 启动代理路径（日志实测）',
+                'Claude 历史日志窗口：启动代理决策',
                 'WARN',
-                f'最近启动经过显式代理转发（非 direct，共 {len(proxy_modes)} 次记录）',
-                'Claude 启动日志显示流量经显式代理转发（已脱敏）。请确认该代理未做 HTTPS 解密。',
+                f'历史窗口最后一条启动决策经过显式代理（非 direct，共 {len(proxy_modes)} 次记录）',
+                '该次启动记录显示显式代理转发（已脱敏）；不能据此判断 HTTPS 解密或当前连接路径。',
                 severity='low',
             )
 
     # 2. Structured refusal / disconnect classification via service_diagnostics
     diag = inspect_log_diagnostics(raw)
     dcounts = diag.get('diagnostics') or {}
+    verified = diag.get('state') == 'observed' and not diag.get('limited') and not window_limited
     refused_403 = len(re.findall(r'\[my-access\]\s+API returned 403\s*\(refused\)', text))
     involuntary_logout = len(re.findall(r'at the logout page\s*\(involuntary=1:\s*yes', text))
     summary_parts = [f"{DIAGNOSTIC_LABELS[k]}={dcounts[k]}" for k in DIAGNOSTIC_KEYS if dcounts.get(k)]
@@ -725,64 +749,68 @@ def inspect_claude_main_log_checks(log_path):
         summary_parts.append(f'my-access 403 refused={refused_403}')
     if involuntary_logout:
         summary_parts.append(f'强制登出={involuntary_logout}')
-    observed_str = '；'.join(summary_parts) if summary_parts else '最近 512KB 日志无拒绝或异常错误码'
+    observed_str = ('历史日志窗口分类计数：' if verified else '历史日志窗口未获验证；保留已识别分类计数：')
+    observed_str += '；'.join(summary_parts) if summary_parts else '受检字节未检出固定拒绝或异常代码'
 
     if dcounts.get('region_denied'):
-        ref_chk = check(
+        ref_chk = historical_check(
             'claude_service_refusal',
-            'Claude 服务端拒绝原因细分（main.log）',
+            'Claude 历史日志窗口：服务拒绝分类',
             'FAIL',
             observed_str,
-            '日志出现明确地区拒绝代码（非普通权限 403）。请核查出口国家与路由。',
+            '受检历史窗口出现明确地区拒绝代码（非普通权限 403），保留该证据；不能判断当前请求仍被拒绝。',
             severity='high',
         )
     elif dcounts.get('account_banned'):
-        ref_chk = check(
+        ref_chk = historical_check(
             'claude_service_refusal',
-            'Claude 服务端拒绝原因细分（main.log）',
+            'Claude 历史日志窗口：服务拒绝分类',
             'FAIL',
             observed_str,
-            '日志出现明确 account_banned 代码。若认为误封请通过官方支持渠道申诉（support.claude.com）。',
+            '受检历史窗口出现明确 account_banned 代码，保留该证据；不能判断当前账号状态。若当前仍复现明确封禁，可联系官方支持核实。',
             severity='high',
         )
     elif dcounts.get('permission_denied') or refused_403 or involuntary_logout:
-        ref_chk = check(
+        ref_chk = historical_check(
             'claude_service_refusal',
-            'Claude 服务端拒绝原因细分（main.log）',
+            'Claude 历史日志窗口：服务拒绝分类',
             'WARN',
             observed_str,
-            '检测到账号/组织权限级拒绝（403 refused / permission_error）或强制登出，未出现地区拦截代码。'
-            '这表明拒绝发生在服务端账号层，而不是本机地区或普通网络断流；本地日志无法得知服务端具体原因。',
+            '历史窗口检出权限拒绝、原因未明的 403 refused 或登出记录；这些记录不能单独确定账号/组织根因，'
+            '也不能排除 IP 策略或网络因素，不能据此判断当前请求仍在失败。',
             severity='high',
         )
-        ref_chk['fix_advice'] = '如认为账号被误限或误封，请通过官方申诉渠道（support.claude.com）核实；切勿把普通权限拒绝误当网络故障而反复重登。'
+        ref_chk['fix_advice'] = '仅在客户端复现当前错误，再对照本次公开探测与连接观察核查；权限拒绝、原因未明 403 和登出不等于封号，不清理日志、Cookie 或安装标识。'
     elif dcounts.get('ip_restricted'):
-        ref_chk = check(
+        ref_chk = historical_check(
             'claude_service_refusal',
-            'Claude 服务端拒绝原因细分（main.log）',
+            'Claude 历史日志窗口：服务拒绝分类',
             'WARN',
             observed_str,
-            '日志出现明确 IP 访问限制提示（可能为组织 IP 白名单或服务端限流），非地区封锁。',
+            '受检历史窗口出现明确 IP 访问限制提示，可能涉及组织 IP 策略；不能据此确定地区封锁或当前限制状态。',
             severity='low',
         )
     elif any(dcounts.get(k) for k in ('edge_challenge', 'network_timeout', 'network_error', 'http_forbidden_unknown', 'http_error')):
-        ref_chk = check(
+        ref_chk = historical_check(
             'claude_service_refusal',
-            'Claude 服务端拒绝原因细分（main.log）',
+            'Claude 历史日志窗口：服务拒绝分类',
             'WARN',
             observed_str,
-            '日志尾部存在普通网络错误、人机挑战或原因未明的 HTTP 错误，未见地区拒绝或明确封禁代码。',
+            '受检历史窗口存在网络错误、人机挑战或原因未明的 HTTP 错误；不能判断当前请求仍失败，也不能据此判定地区拒绝或封禁。',
             severity='low',
         )
     else:
-        ref_chk = check(
+        ref_chk = historical_check(
             'claude_service_refusal',
-            'Claude 服务端拒绝原因细分（main.log）',
-            'PASS',
+            'Claude 历史日志窗口：服务拒绝分类',
+            'INFO',
             observed_str,
-            '最近 512KB 日志未检出地区拒绝、权限拒绝、强制登出或封禁代码（历史零计数不代表服务端未来状态）。',
+            '受检字节未检出固定拒绝代码；历史零计数不能确认当前服务、账号或连接安全。',
             severity='low',
         )
+    ref_chk['detail'] += ' 仅覆盖尾部最多 512KiB 的历史窗口；同一行可能命中不同分类，不能相加当作故障次数。'
+    if not verified:
+        ref_chk['detail'] += ' 部分格式未知或扫描受限，相关范围未获验证。'
     return proxy_chk, ref_chk
 
 
@@ -854,6 +882,7 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     observed = f"日志={log_count}; " + "; ".join(f"{key}={value}" for key, value in counts.items()) + ("; 部分不可读" if log_unknown else "")
     log_check = check("claude_logs", "Claude v6 历史日志窗口分类计数", status, observed,
                       "每文件最多尾部 4MB 的历史记录；逐行互斥分类，不展示日志正文。历史遥测、设备或网络记录不表示当前仍在失败；部分不可读时该范围未获验证，零计数也不证明当前安全。")
+    log_check["evidence_scope"] = "historical"
     log_check["fix_advice"] = "仅在客户端复现当前错误，再对照本次公开探测和连接观察核查；不清理日志、安装标识或 Cookie。"
     checks.append(log_check)
     inv("运行日志", "~/Library/Logs/Claude/*.log", "历史日志窗口分类计数；不代表当前连接状态", observed, status)

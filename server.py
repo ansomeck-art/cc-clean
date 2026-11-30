@@ -42,8 +42,10 @@ from traffic_watch import ClaudeTrafficWatch
 from native_connections import native_backend_available
 from protection import FastProtector
 from scan_diagnostics import (DOMAIN_CONSISTENCY_DOMAINS, domain_consistency_check, edns_check,
-                              mac_killswitch_check, proxy_latency_check)
+                              mac_killswitch_check, proxy_latency_check,
+                              geoip_consistency_check, current_scan_summary)
 from reputation_diagnostics import build_reputation_diagnostics
+from probe_timing import TIMING_MARKER, parse_curl_timing
 from audit_common import count_log_tail, safe_parse_clash_yaml, safe_parse_surge_conf, inspect_telemetry
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
@@ -421,6 +423,18 @@ def curl_json(url: str, timeout: int = 6) -> Tuple[bool, Any, float, str]:
         return True, json.loads(body), ms, ""
     except Exception as exc:
         return False, None, ms, f"json error: {exc}"
+
+
+def curl_trace_fetch(url: str, timeout: int = 6):
+    """Use the existing public trace request to collect numeric curl phase times."""
+    trailer = TIMING_MARKER + ('%{http_code}|%{time_namelookup}|%{time_connect}|'
+                               '%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{num_redirects}')
+    cmd = _curl_base_cmd(timeout) + ['-L', '--write-out', trailer, url]
+    started = time.monotonic()
+    rc, out, err = run_cmd(cmd, timeout=timeout + 2, env=_network_env())
+    milliseconds = round((time.monotonic() - started) * 1000.0, 1)
+    body, timing = parse_curl_timing(out, milliseconds)
+    return rc == 0, body if rc == 0 else '', milliseconds, '' if rc == 0 else (err.strip() or 'request unavailable'), timing
 
 
 def parse_cf_trace(body: str) -> Dict[str, str]:
@@ -1040,13 +1054,15 @@ def service_response_check(telemetry):
     prefix = '历史日志分类计数（非当前故障）：' if observed else '日志观察未获验证；仅保留有效历史分类计数：'
     scope = '观察范围存在裁限，未覆盖完整日志历史。' if source.get('limited') is True else '仅覆盖本次观察已检查的日志字节。'
     legacy = '旧版来源未提供观察状态，当前服务状态仍未获验证。' if matches and source.get('state') is None else ''
-    return make_check('service_response_diagnostics', 'Claude 历史日志窗口：服务拒绝与网络错误分类',
+    result = make_check('service_response_diagnostics', 'Claude 历史日志窗口：服务拒绝与网络错误分类',
                       'WARN' if total or not observed else 'INFO',
                       prefix + ' · '.join(DIAGNOSTIC_LABELS[key] + ' ' + str(counts[key]) for key in DIAGNOSTIC_KEYS),
                       '这些是含启动时尾部记录的累计历史，不能判断当前请求仍在失败；同一行可命中不同分类，不能相加当作故障次数。'
                       + scope + legacy + '未解密上传或读取响应正文。403 未知不等于地区限制或封号；零计数不证明账号安全。',
                       '仅在客户端复现当前错误，并对照本次公开探测与连接观察核查；不清理日志、安装标识或 Cookie。',
                       severity='low')
+    result['evidence_scope'] = 'historical'
+    return result
 
 
 def client_version_check(snapshot):
@@ -1124,7 +1140,7 @@ def _ntp_probe(host: str = "", port: int = 123) -> Dict[str, Any]:
 # Category 2: Domain Split-Routing, DNS/EDNS, IPv6, UDP/STUN, Clock, Routes
 # ---------------------------------------------------------------------------
 def _trace_domain(domain: str) -> Dict[str, Any]:
-    ok, body, ms, err = curl_fetch(f"https://{domain}/cdn-cgi/trace", timeout=6)
+    ok, body, ms, err, timing = curl_trace_fetch(f"https://{domain}/cdn-cgi/trace", timeout=6)
     if not ok:
         error_kind, error_label = 'unavailable', '请求未完成；出口未核验'
         if isinstance(err, str) and re.search(r'\bcurl:\s*\(60\)', err[:4096]):
@@ -1150,6 +1166,7 @@ def _trace_domain(domain: str) -> Dict[str, Any]:
             "trace_state": "unavailable",
             "probe_source": "regionguard",
             "probe_error_kind": error_kind,
+            "timing": timing,
             "error": error_label,
         }
     parsed = parse_cf_trace(body)
@@ -1182,6 +1199,7 @@ def _trace_domain(domain: str) -> Dict[str, Any]:
         "trace_available": trace_available,
         "trace_state": trace_state,
         "probe_source": "regionguard",
+        "timing": timing,
         "error": "" if trace_available else ('HTTP 可达，但响应中的 trace 字段无效或不完整；出口未核验'
                                                if trace_state == 'invalid' else 'HTTP 可达，但未提供 Cloudflare trace，出口未核验'),
     }
@@ -1720,9 +1738,13 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         ripe_mm_res,
     ]
     for row in geoip_matrix:
-        cc = (row.get("country") or "").upper()
+        country = row.get('country')
+        cc = country.upper() if isinstance(country, str) else ''
         if row.get("status") != "OK":
             row["match"] = "ERR"
+        elif _reputation_geoip_for_egress(row, egress_ip).get('status') != 'OK':
+            row['match'] = 'WARN'
+            row['match_note'] = '未确认该来源结果属于本次出口，不参与地区一致性投票'
         elif cc == target_cfg["code"]:
             row["match"] = "PASS"
         elif cc in RESTRICTED_COUNTRIES:
@@ -1793,47 +1815,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             )
         )
 
-    ok_dbs = [r for r in geoip_matrix if r.get("status") == "OK" and r.get("country")]
-    restricted_dbs = [r for r in ok_dbs if r["country"].upper() in RESTRICTED_COUNTRIES]
-    mismatch_dbs = [r for r in ok_dbs if r["country"].upper() != target_cfg["code"]]
-    if restricted_dbs:
-        desc = ", ".join(f"{r['source']}={r['country']}" for r in restricted_dbs)
-        ip_checks.append(
-            make_check(
-                "geoip_consistency",
-                "11 大 GeoIP 数据库一致性",
-                "FAIL",
-                f"{len(ok_dbs) - len(mismatch_dbs)}/{len(ok_dbs)} 一致；受限库: {desc}",
-                f"部分 GeoIP 数据库将该 IP 识别为受限地区（{desc}），Stripe/hCaptcha/风控极易直接拒签。",
-                "更换全部主流 GeoIP 库均识别为目标地区的干净 IP。",
-                severity="critical",
-            )
-        )
-    elif mismatch_dbs:
-        desc = ", ".join(f"{r['source']}={r['country']}({r.get('city', '')})" for r in mismatch_dbs)
-        ip_checks.append(
-            make_check(
-                "geoip_consistency",
-                "11 大 GeoIP 数据库一致性",
-                "WARN",
-                f"{len(ok_dbs) - len(mismatch_dbs)}/{len(ok_dbs)} 一致；冲突: {desc}",
-                f"存在多库归属冲突（{desc}），常见于跨国广播/过户未同步的租赁段，部分第三方风控库仍按旧归属判定。",
-                "建议更换所有主流 GeoIP 库均一致的本土原生 IP。",
-                severity="high",
-            )
-        )
-    elif ok_dbs:
-        ip_checks.append(
-            make_check(
-                "geoip_consistency",
-                "11 大 GeoIP 数据库一致性",
-                "PASS",
-                f"{len(ok_dbs)}/{len(ok_dbs)} 全部匹配 {target_cfg['code']}",
-                "所有已响应的 GeoIP 数据库均一致归属目标国家。",
-            )
-        )
-    else:
-        ip_checks.append(make_check("geoip_consistency", "11 大 GeoIP 数据库一致性", "FAIL", "全部查询失败", "无法核验 GeoIP。", severity="high"))
+    ip_checks.append(geoip_consistency_check(geoip_matrix, egress_ip, target_cfg['code']))
 
     # Attribute proxy/hosting reports to their actual source. Allocation type,
     # registration text, PTR and city-level variation are reference evidence.
@@ -2134,7 +2116,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
 
     # EDNS / DNS leak
     edns_ok, edns_data, _, _ = edns_res
-    leak_checks.append(edns_check(edns_ok, edns_data, egress_ip, target_code))
+    leak_checks.append(edns_check(edns_ok, edns_data, egress_ip, target_code, http_trace=primary_trace))
 
     # IPv6 leak check (avoid false positive when curl -6 is mapped through IPv4 proxy without real IPv6)
     v6_ok, v6_body, _, v6_err = ipv6_res
@@ -2335,63 +2317,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         "claude_residue": cat_residue,
     }
 
-    counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "INFO": 0}
-    critical_fail = 0
-    high_fail = 0
-    high_warn = 0
-    low_warn = 0
-    deductions: List[Dict[str, Any]] = []
-    for cat in categories.values():
-        cat_title = cat.get("title", "")
-        for chk in cat["checks"]:
-            st = chk["status"]
-            sev = chk.get("severity", "low")
-            if st in counts:
-                counts[st] += 1
-            if st == "FAIL":
-                pts = 30 if sev == "critical" else 15
-                if sev == "critical":
-                    critical_fail += 1
-                else:
-                    high_fail += 1
-                deductions.append({
-                    "id": chk.get("id", ""),
-                    "category": cat_title,
-                    "title": chk.get("title", ""),
-                    "status": st,
-                    "severity": sev,
-                    "points": pts,
-                    "observed": chk.get("observed", ""),
-                })
-            elif st == "WARN":
-                pts = 6 if sev == "high" else 2
-                if sev == "high":
-                    high_warn += 1
-                else:
-                    low_warn += 1
-                deductions.append({
-                    "id": chk.get("id", ""),
-                    "category": cat_title,
-                    "title": chk.get("title", ""),
-                    "status": st,
-                    "severity": sev,
-                    "points": pts,
-                    "observed": chk.get("observed", ""),
-                })
-
-    deductions.sort(key=lambda x: x["points"], reverse=True)
-    penalty = critical_fail * 30 + high_fail * 15 + high_warn * 6 + low_warn * 2
-    score = max(0, min(100, 100 - penalty))
-    if critical_fail > 0 or score < 50:
-        grade = "D"
-    elif score < 70 or counts["FAIL"] > 0:
-        grade = "C"
-    elif score < 85 or high_warn > 0:
-        grade = "B"
-    elif score < 95:
-        grade = "A"
-    else:
-        grade = "S"
+    summary = current_scan_summary(categories)
     duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
     preflight_gate = build_preflight_gate(categories, egress_summary, tp_results)
 
@@ -2408,12 +2334,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         "third_party_matrix": tp_results,
         "claude_file_inventory": claude_file_inventory,
         "categories": categories,
-        "counts": counts,
-        "redline_count": critical_fail,
-        "overall_score": score,
-        "grade": grade,
-        "total_penalty": penalty,
-        "deductions": deductions,
+        **summary,
         "preflight_gate": preflight_gate,
     }
 
@@ -2967,7 +2888,7 @@ _load_pulse_history()
 # HTTP Server (Strictly Read-Only Detection & Scoring)
 # ---------------------------------------------------------------------------
 class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "RegionGuard/3.5.3"
+    server_version = "RegionGuard/3.5.4"
 
     def log_message(self, format: str, *args: Any) -> None:
         return

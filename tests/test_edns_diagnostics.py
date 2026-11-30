@@ -210,6 +210,55 @@ class EdnsDiagnosticsTests(unittest.TestCase):
         result = self.check(self.data(geo='China, PRIVATE-CITY'), target=None)
         self.assertEqual((result['status'], result['severity']), ('FAIL', 'critical'))
 
+    def verified_trace(self, **extra):
+        return dict(ip='8.8.8.8', loc='US', ok=True, reachable=True,
+                    trace_available=True, trace_state='verified', **extra)
+
+    def test_same_verified_http_address_with_foreign_geo_label_is_info(self):
+        result = edns_check(True, self.data(geo='Canada, PRIVATE-ISP'),
+                            '8.8.8.8', 'US', http_trace=self.verified_trace())
+        self.assertEqual(result['status'], 'INFO')
+        self.assertIn('同一地址', result['observed'])
+        self.assertIn('GeoIP 一致性检查仍保留', result['detail'])
+        self.assertNotIn('PRIVATE', json.dumps(result))
+        self.assertNotIn('8.8.8.8', json.dumps(result))
+
+    def test_restricted_dns_label_keeps_fail_despite_valid_same_http_exit(self):
+        for country in ('China', 'Hong Kong', 'Macao'):
+            with self.subTest(country=country):
+                result = edns_check(True, self.data(geo=country), '8.8.8.8', 'US',
+                                    http_trace=self.verified_trace())
+                self.assertEqual((result['status'], result['severity']), ('FAIL', 'critical'))
+
+    def test_invalid_partial_or_truthy_http_proof_cannot_reclassify_dns_country(self):
+        for change in ({'ok': False}, {'reachable': 1}, {'trace_available': 'true'},
+                       {'trace_state': 'missing'}, {'loc': 'XX'}, {'loc': 'CN'},
+                       {'ip': '1.1.1.1'}):
+            with self.subTest(change=change):
+                trace = {**self.verified_trace(), **change}
+                result = edns_check(True, self.data(geo='Canada'), '8.8.8.8', 'US', http_trace=trace)
+                self.assertEqual(result['status'], 'WARN')
+
+    def test_country_conflict_or_malformed_fields_still_warn_with_same_http_address(self):
+        for values in ({'countryCode': 'US'}, {'country_code': None}):
+            with self.subTest(values=values):
+                result = edns_check(True, self.data(geo='Canada', **values), '8.8.8.8', 'US',
+                                    http_trace=self.verified_trace())
+                self.assertEqual(result['status'], 'WARN')
+
+    def test_without_http_evidence_foreign_country_keeps_original_warning(self):
+        for trace in (None, {}, [], True, 'PRIVATE'):
+            with self.subTest(kind=type(trace).__name__):
+                result = edns_check(True, self.data(geo='Canada'), '8.8.8.8', 'US', http_trace=trace)
+                self.assertEqual(result['status'], 'WARN')
+
+    def test_equivalent_ipv6_can_match_dns_and_http_without_country_safety_claim(self):
+        data = self.data(address='2001:4860:4860::8888', geo='Canada')
+        trace = {**self.verified_trace(), 'ip': '2001:4860:4860:0:0:0:0:8888'}
+        result = edns_check(True, data, '2001:4860:4860::8888', 'US', http_trace=trace)
+        self.assertEqual(result['status'], 'INFO')
+        self.assertIn('不作全部 DNS 安全结论', result['detail'])
+
     def test_same_pure_contract_across_platforms_without_io(self):
         def forbidden(*args, **kwargs):
             raise AssertionError('EDNS classification must not perform I/O')
@@ -243,7 +292,7 @@ class EdnsDiagnosticsTests(unittest.TestCase):
             with self.subTest(expected=expected, ok=ok):
                 namespace = dict(edns_res=(ok, data, 1, 'PRIVATE-RAW-STDERR'),
                                  leak_checks=[], edns_check=edns_check,
-                                 egress_ip='8.8.8.8', target_code='US')
+                                 egress_ip='8.8.8.8', target_code='US', primary_trace={})
                 exec(code, namespace)
                 self.assertEqual(len(namespace['leak_checks']), 1)
                 result = namespace['leak_checks'][0]

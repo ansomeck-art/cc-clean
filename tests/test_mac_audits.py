@@ -104,7 +104,7 @@ class MacAuditTests(unittest.TestCase):
         self.write('Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Custom/SECRET-PROFILE-UUID/LocalStorage/item/origin', 'https://claude.ai')
         result = mac.scan_safari(self.home)
         self.assertIn('claude.ai', result['website_data_domains'])
-        self.assertEqual(result['status'], 'WARN')
+        self.assertEqual(result['status'], 'INFO')
         self.assertNotIn('SECRET-PROFILE-UUID', json.dumps(result))
 
     def test_safari_history_tcc_and_db_error_are_not_pass(self):

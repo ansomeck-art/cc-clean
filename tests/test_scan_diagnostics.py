@@ -127,6 +127,29 @@ class HttpDurationDiagnosticsTests(unittest.TestCase):
     def test_sample_limit_is_explicit_unknown(self):
         self.assertEqual(proxy_latency_check([self.row(10)] * 129)['status'], 'INFO')
 
+    def test_numeric_profile_explains_wall_time_without_changing_penalty(self):
+        timing = dict(http_code=200, dns_ms=2, connect_ready_ms=1800, tls_ready_ms=2300,
+                      ttfb_ms=2700, total_ms=2900, local_overhead_ms=100, redirects=0)
+        result = proxy_latency_check([self.row(3000, timing=timing)])
+        self.assertEqual((result['status'], result['severity']), ('WARN', 'high'))
+        self.assertIn('连接就绪 1800.0 ms', result['detail'])
+        self.assertIn('累计时刻', result['detail'])
+        self.assertIn('本地启动/调度差额 100.0 ms', result['detail'])
+        self.assertNotIn('未采集分阶段', result['detail'])
+
+    def test_bad_or_partial_timing_cannot_supply_fake_zero_phase(self):
+        for timing in ({'dns_ms': 'PRIVATE'}, {'dns_ms': 0}, None):
+            result = proxy_latency_check([self.row(3000, timing=timing)])
+            self.assertIn('未采集分阶段', result['detail'])
+            self.assertNotIn('PRIVATE', json.dumps(result))
+
+    def test_timing_from_failed_row_does_not_explain_completed_samples(self):
+        timing = dict(http_code=0, dns_ms=2, connect_ready_ms=0, tls_ready_ms=0,
+                      ttfb_ms=0, total_ms=6000, local_overhead_ms=1, redirects=0)
+        result = proxy_latency_check([self.row(3000), {'ok': False, 'latency_ms': 6001, 'timing': timing}])
+        self.assertIn('有效耗时 1/2', result['observed'])
+        self.assertIn('未采集分阶段', result['detail'])
+
 
 class PowerWakeDiagnosticsTests(unittest.TestCase):
     def profile(self, name='AC Power', powernap=0, tcpkeepalive=0, womp=0):

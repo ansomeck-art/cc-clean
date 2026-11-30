@@ -11,7 +11,7 @@ import server
 
 class TraceFailureTests(unittest.TestCase):
     def probe(self, ok, body='', error=''):
-        with patch.object(server, 'curl_fetch', return_value=(ok, body, 5123, error)) as fetch:
+        with patch.object(server, 'curl_trace_fetch', return_value=(ok, body, 5123, error, None)) as fetch:
             result = server._trace_domain('api.anthropic.com')
         fetch.assert_called_once_with('https://api.anthropic.com/cdn-cgi/trace', timeout=6)
         self.assertEqual(result['probe_source'], 'regionguard')
@@ -79,7 +79,7 @@ class TraceFailureTests(unittest.TestCase):
         for body, expected in (('<html>PRIVATE-HTML</html>', 'INFO'),
                                ('ip=PRIVATE-IP\nloc=US', 'WARN')):
             with self.subTest(expected=expected):
-                with patch.object(server, 'curl_fetch', return_value=(True, body, 123, '')):
+                with patch.object(server, 'curl_trace_fetch', return_value=(True, body, 123, '', None)):
                     incomplete = server._trace_domain('downloads.claude.ai')
                 rows = [dict(domain=domain, ok=True, reachable=True, trace_available=True,
                              trace_state='verified', ip='8.8.8.8', loc='US')

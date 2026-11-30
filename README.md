@@ -1,10 +1,20 @@
 # Region Guard
 
-本地地区、路由与浏览器环境检测工具。macOS 3.5.3 build 15 保留已授权的 Claude Desktop 进程保护：网络守护继续采用独立严格策略；文件保护仅在受检字段出现明确中国大陆标记时强退。缺少 Sentry culture、locale、timezone，核验中、格式未知或结果陈旧都只提示待观察，不凭这些文件未知状态强退。强退可能丢失未保存内容，恢复后不会自动重开 Claude。Windows 保留现有 CLI、只读审计和 EXE 打包入口。
+本地地区、路由与浏览器环境检测工具。macOS 3.5.4 build 16 保留已授权的 Claude Desktop 进程保护：网络守护继续采用独立严格策略；文件保护仅在受检字段出现明确中国大陆标记时强退。缺少 Sentry culture、locale、timezone，核验中、格式未知或结果陈旧都只提示待观察，不凭这些文件未知状态强退。强退可能丢失未保存内容，恢复后不会自动重开 Claude。Windows 保留现有 CLI、只读审计和 EXE 打包入口。
+
+3.5.4 将四类明确历史视图与当前扫描分开：后台服务日志、main.log 拒绝分类、旧七类日志计数及历史启动代理决策保留 WARN/FAIL 与计数、读取限制，但不扣当前扫描分；明确历史地区拒绝或封禁不会改成 PASS。普通权限拒绝、原因未明的 403 和登出不能单独确定账号根因，也不能排除 IP 策略或网络因素。Safari 正常站点、ITP、历史域名元数据为 INFO，保留计数；存在或零计数均不证明账号关联、地区风险或网络安全，不删除日志、Cookie、ITP 或历史数据。
+
+GeoIP 一致性只比较属于同一出口地址、国家字段有效的固定来源；同址 US/CA/AU 分歧仍保留，不据此推断租赁段、支付拒绝或账号封禁。只有 DNS 与有效 HTTP trace 已证实同址且 HTTP 国家符合目标时，非受限 DNS 标签分歧才列 INFO，并提示核查 GeoIP 来源差异；这不是 DNS 安全 PASS。明确 CN/HK/MO 仍优先 FAIL。现有 HTTP 探测增加 curl 的 DNS、连接就绪、TLS 就绪、首字节和总耗时累计读数，不增加探测请求；性能提示继续依据完整请求墙钟耗时及原 1200/2500ms 阈值，不用较快的子阶段替代总耗时，也不把累计读数相加或当作 RTT。
+
+本轮已只读核对 Claude 安装版本 7.37095.0 的签名完整性与三个既有字段来源的可解析性，并确认版本提醒；只更新 RegionGuard 自身版本基线，不代表整个客户端或账号安全。用户另行授权系统时区从 America/New_York 调整至 America/Chicago，以及仅交流电源的 `womp` / `tcpkeepalive` 从 1 改为 0；这些系统变更尚未执行，仍需用户在本机完成管理员验证。关闭相关网络唤醒可能影响睡眠期间远程连接；它们不是自动守护动作，也不改变代理或路由。
+
+3.5.4 build 16 已部署至 `dist/RegionGuard.app`：Python 3.12 的 746 项全过，Python 3.9 运行 746 项、744 项通过、2 项可选历史加密夹具按预期跳过；8 个 CJS 脚本、原生守护冒烟、应用验签与只读 DMG 的 19 项布尔门禁全部通过，新包结果绑定实际/期望版本、构建号与镜像 SHA-256。原偏好及 `kill_policy` 逐字节未变，真实终止指令 0，没有为验收启动或终止真实 Claude。
+
+2026-11-30 的真实 Safari 验收为 **61 分、37 PASS、6 WARN、1 FAIL、34 INFO**；另列历史 4 项（原 WARN 2、INFO 2），当前扣分为 0。第三方 IP 信誉冲突仍为 FAIL；GeoIP 分歧、域名请求未完整核验、实际约 4 秒 HTTP 耗时、断隧道阻断未验证，以及尚未执行的时区/交流电源维护仍为 WARN。Safari 正常元数据和已证实同址的 EDNS 标签分歧为 INFO，版本无待复核提醒。这是单次观测，不证明全部警告已解决或网络长期稳定；详细阶段计时、包摘要与操作边界见 [验收记录](docs/ACCEPTANCE.md)。
 
 3.5.3 修复 EDNS 输入核验：缺失、空值或畸形字段保留 WARN，避免空值崩溃及空地址互相相等被误判 PASS；只按固定明确国家标记判断，mobile、telecom、unicom 等泛词不作为中国 DNS 证据。有效响应中明确 CN/HK/MO 标记优先于同址或目标国家词，仍判 FAIL；无明确国家时同址也不算国家核验通过。不回显响应地址、地理原文或原始错误。通过仅代表本次 DNS 测试，不保证全部 DNS 或 Claude 流量无泄漏。
 
-本轮保持配置不变复测后，原来的两域出口未知与 EDNS 超时已恢复，真实 Safari 显示 **6 WARN、0 FAIL**：约 4 秒 HTTP 耗时、信誉来源分歧、断隧道阻断未验证、两项历史日志提示和网络唤醒开启仍如实保留。没有修改 Hako、DNS、路由或电源；两项支付规则变更提案仍需用户明确允许原只读约束的例外，尚未执行。该结果是本轮观察，不能证明故障永久消失。
+3.5.3 当轮保持配置不变复测后，原来的两域出口未知与 EDNS 超时恢复，真实 Safari 显示 **6 WARN、0 FAIL**：约 4 秒 HTTP 耗时、信誉来源分歧、断隧道阻断未验证、两项历史日志提示和网络唤醒开启仍如实保留。当轮没有修改 Hako、DNS、路由或电源；两项支付规则变更提案仍未执行。该历史结果不能替代新版本验收，也不能证明故障永久消失。
 
 3.5.2 明确区分主动网络探测与 Claude 当前连接。打开检查页会自动进行一次全面体检，由 RegionGuard 请求公开检测端点，不需要启动 Claude，也不使用 Claude 账号凭据；后台 Pulse 在监控开启时继续独立复核。单次连接失败、超时或无效 trace 只表示出口尚未核验，保留 WARN；只有有效 trace 已证实国家或公网出口差异才判 FAIL。HTTP 可达但未提供 trace 为 INFO。该修正只涉及全面体检诊断，不改变独立网络与进程保护策略。
 
@@ -22,9 +32,9 @@
 
 3.1.1 修正诊断误报，并增加「支付接口 VPN / 代理实时分流」：在本次扫描期间通过当前用户的 Hako 本地 Unix socket，只读核对 Stripe JS、API 与 Radar 新连接使用的传输类型。HTTP 可达与代理接管分别报告；未捕获路由不算通过。报告不会输出节点名、服务器地址、连接标识或其他应用的访问记录。
 
-Hako 的原生 Packet Tunnel 不以 Mihomo YAML 的 `auto-route` / `strict-route` 字段判断。正常安装标识、无组织绑定的 CLF 缓存、普通 Sentry 状态、输入法/语言资源、Safari 仅 ITP/历史元数据和定位权限 `prompt` 作为 INFO；实际错误、敏感权限已授权、站点存储和读取受限仍分别保留原有风险或未知状态。没有提供 Cloudflare trace 的 HTTP 响应不能证明出口一致。
+Hako 的原生 Packet Tunnel 不以 Mihomo YAML 的 `auto-route` / `strict-route` 字段判断。正常安装标识、无组织绑定的 CLF 缓存、普通 Sentry 状态、输入法/语言资源、Safari 正常站点/ITP/历史元数据和定位权限 `prompt` 作为 INFO；实际错误、敏感权限已授权和其他浏览器检查分别报告，读取受限明确未获验证。没有提供 Cloudflare trace 的 HTTP 响应不能证明出口一致。
 
-旧版 `statsig.anthropic.com` 不再作为支付必达项；失败时额外查公共 DNS，只有 NXDOMAIN 才标注为旧域名不可解析，DNS 未确认仍保留警告。当前核心与桌面网络域名参见 [Anthropic 官方网络要求](https://code.claude.com/docs/en/network-config#network-access-requirements)。IP 信誉、真实高延迟、网络唤醒、日志错误和未验证的系统级断隧道阻断不会通过修改评分或清理数据消除。
+旧版 `statsig.anthropic.com` 不再作为支付必达项；失败时额外查公共 DNS，只有 NXDOMAIN 才标注为旧域名不可解析，DNS 未确认仍保留警告。当前核心与桌面网络域名参见 [Anthropic 官方网络要求](https://code.claude.com/docs/en/network-config#network-access-requirements)。IP 信誉、真实高延迟、网络唤醒和未验证的系统级断隧道阻断继续如实报告；历史日志单列保留，不重复当作当前故障扣分，也不通过清理数据消除证据。
 
 ## macOS 启动
 
@@ -69,7 +79,7 @@ REGIONGUARD_BUILD_ARCH=universal2 ./build-macos-app.sh
 - 只读配置解析仅保留白名单状态，不输出密码、Token、Cookie、节点或账号标识原文；数据库审计仅查询域名元数据。多源文件守护只输出固定来源/字段类型、状态、分类码计数和数值证据；Cookie、安装标识、MCP 与队列来源仅观察文件元数据。当前版本不解密 HTTPS，不检查上传正文；只读连接来源与服务响应分类不能证明全部流量已覆盖。
 - SQLite 复制数据库及 WAL/SHM 到自己的临时目录，再以只读模式查询；源数据库不写入。权限拒绝、数据库变化或扫描受限不算通过。
 - Safari 只扫描固定沙箱子路径和 Default/Custom Profiles；不会盲目枚举 Containers、Group Containers 或废纸篓。TCC 拒绝明确显示未读取，用户可自行授予完全磁盘访问权限或在 Safari 内核对。
-- 所有系统优化仅以报告/可审阅说明呈现。方案中的自动写入 LaunchAgent 与核心只读约束冲突，因此菜单栏只显示自启状态，并提供系统「登录项与扩展」的手动配置说明。
+- 常规系统优化仅以报告/可审阅说明呈现；本轮另行授权的时区与交流电源维护需本机管理员验证，当前未执行，不由守护自动修改。方案中的自动写入 LaunchAgent 与核心只读约束冲突，因此菜单栏只显示自启状态，并提供系统「登录项与扩展」的手动配置说明。
 - 持久写入仅包含 RegionGuard 自己的运行状态、偏好、最近 500 条 Pulse 和最近 100 条保护事件；`protection-events.jsonl` 记录状态和强退指令统计，不保存敏感原文。打包构建与临时快照只清理自身生成的文件。退出只移除自己的运行标记，不移除实例锁 inode。
 
 macOS 运行数据位于 `~/Library/Application Support/RegionGuard/`（目录 0700，文件 0600），始终位于 `.app`/镜像外。Windows 使用 `%LOCALAPPDATA%\RegionGuard`；其他平台使用 `~/.local/share/region-guard`。无法创建时回退私有临时目录。
@@ -115,12 +125,13 @@ node tests/test_preferences.cjs
 node tests/test_guard_ui.cjs
 node tests/test_diagnostic_rows.cjs
 node tests/test_telemetry_filter.cjs
+node tests/test_history_scoring.cjs
 python3 -m py_compile server.py mac_platform.py win_platform.py tray_app.py audit_common.py protection.py mac_guard.py
 node --check static/app.js
 .venv-macos/bin/python tests/smoke_macos_ui.py
 .venv-macos/bin/python tests/smoke_fast_protection.py
 .venv-macos/bin/python tests/smoke_entrypoint.py
-.venv-macos/bin/python tests/smoke_packaged_macos.py
+.venv-macos/bin/python tests/smoke_packaged_macos.py --expected-version 3.5.4 --expected-build 16
 ```
 
 单测使用临时目录、模拟系统命令/信号与 loopback HTTP，不请求外网、不改系统。快速保护冒烟测试读取真实内核并对故障状态做逻辑注入，只向其自己创建的可丢弃子进程发送实际终止信号，不终止真实 Claude、不改变网络。结果写入 `build/fast-protection-smoke.json`。Shell/真实包冒烟使用自身隔离状态目录，不改动用户正在运行的旧实例或偏好；会运行所构建的应用和真实浏览器，不切断系统网络。历史和本轮验收范围见 [验收记录](docs/ACCEPTANCE.md)。

@@ -175,7 +175,7 @@ class HardeningTests(unittest.TestCase):
                 encoding='utf-8',
             )
             proxy_chk, ref_chk = mac_platform.inspect_claude_main_log_checks(log)
-            self.assertEqual(proxy_chk['status'], 'PASS')
+            self.assertEqual(proxy_chk['status'], 'INFO')
             self.assertIn('direct', proxy_chk['observed'])
             self.assertEqual(ref_chk['status'], 'WARN')
             self.assertIn('403 refused=1', ref_chk['observed'])

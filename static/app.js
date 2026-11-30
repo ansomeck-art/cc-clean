@@ -1111,11 +1111,18 @@
     }
   }
 
+  function isHistoricalCheck(check) {
+    return Boolean(check && check.evidence_scope === "historical" &&
+      ["service_response_diagnostics", "claude_service_refusal", "claude_logs", "claude_startup_proxy"].includes(check.id));
+  }
+
   function renderSummary(report, browserCat) {
     const allCats = Object.values(report.categories || {});
     if (browserCat) allCats.push(browserCat);
 
     const counts = { PASS: 0, WARN: 0, FAIL: 0, INFO: 0 };
+    const historicalCounts = { PASS: 0, WARN: 0, FAIL: 0, INFO: 0 };
+    const historyEntries = [];
     let criticalFail = 0;
     let highFail = 0;
     let highWarn = 0;
@@ -1127,6 +1134,12 @@
       for (const chk of cat.checks || []) {
         const st = chk.status;
         const sev = chk.severity || (st === "FAIL" ? "high" : "low");
+        if (isHistoricalCheck(chk)) {
+          if (Object.prototype.hasOwnProperty.call(historicalCounts, st)) historicalCounts[st] += 1;
+          historyEntries.push({ status: st, critical: sev === "critical" && st === "FAIL", catTitle,
+            title: chk.title || chk.id, observed: chk.observed || chk.detail || "" });
+          continue;
+        }
         if (counts[st] !== undefined) counts[st] += 1;
         if (st === "FAIL") {
           const pts = sev === "critical" ? 30 : 15;
@@ -1160,6 +1173,9 @@
 
     const penalty = criticalFail * 30 + highFail * 15 + highWarn * 6 + lowWarn * 2;
     const score = Math.max(0, Math.min(100, 100 - penalty));
+    const historyNote = historyEntries.length
+      ? `历史提示 ${historyEntries.length} 项（原 FAIL ${historicalCounts.FAIL} · WARN ${historicalCounts.WARN}），这些历史项扣分 0；原状态与计数保留，不能据此判断当前仍在失败。`
+      : "";
     $("scoreValue").textContent = String(score);
 
     // Render Grade & Score Deduction Breakdown Table (Read-Only)
@@ -1181,25 +1197,25 @@
         gradeCls = "badge pass";
       }
       gradeBadge.className = gradeCls;
-      gradeBadge.textContent = `${gradeTxt} (${score}分)`;
+      gradeBadge.textContent = `当前 ${gradeTxt} (${score}分)`;
     }
 
     const formulaEl = $("scoreFormulaText");
     if (formulaEl) {
       formulaEl.textContent =
-        `扣分公式：100 - 致命红线(${criticalFail}×30) - 高危FAIL(${highFail}×15) - 高风险WARN(${highWarn}×6) - 轻度WARN(${lowWarn}×2) = ${score} 分（总扣 ${penalty} 分，最低 0 分）`;
+        `当前环境扣分公式：100 - 致命红线(${criticalFail}×30) - 高危FAIL(${highFail}×15) - 高风险WARN(${highWarn}×6) - 轻度WARN(${lowWarn}×2) = ${score} 分（总扣 ${penalty} 分，最低 0 分）${historyNote ? `。${historyNote}` : ""}`;
     }
 
     const dedBadge = $("deductionCountBadge");
     if (dedBadge) {
-      dedBadge.className = deductions.length ? (criticalFail || highFail ? "badge fail" : "badge warn") : "badge pass";
-      dedBadge.textContent = deductions.length ? `共 ${deductions.length} 项扣分 (-${penalty} 分)` : "满分 0 扣分";
+      dedBadge.className = deductions.length ? (criticalFail || highFail ? "badge fail" : "badge warn") : historyEntries.length ? "badge info" : "badge pass";
+      dedBadge.textContent = deductions.length ? `当前 ${deductions.length} 项扣分 (-${penalty} 分)` : "当前环境 0 扣分";
     }
 
     const dedBody = $("deductionBody");
     if (dedBody) {
       if (!deductions.length) {
-        dedBody.innerHTML = `<tr><td colspan="5" class="empty-cell">🎉 当前无任何扣分项，所有已检维度全部通过！</td></tr>`;
+        dedBody.innerHTML = `<tr><td colspan="5" class="empty-cell">当前环境无扣分项；INFO 或未验证项不等于全部通过。</td></tr>`;
       } else {
         deductions.sort((a, b) => b.pts - a.pts);
         dedBody.innerHTML = deductions
@@ -1219,6 +1235,13 @@
           })
           .join("");
       }
+      dedBody.innerHTML += historyEntries.map((entry) => `<tr class="${entry.status === "FAIL" ? "row-danger" : entry.status === "WARN" ? "row-conflict" : ""}">
+        <td class="mono">0（历史）</td>
+        <td>${entry.critical ? `<span class="badge redline">历史红码</span>` : ""}${badgeHtml(entry.status)}</td>
+        <td>${escapeHtml(entry.catTitle)}</td>
+        <td><strong>${escapeHtml(entry.title)}</strong><div>历史提示 · 不计当前环境分</div></td>
+        <td class="mono wrap-cell">${escapeHtml(entry.observed)}</td>
+      </tr>`).join("");
     }
 
     const circumference = 326.7;
@@ -1230,10 +1253,10 @@
     if (redlineEl) {
       if (criticalFail > 0) {
         redlineEl.className = "redline-banner fail";
-        redlineEl.textContent = `🚨 致命红线: ${criticalFail} 项（存在真实泄漏/受限地区暴露）`;
+        redlineEl.textContent = `🚨 当前致命红线: ${criticalFail} 项（存在真实泄漏/受限地区暴露）`;
       } else {
         redlineEl.className = "redline-banner pass";
-        redlineEl.textContent = "✅ 致命红线: 0 项";
+        redlineEl.textContent = "✅ 当前致命红线: 0 项";
       }
     }
 
@@ -1254,6 +1277,7 @@
       $("verdictTitle").textContent = "环境一致性良好";
       $("verdictDesc").textContent = "未发现致命红线或高危冲突项，可留意少量低风险提示。";
     }
+    if (historyNote) $("verdictDesc").textContent += ` ${historyNote}`;
 
     $("cntPass").textContent = String(counts.PASS);
     $("cntWarn").textContent = String(counts.WARN);
@@ -1429,12 +1453,15 @@
             <div class="check-detail">当前筛选条件下无匹配项。</div>
           </div>`;
         }
-        const failCnt = checks.filter((c) => c.status === "FAIL").length;
-        const warnCnt = checks.filter((c) => c.status === "WARN").length;
-        const catBadge = failCnt ? "FAIL" : warnCnt ? "WARN" : checks.every((check) => check.status === "PASS") ? "PASS" : "INFO";
+        const currentChecks = checks.filter((check) => !isHistoricalCheck(check));
+        const historicalChecks = checks.filter(isHistoricalCheck);
+        const failCnt = currentChecks.filter((c) => c.status === "FAIL").length;
+        const warnCnt = currentChecks.filter((c) => c.status === "WARN").length;
+        const catBadge = failCnt ? "FAIL" : warnCnt ? "WARN" : currentChecks.length && currentChecks.every((check) => check.status === "PASS") ? "PASS" : "INFO";
 
         const itemsHtml = checks
           .map((c) => {
+            const historical = isHistoricalCheck(c);
             const stCls = `status-${String(c.status || "info").toLowerCase()}`;
             let fixBlock = "";
             if (c.fix_advice || c.fix_cmd) {
@@ -1447,12 +1474,13 @@
                 }
               </div>`;
             }
-            const redBadge = c.severity === "critical" && c.status === "FAIL" ? `<span class="badge redline">红线</span>` : "";
+            const redBadge = c.severity === "critical" && c.status === "FAIL" ? `<span class="badge redline">${historical ? "历史红码" : "红线"}</span>` : "";
             return `<div class="check-item ${stCls}">
               <div class="check-top">
                 <span class="check-title">${escapeHtml(c.title)}</span>
                 <div class="check-badges">${redBadge}${badgeHtml(c.status)}</div>
               </div>
+              ${historical ? `<div class="check-detail">历史提示 · 当前 0 扣分；原状态与计数保留，不代表当前仍在失败。</div>` : ""}
               <div class="check-observed">${escapeHtml(c.observed)}</div>
               <div class="check-detail">${escapeHtml(c.detail)}</div>
               ${fixBlock}
@@ -1462,8 +1490,8 @@
 
         return `<div class="card cat-card">
           <div class="cat-head">
-            <h3>${escapeHtml(cat.title)}</h3>
-            ${badgeHtml(catBadge)}
+            <div><h3>${escapeHtml(cat.title)}</h3>${historicalChecks.length ? `<div class="check-detail">历史提示 ${historicalChecks.length} 项 · 0 扣分</div>` : ""}</div>
+            <div>当前 ${badgeHtml(catBadge)}</div>
           </div>
           ${itemsHtml}
         </div>`;

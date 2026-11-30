@@ -98,13 +98,12 @@ def proxy_latency_check(domain_rows):
     this function.  Missing/failed samples prevent a fast subset becoming PASS.
     """
     title = "完整 HTTP 探测耗时与超时风险"
-    limitation = ("计时包含本地命令启动/调度、DNS、建连、TLS、服务器响应与传输，"
-                  "并非 RTT。未采集分阶段计时，无法据此定位瓶颈、断言多重中转"
-                  "或证明代理节点延迟。")
+    limitation = ("计时包含本地命令启动/调度、DNS、建连、TLS、服务器响应与传输，并非 RTT。")
+    unprofiled = "未采集分阶段计时，无法据此定位瓶颈、断言多重中转或证明代理节点延迟。"
     if not isinstance(domain_rows, (list, tuple)) or not domain_rows or len(domain_rows) > MAX_HTTP_SAMPLES:
         return _check("proxy_latency", title, "INFO", "无完整可用的 HTTP 耗时样本",
-                      limitation + "样本缺失或格式不可用。")
-    durations = []
+                      limitation + unprofiled + "样本缺失或格式不可用。")
+    durations, profiles = [], []
     for row in domain_rows:
         if not isinstance(row, dict):
             continue
@@ -112,10 +111,26 @@ def proxy_latency_check(domain_rows):
         duration = _duration_ms(row.get("latency_ms"))
         if completed and duration is not None:
             durations.append(duration)
+            timing = row.get('timing')
+            timing_keys = ('dns_ms', 'connect_ready_ms', 'tls_ready_ms', 'ttfb_ms', 'total_ms', 'local_overhead_ms')
+            if (type(timing) is dict and all(_duration_ms(timing.get(key)) is not None for key in timing_keys)
+                    and type(timing.get('http_code')) is int and 100 <= timing['http_code'] <= 599
+                    and type(timing.get('redirects')) is int and 0 <= timing['redirects'] <= 50):
+                profiles.append(timing)
     missing = len(domain_rows) - len(durations)
     if not durations:
         return _check("proxy_latency", title, "INFO", "有效耗时 0/%d 项" % len(domain_rows),
-                      limitation + "请求未完成或耗时未知，不能判断链路速度。")
+                      limitation + unprofiled + "请求未完成或耗时未知，不能判断链路速度。")
+    if profiles:
+        averages = {key: sum(item[key] / len(profiles) for item in profiles)
+                    for key in ('dns_ms', 'connect_ready_ms', 'tls_ready_ms', 'ttfb_ms', 'total_ms', 'local_overhead_ms')}
+        limitation += ('已采集 %d/%d 项已完成请求的 curl 计时：DNS %.1f ms、连接就绪 %.1f ms、'
+                       'TLS 就绪 %.1f ms、首字节 %.1f ms、curl 总计 %.1f ms；本地启动/调度差额 %.1f ms。'
+                       '前四项是请求开始后的累计时刻，不是各段 RTT；不能据此断言中转层数或节点延迟。') % (
+                           len(profiles), len(durations), averages['dns_ms'], averages['connect_ready_ms'],
+                           averages['tls_ready_ms'], averages['ttfb_ms'], averages['total_ms'], averages['local_overhead_ms'])
+    else:
+        limitation += unprofiled
     # Divide before summing so even large but accepted values stay bounded.
     avg = sum(value / len(durations) for value in durations)
     peak = max(durations)
@@ -256,7 +271,7 @@ def _edns_country(value, *, prefix=False):
     return None
 
 
-def edns_check(ok, data, egress_ip='', target_code='US'):
+def edns_check(ok, data, egress_ip='', target_code='US', *, http_trace=None):
     """Classify this public DNS test without echoing addresses or provider text.
 
     A resolver's country report concerns only the tested lookup, not all DNS or
@@ -306,6 +321,19 @@ def edns_check(ok, data, egress_ip='', target_code='US'):
         return _check('edns_leak', title, 'PASS', '本次测试报告的 DNS 国家与目标地区一致',
                       '有效公网解析出口及明确国家标记已核验。' + limitation)
     if countries:
+        trace = http_trace if type(http_trace) is dict else {}
+        same_verified_http_exit = (
+            address == _trace_address(egress_ip) == _trace_address(trace.get('ip'))
+            and trace.get('ok') is True and trace.get('reachable') is True
+            and trace.get('trace_available') is True and trace.get('trace_state') == 'verified'
+            and _trace_country(trace.get('loc')) == target_code)
+        if same_verified_http_exit:
+            return _check('edns_leak', title, 'INFO',
+                          'DNS 与已核验 HTTP 出口为同一地址；国家标签存在分歧',
+                          '本次 DNS 服务的 GeoIP 标签与同址 HTTP trace 不同，'
+                          '属于地区来源分歧，不能据此认定 DNS 使用了另一公网出口。'
+                          'GeoIP 一致性检查仍保留该分歧；本项不作全部 DNS 安全结论。'
+                          + limitation)
         return _check('edns_leak', title, 'WARN', '本次测试报告的 DNS 国家与目标地区不同',
                       '国家差异不等于已确认中国出口，也不要求 DNS 解析器与 HTTP 使用同一地址。'
                       + limitation, advice)
@@ -315,6 +343,128 @@ def edns_check(ok, data, egress_ip='', target_code='US'):
     return _check('edns_leak', title, 'WARN', 'DNS 响应有效，但国家尚未确认',
                   '仅凭运营商名称、mobile、telecom 或地址不同不能判定中国 DNS 泄漏。'
                   + limitation, advice)
+
+
+_GEOIP_SOURCES = frozenset((
+    'Cloudflare (claude.ai)', 'IPinfo', 'ip-api.com', 'ipapi.is', 'ipwho.is',
+    'ip2location.io', 'api.ip.sb', 'db-ip.com', 'geojs.io', 'ifconfig.co', 'RIPE MaxMind',
+))
+_RESTRICTED_COUNTRIES = frozenset(('CN', 'HK', 'MO', 'RU', 'BY', 'KP', 'IR', 'CU', 'SY'))
+_GEOIP_COUNTRY_CODES = frozenset(('''
+AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ
+BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ
+CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ
+DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR
+GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY
+HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP
+KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY
+MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ
+NA NC NE NF NG NI NL NO NP NR NU NZ OM
+PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW
+SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ
+TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ
+VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW
+''').split())
+
+
+def geoip_consistency_check(rows, egress_ip, target_code, restricted_countries=_RESTRICTED_COUNTRIES):
+    """Compare only validated provider observations about the very same address."""
+    title = '11 大 GeoIP 数据库一致性'
+    target, address = _trace_country(target_code), _trace_address(egress_ip)
+    if target not in _GEOIP_COUNTRY_CODES:
+        target = None
+    rows = rows if type(rows) in (list, tuple) else []
+    observations, all_valid, seen, unknown = {}, [], set(), 0
+    bounded = len(rows) <= 32
+    for row in rows[:32]:
+        if type(row) is not dict:
+            unknown += 1
+            continue
+        source = row.get('source')
+        if type(source) is not str or source not in _GEOIP_SOURCES:
+            unknown += 1
+            continue
+        duplicate = source in seen
+        seen.add(source)
+        country = _trace_country(row.get('country'))
+        if country not in _GEOIP_COUNTRY_CODES:
+            country = None
+        valid = (row.get('status') == 'OK' and address is not None
+                 and _trace_address(row.get('ip')) == address and country is not None)
+        if valid:
+            observations.setdefault(source, country)
+            all_valid.append((source, country))
+        if not valid or duplicate:
+            unknown += 1
+    unknown += len(_GEOIP_SOURCES - seen)
+    restricted = [(source, country) for source, country in all_valid if country in restricted_countries]
+    mismatch = [(source, country) for source, country in all_valid if target and country != target]
+    matching = sum(country == target for country in observations.values())
+    observed = '%d/%d 同址样本匹配目标；未核验 %d 项' % (matching, len(observations), unknown)
+    limitation = ('只比较已确认属于同一出口地址的样本；数据库标签不是实际所在地或服务方准入结论。'
+                  '不能仅凭国家分歧推断租赁、跨国广播、支付拒绝或账号封禁。')
+    if restricted:
+        labels = '、'.join(sorted({source + '=' + country for source, country in restricted}))
+        return _check('geoip_consistency', title, 'FAIL', observed + '；受检地区来源：' + labels,
+                      '已核验同址的来源报告受检地区标签；其他未知样本或不同来源不能覆盖此证据。'
+                      + limitation, '核对来源分歧及实际服务响应；本程序不修改数据库标签。', 'critical')
+    if mismatch:
+        labels = '、'.join(sorted({source + '=' + country for source, country in mismatch}))
+        return _check('geoip_consistency', title, 'WARN', observed + '；冲突：' + labels,
+                      '不同数据库对同一出口的国家记录不一致。' + limitation,
+                      '保留各来源结果；如需更正数据库归属，应由地址提供方核验并提交更正。', 'high')
+    if not bounded or unknown or target is None or not observations:
+        return _check('geoip_consistency', title, 'WARN' if not observations or target is None else 'INFO',
+                      observed, '存在失败、异出口、缺失、重复或格式未知的样本，完整范围未获核验。'
+                      + limitation)
+    return _check('geoip_consistency', title, 'PASS', observed,
+                  '本次固定来源的有效同址样本均匹配目标国家。' + limitation)
+
+
+HISTORICAL_LOG_IDS = frozenset(('service_response_diagnostics', 'claude_service_refusal', 'claude_logs',
+                              'claude_startup_proxy'))
+
+
+def current_scan_summary(categories):
+    """Keep explicit historical findings visible without scoring them as current faults."""
+    counts = dict.fromkeys(('PASS', 'WARN', 'FAIL', 'INFO'), 0)
+    historical_counts = dict(counts)
+    deductions, historical_findings = [], []
+    critical_fail = high_fail = high_warn = low_warn = 0
+    for category in categories.values():
+        for check in category.get('checks', []):
+            status = check.get('status')
+            severity = check.get('severity', 'high' if status == 'FAIL' else 'low')
+            item = dict(id=check.get('id', ''), category=category.get('title', ''),
+                        title=check.get('title', ''), status=status, severity=severity,
+                        observed=check.get('observed', ''), points=0)
+            historical = (check.get('id') in HISTORICAL_LOG_IDS
+                          and check.get('evidence_scope') == 'historical')
+            if historical:
+                if status in historical_counts:
+                    historical_counts[status] += 1
+                historical_findings.append(item)
+                continue
+            if status in counts:
+                counts[status] += 1
+            if status == 'FAIL':
+                item['points'] = 30 if severity == 'critical' else 15
+                critical_fail += severity == 'critical'
+                high_fail += severity != 'critical'
+            elif status == 'WARN':
+                item['points'] = 6 if severity == 'high' else 2
+                high_warn += severity == 'high'
+                low_warn += severity != 'high'
+            if item['points']:
+                deductions.append(item)
+    deductions.sort(key=lambda item: item['points'], reverse=True)
+    penalty = critical_fail * 30 + high_fail * 15 + high_warn * 6 + low_warn * 2
+    score = max(0, min(100, 100 - penalty))
+    grade = ('D' if critical_fail or score < 50 else 'C' if score < 70 or high_fail
+             else 'B' if score < 85 or high_warn else 'A' if score < 95 else 'S')
+    return dict(counts=counts, redline_count=critical_fail, overall_score=score,
+                grade=grade, total_penalty=penalty, deductions=deductions,
+                historical_counts=historical_counts, historical_findings=historical_findings)
 
 
 def domain_consistency_check(domain_rows, target_code):

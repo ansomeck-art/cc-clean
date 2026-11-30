@@ -1,10 +1,12 @@
 """Real signed DMG gate. Runs only our app; preserves its preferences, never changes networking."""
 import argparse
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import signal
 import subprocess
 import sys
@@ -15,6 +17,30 @@ import server
 import tray_app
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def image_sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_package_binding(info, expected_version, expected_build, digest):
+    """Reject the wrong build before launch; metadata adds no boolean gates."""
+    if type(info) is not dict or type(expected_version) is not str or type(expected_build) is not str:
+        raise AssertionError('package version/build expectations are required')
+    if (not re.fullmatch(r'[0-9]{1,10}(?:\.[0-9]{1,10}){1,3}', expected_version)
+            or not re.fullmatch(r'[0-9]{1,10}', expected_build)):
+        raise AssertionError('invalid package version/build expectations')
+    version, build = info.get('CFBundleShortVersionString'), info.get('CFBundleVersion')
+    if type(version) is not str or type(build) is not str or version != expected_version or build != expected_build:
+        raise AssertionError('packaged app version/build does not match expectations')
+    if type(digest) is not str or len(digest) != 64 or any(char not in '0123456789abcdef' for char in digest):
+        raise AssertionError('invalid image SHA256 binding')
+    return dict(image_sha256=digest, app_version=version, app_build=build,
+                expected_version=expected_version, expected_build=expected_build)
 
 
 def request(port, path, method='GET', payload=None, expected=200):
@@ -35,6 +61,8 @@ def main():
     parser.add_argument('--hold', action='store_true', help='leave a bounded window for real-browser/menu inspection')
     parser.add_argument('--image', type=Path, default=ROOT / 'dist/RegionGuard-macOS.dmg')
     parser.add_argument('--result', type=Path, default=ROOT / 'dist/package-smoke-result.json')
+    parser.add_argument('--expected-version', required=True, help='required CFBundleShortVersionString')
+    parser.add_argument('--expected-build', required=True, help='required CFBundleVersion')
     args = parser.parse_args()
     assert sys.platform == 'darwin'
     isolated = tempfile.TemporaryDirectory(prefix='regionguard-test-package-')
@@ -50,11 +78,13 @@ def main():
     port = None
     result = {}
     try:
+        digest = image_sha256(args.image)
         subprocess.run(['/usr/bin/hdiutil', 'attach', '-readonly', '-nobrowse', '-mountpoint', str(mount),
                         str(args.image)], check=True, stdout=subprocess.DEVNULL)
         mounted = True
         app = mount / 'RegionGuard.app'
         info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+        result.update(validate_package_binding(info, args.expected_version, args.expected_build, digest))
         assert info['LSUIElement'] is True and info['NSHighResolutionCapable'] is True
         subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)], check=True)
         assert os.statvfs(mount).f_flag & os.ST_RDONLY
@@ -191,6 +221,7 @@ def main():
         finally:
             connection.close()
         result['normal_exit_no_listener'] = True
+        assert image_sha256(args.image) == digest, 'image changed during package smoke'
     finally:
         if process is not None and process.poll() is None:
             process.terminate()
