@@ -33,6 +33,7 @@ def count_log_tail(path):
 # Only public domain families and executable names can leave parsers.
 import json
 import re
+import struct
 import zlib
 
 RISK_ROOTS = ("claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com",
@@ -40,6 +41,8 @@ RISK_ROOTS = ("claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com
               "cloudflare.com", "statsig.com", "sentry.io", "datadoghq.com",
               "browser-intake-us5-datadoghq.com")
 RISK_WORDS = ("claude", "anthropic", "stripe", "hcaptcha", "cloudflare", "statsig", "sentry", "datadog")
+CLAUDE_SPLIT_WORDS = ("claude", "anthropic")
+PAYMENT_SPLIT_WORDS = ("stripe", "hcaptcha")
 PROCESS_NAMES = {"anthropic", "anthropic.exe", "cowork-svc", "cowork-svc.exe", "claude", "claude.exe", "cowork", "cowork.exe", "node", "node.exe",
                  "ssh", "ssh.exe", "git", "git.exe", "curl", "curl.exe"}
 CN_DNS = {"114.114.114.114", "114.114.115.115", "223.5.5.5", "223.6.6.6", "119.29.29.29",
@@ -95,7 +98,7 @@ def _dns_class(value):
     return "自定义DNS(地址已脱敏)"
 
 
-def _rule_metadata(value, result):
+def _rule_metadata(value, result, section="", policy_tracker=None):
     parts = [p.strip().strip('"\'') for p in value.split(",")]
     if len(parts) < 3:
         return
@@ -107,9 +110,42 @@ def _rule_metadata(value, result):
             result["process_direct_risks"].append("PROCESS-NAME," + name + ",DIRECT")
         return  # never fall through to substring matching for executables
     tags = risk_tags(subject)
-    if tags and policy in {"DIRECT", "REJECT", "REJECT-DROP"}:
+    if not tags:
+        return
+    if policy in {"DIRECT", "REJECT", "REJECT-DROP"}:
         key = "direct_risk_rules" if policy == "DIRECT" else "reject_risk_rules"
         result[key].append("/".join(tags) + "," + policy)
+        return
+    if policy_tracker is not None and policy:
+        if any(word in tags for word in CLAUDE_SPLIT_WORDS):
+            policy_tracker.append((section, "claude", "/".join(tags), policy))
+        if any(word in tags for word in PAYMENT_SPLIT_WORDS):
+            policy_tracker.append((section, "payment", "/".join(tags), policy))
+
+
+def _finalize_split_risks(result, policy_tracker):
+    """Detect split proxy policies between Claude and Stripe/hCaptcha without leaking policy names."""
+    if not policy_tracker:
+        return
+    risks = result.setdefault("split_risk_rules", [])
+    if result.get("mode") == "global":
+        em_pay = [(tags, pol) for sec, fam, tags, pol in policy_tracker
+                  if sec == "x-clash-every-mode-rules" and fam == "payment" and pol != "GLOBAL"]
+        em_claude = [(tags, pol) for sec, fam, tags, pol in policy_tracker
+                     if sec == "x-clash-every-mode-rules" and fam == "claude" and pol != "GLOBAL"]
+        pay_pols = {pol for _, pol in em_pay}
+        claude_pols = {pol for _, pol in em_claude}
+        if pay_pols and pay_pols != claude_pols:
+            pay_tags = "/".join(sorted({t for tags, _ in em_pay for t in tags.split("/") if t in PAYMENT_SPLIT_WORDS})) or "stripe"
+            risks.append(f"{pay_tags},全局模式独立分流(与Claude出口分裂)")
+        elif claude_pols and not pay_pols:
+            risks.append("claude/anthropic,全局模式独立分流(与Stripe出口分裂)")
+    all_claude = {pol for _, fam, _, pol in policy_tracker if fam == "claude"}
+    all_pay = {pol for _, fam, _, pol in policy_tracker if fam == "payment"}
+    if all_claude and all_pay and (all_claude != all_pay or len(all_claude | all_pay) > 1):
+        msg = "claude/anthropic 与 stripe/hcaptcha 分流策略不一致(出口分裂)"
+        if msg not in risks:
+            risks.append(msg)
 
 
 def safe_parse_clash_yaml(path):
@@ -118,7 +154,9 @@ def safe_parse_clash_yaml(path):
                   dns_proxy_server_nameserver=[], dns_fallback=[], tun_enable=None, tun_stack="",
                   tun_strict_route=None, tun_auto_route=None, tun_auto_detect_interface=None,
                   fakeip_risk_filters=[], direct_risk_rules=[], process_direct_risks=[],
-                  reject_risk_rules=[], proxy_groups=[], direct_listeners=[], prepend_direct_count=0)
+                  reject_risk_rules=[], split_risk_rules=[], proxy_groups=[],
+                  direct_listeners=[], prepend_direct_count=0)
+    policy_tracker = []
     section, subsection = "", ""
     dns_keys = {"nameserver": "dns_nameserver", "default-nameserver": "dns_default_nameserver",
                 "proxy-server-nameserver": "dns_proxy_server_nameserver", "fallback": "dns_fallback"}
@@ -183,14 +221,15 @@ def safe_parse_clash_yaml(path):
                         key, value = stripped.split(":", 1)
                         field(key.strip(), value)
                 elif section in {"rules", "x-clash-every-mode-rules"} and stripped.startswith("-"):
-                    _rule_metadata(stripped[1:].strip().strip('"\''), result)
+                    _rule_metadata(stripped[1:].strip().strip('"\''), result, section, policy_tracker)
                 elif section == "proxy-groups" and re.match(r"(?:-\s*)?name:", stripped):
                     result["proxy_groups"].append("代理组(已脱敏)")
                 elif section == "listeners" and re.match(r"proxy:\s*DIRECT\b", stripped, re.I):
                     result["direct_listeners"].append({"proxy": "DIRECT"})
                 elif section == "x-clash-rule-index" and stripped.startswith("- ") and ",DIRECT" in stripped.upper():
                     result["prepend_direct_count"] += 1
-                    _rule_metadata(stripped[1:].strip().strip('"\''), result)
+                    _rule_metadata(stripped[1:].strip().strip('"\''), result, section, policy_tracker)
+        _finalize_split_risks(result, policy_tracker)
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -200,7 +239,9 @@ def safe_parse_clash_yaml(path):
 
 def safe_parse_surge_conf(path):
     result = dict(exists=False, read_state="missing", dns=[], ipv6=None, skip_proxy_risks=[],
-                  always_real_ip_risks=[], direct_risk_rules=[], process_direct_risks=[], reject_risk_rules=[])
+                  always_real_ip_risks=[], direct_risk_rules=[], process_direct_risks=[],
+                  reject_risk_rules=[], split_risk_rules=[])
+    policy_tracker = []
     section = ""
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -226,7 +267,8 @@ def safe_parse_surge_conf(path):
                     elif key in {"skip-proxy", "always-real-ip"}:
                         result["skip_proxy_risks" if key == "skip-proxy" else "always_real_ip_risks"] = risk_tags(value)
                 elif section == "[rule]":
-                    _rule_metadata(line, result)
+                    _rule_metadata(line, result, section, policy_tracker)
+        _finalize_split_risks(result, policy_tracker)
     except FileNotFoundError:
         pass
     except OSError:
@@ -284,4 +326,328 @@ def inspect_telemetry(cdir):
     except (OSError, ValueError, zlib.error, TypeError, AttributeError):
         result["fcache_status"] = "WARN"
         result["fcache_notes"].append("fcache 未能完整解析")
+    return result
+
+
+_LEVELDB_MAGIC = b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
+_LS_MAX_FILES = 128
+_LS_MAX_FILE_BYTES = 16 * 1024 * 1024
+_LS_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+_LS_MAX_DECOMP_BYTES = 8 * 1024 * 1024
+_CLAUDE_LS_ORIGINS = (b"_https://claude.ai\x00", b"_https://claude.com\x00")
+_CLAUDE_LS_LOCALE_KEYS = frozenset((
+    "spa:locale", "spa:account-locale", "locale", "account-locale",
+    "lss-locale", "lss-account-locale",
+))
+
+
+def _ldb_varint(buf, pos):
+    result, shift, length = 0, 0, len(buf)
+    while pos < length:
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint overflow")
+    raise ValueError("truncated varint")
+
+
+def _snappy_decompress(src, max_out=_LS_MAX_DECOMP_BYTES):
+    expected, pos = _ldb_varint(src, 0)
+    if expected > max_out:
+        raise ValueError("snappy output limit")
+    out = bytearray()
+    length = len(src)
+    while pos < length:
+        tag = src[pos]
+        pos += 1
+        kind = tag & 0x03
+        if kind == 0:
+            run = tag >> 2
+            if run < 60:
+                run += 1
+            else:
+                extra = run - 59
+                if pos + extra > length:
+                    raise ValueError("snappy literal eof")
+                run = int.from_bytes(src[pos:pos + extra], "little") + 1
+                pos += extra
+            if pos + run > length:
+                raise ValueError("snappy literal data eof")
+            out.extend(src[pos:pos + run])
+            pos += run
+        else:
+            if kind == 1:
+                run = ((tag >> 2) & 0x07) + 4
+                if pos >= length:
+                    raise ValueError("snappy copy1 eof")
+                offset = ((tag & 0xE0) << 3) | src[pos]
+                pos += 1
+            elif kind == 2:
+                run = (tag >> 2) + 1
+                if pos + 2 > length:
+                    raise ValueError("snappy copy2 eof")
+                offset = int.from_bytes(src[pos:pos + 2], "little")
+                pos += 2
+            else:
+                run = (tag >> 2) + 1
+                if pos + 4 > length:
+                    raise ValueError("snappy copy4 eof")
+                offset = int.from_bytes(src[pos:pos + 4], "little")
+                pos += 4
+            if offset <= 0 or offset > len(out):
+                raise ValueError("snappy invalid offset")
+            while run > 0:
+                chunk = min(run, offset)
+                out.extend(out[-offset:-offset + chunk] if chunk < offset else out[-offset:])
+                run -= chunk
+        if len(out) > max_out:
+            raise ValueError("snappy output overflow")
+    if len(out) != expected:
+        raise ValueError("snappy length mismatch")
+    return bytes(out)
+
+
+def _ldb_parse_block(raw, offset, size):
+    if offset < 0 or size < 0 or offset + size + 1 > len(raw):
+        raise ValueError("block out of bounds")
+    block = raw[offset:offset + size]
+    compression = raw[offset + size]
+    if compression == 1:
+        block = _snappy_decompress(block)
+    elif compression != 0:
+        raise ValueError("unsupported compression")
+    if len(block) < 4:
+        return []
+    restarts = struct.unpack_from("<I", block, len(block) - 4)[0]
+    limit = len(block) - 4 - restarts * 4
+    if limit < 0:
+        raise ValueError("invalid restart array")
+    pos, prev_key, entries = 0, b"", []
+    while pos < limit:
+        shared, pos = _ldb_varint(block, pos)
+        unshared, pos = _ldb_varint(block, pos)
+        vlen, pos = _ldb_varint(block, pos)
+        if shared > len(prev_key) or pos + unshared + vlen > limit:
+            raise ValueError("corrupt block entry")
+        key = prev_key[:shared] + block[pos:pos + unshared]
+        pos += unshared
+        val = block[pos:pos + vlen]
+        pos += vlen
+        prev_key = key
+        entries.append((key, val))
+    return entries
+
+
+def _ldb_parse_table(raw):
+    if len(raw) < 48 or raw[-8:] != _LEVELDB_MAGIC:
+        raise ValueError("not a leveldb table")
+    footer = raw[-48:-8]
+    _, pos = _ldb_varint(footer, 0)
+    _, pos = _ldb_varint(footer, pos)
+    idx_off, pos = _ldb_varint(footer, pos)
+    idx_sz, _ = _ldb_varint(footer, pos)
+    entries = []
+    for _, handle_bytes in _ldb_parse_block(raw, idx_off, idx_sz):
+        off, hp = _ldb_varint(handle_bytes, 0)
+        sz, _ = _ldb_varint(handle_bytes, hp)
+        for ikey, val in _ldb_parse_block(raw, off, sz):
+            if len(ikey) < 8:
+                continue
+            tag = struct.unpack_from("<Q", ikey, len(ikey) - 8)[0]
+            entries.append((tag >> 8, tag & 0xFF, ikey[:-8], val))
+    return entries
+
+
+def _ldb_parse_wal(raw):
+    entries, rec_buf, pos, length = [], bytearray(), 0, len(raw)
+    while pos < length:
+        block_rem = 32768 - (pos % 32768)
+        if block_rem < 7:
+            pos += block_rem
+            continue
+        if pos + 7 > length:
+            break
+        _, chunk_len, rtype = struct.unpack_from("<IHB", raw, pos)
+        pos += 7
+        if rtype == 0 or pos + chunk_len > length:
+            break
+        chunk = raw[pos:pos + chunk_len]
+        pos += chunk_len
+        batches = []
+        if rtype == 1:
+            batches = [chunk]
+            rec_buf.clear()
+        elif rtype == 2:
+            rec_buf = bytearray(chunk)
+        elif rtype == 3:
+            rec_buf.extend(chunk)
+        elif rtype == 4:
+            rec_buf.extend(chunk)
+            batches = [bytes(rec_buf)]
+            rec_buf.clear()
+        for batch in batches:
+            if len(batch) < 12:
+                continue
+            seq, count = struct.unpack_from("<QI", batch, 0)
+            bp = 12
+            for idx in range(min(count, 100000)):
+                if bp >= len(batch):
+                    break
+                vtype = batch[bp]
+                bp += 1
+                klen, bp = _ldb_varint(batch, bp)
+                if bp + klen > len(batch):
+                    break
+                key = batch[bp:bp + klen]
+                bp += klen
+                if vtype == 1:
+                    vlen, bp = _ldb_varint(batch, bp)
+                    if bp + vlen > len(batch):
+                        break
+                    val = batch[bp:bp + vlen]
+                    bp += vlen
+                else:
+                    val = b""
+                entries.append((seq + idx, vtype, key, val))
+    return entries
+
+
+def _extract_claude_ls_locale(key, val):
+    """Return (allowed_key, safe_locale_tag) only for whitelisted Claude locale keys."""
+    suffix = None
+    for prefix in _CLAUDE_LS_ORIGINS:
+        if key.startswith(prefix):
+            suffix = key[len(prefix):]
+            break
+    if not suffix:
+        return None, ""
+    if suffix[0] == 1:
+        name = suffix[1:].decode("utf-8", errors="replace").strip().lower()
+    elif suffix[0] == 0:
+        name = suffix[1:].decode("utf-16-le", errors="replace").strip().lower()
+    else:
+        return None, ""
+    if name not in _CLAUDE_LS_LOCALE_KEYS:
+        return None, ""
+    if not val:
+        return name, ""
+    if val[0] == 1:
+        text = val[1:].decode("utf-8", errors="replace")
+    elif val[0] == 0:
+        text = val[1:].decode("utf-16-le", errors="replace")
+    else:
+        text = val.decode("utf-8", errors="replace")
+    text = text.strip().strip('"\'')
+    if text.startswith("{") and len(text) <= 1024:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("value"), str):
+                text = parsed["value"].strip().strip('"\'')
+        except (ValueError, TypeError):
+            pass
+    tag = safe_locale(text)
+    return name, ("" if tag == "未知" else tag)
+
+
+def inspect_local_storage_locale(cdir):
+    """Read-only LevelDB inspection of Claude Local Storage locale keys only.
+
+    Never reads or returns tokens, session keys, cookies, or non-locale values.
+    """
+    leveldb = os.path.join(cdir, "Local Storage", "leveldb")
+    result = dict(
+        exists=False, status="PASS", critical=False,
+        active_locales=[], active_restricted=[], historical_restricted=[],
+        limited=False, observed="未发现", detail="未发现 Claude Local Storage。", fix_advice="",
+    )
+    if not os.path.isdir(leveldb) or os.path.islink(leveldb):
+        return result
+    result["exists"] = True
+    latest = {}
+    historical_restricted = set()
+    total_bytes = 0
+    files_read = 0
+    try:
+        entries = sorted(os.scandir(leveldb), key=lambda e: e.name)
+    except OSError:
+        result.update(status="WARN", limited=True, observed="不可读；未知",
+                      detail="无法读取 Claude Local Storage/leveldb，受限语言状态未获验证。")
+        return result
+    targets = [e for e in entries if e.name.endswith((".ldb", ".log")) and e.is_file(follow_symlinks=False)]
+    if len(targets) > _LS_MAX_FILES:
+        result["limited"] = True
+        targets = targets[-_LS_MAX_FILES:]
+    for entry in targets:
+        try:
+            size = entry.stat(follow_symlinks=False).st_size
+            if size > _LS_MAX_FILE_BYTES or total_bytes + size > _LS_MAX_TOTAL_BYTES:
+                result["limited"] = True
+                continue
+            with open(entry.path, "rb") as handle:
+                raw = handle.read(size + 1)
+            if len(raw) > _LS_MAX_FILE_BYTES:
+                result["limited"] = True
+                continue
+            total_bytes += len(raw)
+            files_read += 1
+            rows = _ldb_parse_table(raw) if entry.name.endswith(".ldb") else _ldb_parse_wal(raw)
+        except (OSError, ValueError, struct.error):
+            result["limited"] = True
+            continue
+        for seq, vtype, key, val in rows:
+            name, tag = _extract_claude_ls_locale(key, val)
+            if name is None:
+                continue
+            prev = latest.get(name)
+            if prev is None or seq > prev[0]:
+                latest[name] = (seq, vtype, tag)
+            if vtype == 1 and tag and simplified(tag):
+                historical_restricted.add(tag)
+
+    active_locales = sorted({tag for _, vtype, tag in latest.values() if vtype == 1 and tag})
+    active_restricted = sorted({tag for tag in active_locales if simplified(tag)})
+    hist_only = sorted(historical_restricted - set(active_restricted))
+    result["active_locales"] = active_locales
+    result["active_restricted"] = active_restricted
+    result["historical_restricted"] = hist_only
+
+    if active_restricted:
+        tags = ", ".join(active_restricted)
+        result.update(
+            status="FAIL", critical=True,
+            observed=f"命中当前生效简体中文：{tags}",
+            detail=f"Claude Desktop Local Storage 当前生效的界面/账号语言为受限简体中文（{tags}），即使 macOS 系统与 config.json 为 en-US，前端仍以中文运行并上报异常语言信号。",
+            fix_advice="立即在 Claude Settings → Language 切回 English (US)，或退出 Claude 后清理 ~/Library/Application Support/Claude/Local Storage 再重登。",
+        )
+    elif hist_only:
+        tags = ", ".join(hist_only)
+        active_note = f"当前生效={', '.join(active_locales)}" if active_locales else "当前键已登出清除"
+        result.update(
+            status="WARN", critical=False,
+            observed=f"{active_note}；SSTable 残留历史简中：{tags}",
+            detail=f"Local Storage 中当前生效语言未命中受限简中，但底层 LevelDB SSTable 仍残留历史简体中文写入记录（{tags}）；换新号或重登前建议清空 Local Storage。",
+            fix_advice="退出 Claude 后清理 ~/Library/Application Support/Claude/Local Storage 再登录新账号，避免残留简中状态。",
+        )
+    elif result["limited"]:
+        result.update(
+            status="WARN", critical=False,
+            observed=f"已扫描 {files_read} 个文件，部分受限/不可读",
+            detail="Local Storage 部分 LevelDB 文件超出上限或未能解析，受限语言检查不完整。",
+        )
+    elif active_locales:
+        result.update(
+            status="PASS", critical=False,
+            observed=f"当前生效语言：{', '.join(active_locales)}（无简中）",
+            detail="Claude Local Storage 当前界面/账号语言为非受限语言，未发现 zh-Hans / zh-CN 记录。",
+        )
+    else:
+        result.update(
+            status="INFO", critical=False,
+            observed=f"已检查（{files_read} 个 LevelDB 文件；未发现语言键）",
+            detail="Local Storage 存在但未记录 claude.ai 语言键，未发现简体中文记录。",
+        )
     return result

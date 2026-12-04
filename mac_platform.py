@@ -56,9 +56,9 @@ from pathlib import Path
 from urllib.parse import quote
 from proxy_runtime import HakoRuntime
 from service_diagnostics import DIAGNOSTIC_KEYS, DIAGNOSTIC_LABELS, MAX_LOG_BYTES, inspect_log_diagnostics
-from audit_common import (check, cn_dns, count_log_tail, inspect_telemetry, read_json,
-                          risk_root, risk_tags, safe_locale, simplified,
-                          safe_parse_clash_yaml, safe_parse_surge_conf, RESTRICTED_TZS)
+from audit_common import (check, cn_dns, count_log_tail, inspect_local_storage_locale,
+                          inspect_telemetry, read_json, risk_root, risk_tags, safe_locale,
+                          simplified, safe_parse_clash_yaml, safe_parse_surge_conf, RESTRICTED_TZS)
 
 TCC_DETAIL = "受 macOS 隐私权限 (TCC) 限制，未读取 Safari 沙箱目录。可自行在系统设置授予完全磁盘访问权限后复测，或在 Safari 设置 → 隐私 → 管理网站数据中自查。"
 RESTRICTED_COUNTRIES = {"CN", "HK", "MO", "RU", "BY", "KP", "IR", "CU", "SY"}
@@ -320,13 +320,19 @@ def mac_audit_proxy(run_cmd_fn, home=None):
         bad_dns = any(value == "system" or "国内" in value for value in dns)
         checks.append(check(prefix + "dns", label + " DNS", "WARN" if bad_dns else ("PASS" if dns else "INFO"), "system/国内上游" if bad_dns else ("独立上游(地址已脱敏)" if dns else "未知")))
         for key, title in (("direct_risk_rules", "DIRECT 风险"), ("process_direct_risks", "进程直连"),
+                           ("split_risk_rules", "Stripe/Claude 出口分裂"),
                            ("reject_risk_rules", "REJECT 副作用"), ("fakeip_risk_filters", "Fake-IP 绕过"),
                            ("skip_proxy_risks", "skip-proxy 风险"), ("always_real_ip_risks", "always-real-ip 风险")):
             hits = parsed.get(key) or []
             if hits:
-                checks.append(check(prefix + key, label + " " + title, "FAIL" if key != "reject_risk_rules" else "WARN",
-                                    "；".join(hits[:8]), "仅报告风险类型；不执行规则修改或流量拦截。",
-                                    "critical" if key in {"direct_risk_rules", "skip_proxy_risks"} else "high"))
+                item = check(prefix + key, label + " " + title, "FAIL" if key != "reject_risk_rules" else "WARN",
+                             "；".join(hits[:8]),
+                             "同一会话内 Claude 与 Stripe/验证域名分流到不同出口节点属于高危风控特征；仅报告风险类型，不修改配置或输出节点名。"
+                             if key == "split_risk_rules" else "仅报告风险类型；不执行规则修改或流量拦截。",
+                             "critical" if key in {"direct_risk_rules", "skip_proxy_risks", "split_risk_rules"} else "high")
+                if key == "split_risk_rules":
+                    item["fix_advice"] = "删除 x-clash-every-mode-rules 或 rules 中将 stripe.* 与 claude.ai 指向不同节点的分流规则，确保两者 100% 同出口。"
+                checks.append(item)
     return dict(title="代理客户端配置（脱敏）", checks=checks)
 
 
@@ -889,8 +895,19 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     proxy_chk, refusal_chk = inspect_claude_main_log_checks(logdir / "main.log")
     checks.append(proxy_chk)
     checks.append(refusal_chk)
+    ls_locale = inspect_local_storage_locale(str(cdir))
+    ls_sev = "critical" if ls_locale["critical"] else ("high" if ls_locale["historical_restricted"] else "low")
+    ls_chk = check("claude_local_storage_locale", "Claude Local Storage 界面语言（防隐形简中）",
+                   ls_locale["status"], ls_locale["observed"], ls_locale["detail"], severity=ls_sev)
+    ls_chk["fix_advice"] = ls_locale["fix_advice"]
+    checks.append(ls_chk)
     # Known third-party paths: existence only, no credential databases or broad TCC enumeration.
     for name in ("Cookies", "Network/Cookies", "Local Storage", "IndexedDB", "DIPS", "Cache", "config.json", "claude_desktop_config.json"):
+        if name == "Local Storage":
+            inv(name, "~/Library/Application Support/Claude/" + name,
+                "只读检测 claude.ai 语言键（防 zh-Hans/zh-CN 隐形切简中）；不读取令牌/聊天内容",
+                ls_locale["observed"], ls_locale["status"])
+            continue
         try:
             present = _state(cdir / name) is not None
             observed, status = ("存在；只检查元数据", "INFO") if present else ("未发现", "PASS")

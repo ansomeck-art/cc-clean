@@ -13,7 +13,7 @@ import glob
 import json
 import locale
 import os
-from audit_common import count_log_tail, inspect_telemetry, RISK_ROOTS, risk_tags
+from audit_common import count_log_tail, inspect_local_storage_locale, inspect_telemetry, RISK_ROOTS, risk_tags
 import re
 import shutil
 import socket
@@ -992,6 +992,19 @@ def win_audit_clash_proxy(
         fakeip_risk_filters = parsed.get("fakeip_risk_filters") or []
         proc_direct_risks = parsed.get("process_direct_risks") or []
         reject_risk_rules = parsed.get("reject_risk_rules") or []
+        split_risk_rules = parsed.get("split_risk_rules") or []
+        if split_risk_rules:
+            checks.append(
+                _make_check(
+                    "clash_split_risk_rules",
+                    f"{client_label} Stripe/Claude 出口分裂分流",
+                    "FAIL",
+                    "；".join(split_risk_rules[:6]),
+                    "检测到将 Stripe/验证域名与 Claude 分流到不同出口节点的配置规则（节点名已脱敏）。",
+                    "删除将 stripe.com / stripe.network / stripecdn.com 与 claude.ai 指向不同节点的规则，确保两者 100% 同出口。",
+                    severity="critical",
+                )
+            )
         if direct_risk_rules or fakeip_risk_filters:
             checks.append(
                 _make_check(
@@ -2181,6 +2194,38 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
         exist_subs = [s for s in sub_names if os.path.exists(os.path.join(cdir, s))]
         if exist_subs:
             sub_hits.append(f"{r_label}({len(exist_subs)}项: {', '.join(exist_subs[:5])})")
+
+    ls_results = [inspect_local_storage_locale(cdir) for _, cdir in claude_roots]
+    ls_active_restricted = sorted({t for r in ls_results for t in r.get("active_restricted", [])})
+    ls_hist_restricted = sorted({t for r in ls_results for t in r.get("historical_restricted", [])} - set(ls_active_restricted))
+    ls_active_all = sorted({t for r in ls_results for t in r.get("active_locales", [])})
+    ls_limited = any(r.get("limited") for r in ls_results)
+    if ls_active_restricted:
+        checks.append(_make_check(
+            "claude_local_storage_locale", "Claude Local Storage 界面语言（防隐形简中）", "FAIL",
+            f"命中当前生效简体中文：{', '.join(ls_active_restricted)}",
+            "Claude Local Storage 当前界面/账号语言为受限简体中文，即使系统为 en-US，前端仍会上报简中语言信号。",
+            "立即在 Claude Settings → Language 切回 English (US)，或退出 Claude 后清理 Local Storage 再重登。",
+            severity="critical",
+        ))
+    elif ls_hist_restricted:
+        checks.append(_make_check(
+            "claude_local_storage_locale", "Claude Local Storage 界面语言（防隐形简中）", "WARN",
+            f"SSTable 残留历史简中：{', '.join(ls_hist_restricted)}",
+            "当前语言键未命中简中，但底层 LevelDB SSTable 仍残留历史简中写入；换新号前建议清理 Local Storage。",
+            "换新号前退出 Claude 并清理 Local Storage。",
+            severity="high",
+        ))
+    elif ls_limited:
+        checks.append(_make_check(
+            "claude_local_storage_locale", "Claude Local Storage 界面语言（防隐形简中）", "WARN",
+            "部分 Local Storage 文件不可读或受限", "受限语言检查未完整覆盖。",
+        ))
+    elif ls_active_all:
+        checks.append(_make_check(
+            "claude_local_storage_locale", "Claude Local Storage 界面语言（防隐形简中）", "PASS",
+            f"当前生效语言：{', '.join(ls_active_all)}（无简中）", "未发现 zh-Hans / zh-CN 记录。",
+        ))
 
     if msix_local_extras:
         sub_hits.append(f"MSIX深层目录({', '.join(dict.fromkeys(msix_local_extras))})")

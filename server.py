@@ -2400,13 +2400,42 @@ def build_preflight_gate(
     if stripe_failed:
         add_block(f"核心支付接口不可达 ({'、'.join(stripe_failed)})")
 
+    pay_route_chk = by_id.get("payment_proxy_route") or {}
+    stripe_route_split = any(
+        isinstance(r, dict)
+        and isinstance(r.get("route"), dict)
+        and r["route"].get("status") == "FAIL"
+        and r["route"].get("split")
+        for r in (tp_results or [])
+    )
+    stripe_route_bypass = any(
+        isinstance(r, dict)
+        and isinstance(r.get("route"), dict)
+        and r["route"].get("status") == "FAIL"
+        and not r["route"].get("split")
+        for r in (tp_results or [])
+    )
+    if pay_route_chk.get("status") == "FAIL" or stripe_route_split or stripe_route_bypass:
+        obs = str(pay_route_chk.get("observed") or "")
+        if stripe_route_split or "分裂" in obs:
+            add_block("Stripe 支付/风控域名与 claude.ai 出口分裂（分流到不同代理节点）")
+        if stripe_route_bypass or "直连" in obs or "阻断" in obs or (not stripe_route_split and "分裂" not in obs):
+            add_block("Stripe 支付/风控域名正在直连或被规则阻断")
+
+    split_rule_chks = [
+        chk for cid, chk in by_id.items()
+        if cid.endswith("split_risk_rules") and chk.get("status") == "FAIL"
+    ]
+    if split_rule_chks:
+        add_block("代理配置将 Stripe/验证域名与 Claude 分流到不同出口节点（出口分裂）")
+
     edge_rows = [r for r in (tp_results or []) if isinstance(r, dict) and r.get("category") == "edge"]
     if any(r.get("blocked") for r in edge_rows):
         add_block("Claude 公开登录入口返回明确地区拒绝重定向")
     elif any(r.get("cf_challenge") for r in edge_rows):
         add_caution("无 Cookie 公开探测遇到 Cloudflare 人机挑战（不作为一票否决，以真实浏览器为准）")
 
-    # 4. Restricted OS country or timezone
+    # 4. Restricted OS country/timezone & Claude Local Storage active zh-Hans/zh-CN
     for cid, label in (
         ("sys_country", "系统级国家/地区仍设为受限地区"),
         ("sys_timezone", "系统时区仍为受限地区（如 Asia/Shanghai）"),
@@ -2414,6 +2443,13 @@ def build_preflight_gate(
         chk = by_id.get(cid)
         if chk and chk.get("status") == "FAIL":
             add_block(label)
+
+    ls_locale_chk = by_id.get("claude_local_storage_locale")
+    if ls_locale_chk:
+        if ls_locale_chk.get("status") == "FAIL":
+            add_block(f"Claude Local Storage 当前界面语言为受限简体中文（{ls_locale_chk.get('observed', 'zh-Hans')}）")
+        elif ls_locale_chk.get("status") == "WARN":
+            add_caution(f"Claude Local Storage 残留历史简体中文或未完整核验（{ls_locale_chk.get('observed', '')}）")
 
     # 5. Known MITM or retired RegionGuard SSL root certificates
     for cid in ("custom_root_trust", "mitm_trust_certs"):
@@ -2440,7 +2476,7 @@ def build_preflight_gate(
         "status": status,
         "block_reasons": block_reasons,
         "caution_reasons": caution_reasons,
-        "note": "红灯仅依据受限出口、路由/DNS/IPv6/UDP 绕过、Stripe 核心不可达、受限系统设置或已知调试/遗留 SSL 根证书等硬事实；无 Cookie 弹盾、旧版 Statsig 与第三方商业段分类仅作黄灯参考。浏览器直出 IP 与 WebRTC 检查将在前端采样完成后合并。",
+        "note": "红灯仅依据受限出口、路由/DNS/IPv6/UDP 绕过、Stripe 核心不可达或与 Claude 出口分裂、Claude Local Storage 简体中文、受限系统设置或已知调试/遗留 SSL 根证书等硬事实；无 Cookie 弹盾、旧版 Statsig 与第三方商业段分类仅作黄灯参考。浏览器直出 IP 与 WebRTC 检查将在前端采样完成后合并。",
     }
 
 

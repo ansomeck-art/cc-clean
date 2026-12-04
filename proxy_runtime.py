@@ -9,6 +9,7 @@ import threading
 import time
 
 PAYMENT_HOSTS = ("js.stripe.com", "api.stripe.com", "m.stripe.network")
+CLAUDE_HOSTS = ("claude.ai", "api.anthropic.com", "claude.com")
 TRANSPORTS = {"vless", "vmess", "trojan", "shadowsocks", "shadowsocksr", "socks5",
               "http", "wireguard", "hysteria", "hysteria2", "tuic", "snell", "ssh"}
 
@@ -69,11 +70,42 @@ def classify_payment_route(connection, proxies):
     return {"status": "INFO", "label": "路由类型未知，未确认代理接管"}
 
 
+def _resolve_proxy_leaf(chains, proxies):
+    """Resolve concrete outbound proxy leaf internally for equality checks only.
+
+    The returned node name is strictly internal and must never leave this module.
+    """
+    if not isinstance(chains, list) or not chains or not all(isinstance(n, str) for n in chains):
+        return None
+    for name in chains:
+        current = name
+        seen = set()
+        for _ in range(16):
+            if not isinstance(current, str) or not current or current in seen:
+                break
+            seen.add(current)
+            info = proxies.get(current) if isinstance(proxies, dict) else None
+            ptype = str((info or {}).get("type", "")).lower()
+            if ptype in TRANSPORTS:
+                return (current, ptype.upper())
+            nxt = (info or {}).get("now")
+            if isinstance(nxt, str) and nxt:
+                current = nxt
+            else:
+                break
+    return None
+
+
 class PaymentRouteObserver:
-    """Watch only new Stripe connections during this scan; stop after bounded sampling."""
+    """Watch new Stripe and Claude connections during this scan; stop after bounded sampling."""
     def __init__(self, runtime=None):
         self.runtime = runtime or HakoRuntime()
+        self.proxies = {}
+        self.existing_ids = set()
         self.routes = {}
+        self._claude_leaves = set()
+        self._payment_leaves = {}
+        self._global_leaf = None
         self.stop_event = threading.Event()
         self.thread = None
 
@@ -82,22 +114,65 @@ class PaymentRouteObserver:
             self.proxies = self.runtime.read("/proxies").get("proxies") or {}
             self.existing_ids = {row.get("id") for row in
                                  self.runtime.read("/connections").get("connections", [])}
+            try:
+                configs = self.runtime.read("/configs")
+                if isinstance(configs, dict) and str(configs.get("mode", "")).lower() == "global":
+                    self._global_leaf = _resolve_proxy_leaf(["GLOBAL"], self.proxies)
+            except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
+                self._global_leaf = None
         except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
             return self
         self.thread = threading.Thread(target=self._watch, name="payment-route-audit", daemon=True)
         self.thread.start()
         return self
 
+    def _reconcile_splits(self):
+        ref_leaves = self._claude_leaves or ({self._global_leaf} if self._global_leaf else set())
+        if not ref_leaves:
+            return
+        claude_transports = sorted({transport for _, transport in ref_leaves if transport})
+        ct_label = "/".join(claude_transports)
+        for host, route in list(self.routes.items()):
+            if route.get("status") != "PASS":
+                continue
+            leaf = self._payment_leaves.get(host)
+            if not leaf or not leaf[0]:
+                continue
+            pay_leaf, pay_transport = leaf
+            if not any(pay_leaf == c_leaf for c_leaf, _ in ref_leaves):
+                if ct_label and ct_label != pay_transport:
+                    label = f"与 claude.ai 出口分裂（支付 {pay_transport} ≠ Claude {ct_label}）"
+                else:
+                    label = f"与 claude.ai 分流到不同代理节点（{pay_transport}）"
+                self.routes[host] = {
+                    "status": "FAIL",
+                    "split": True,
+                    "label": label,
+                    "transport": pay_transport,
+                    "evidence": "live_connection_split",
+                }
+
     def sample(self):
         for row in self.runtime.read("/connections").get("connections", []):
             host = (row.get("metadata") or {}).get("host", "")
-            if host not in PAYMENT_HOSTS or not row.get("id") or row["id"] in self.existing_ids:
+            if not row.get("id") or row["id"] in self.existing_ids:
+                continue
+            if host in CLAUDE_HOSTS:
+                leaf = _resolve_proxy_leaf(row.get("chains") or [], self.proxies)
+                if leaf:
+                    self._claude_leaves.add(leaf)
+                continue
+            if host not in PAYMENT_HOSTS:
                 continue
             result = classify_payment_route(row, self.proxies)
             previous = self.routes.get(host, {})
-            # A subsequent successful request must not erase an observed bypass.
+            # A subsequent successful request must not erase an observed bypass or split.
             if previous.get("status") != "FAIL":
                 self.routes[host] = result
+                leaf = _resolve_proxy_leaf(row.get("chains") or [], self.proxies)
+                if leaf:
+                    self._payment_leaves[host] = leaf
+        self._reconcile_splits()
 
     def _watch(self):
         deadline = time.monotonic() + 12
@@ -113,6 +188,7 @@ class PaymentRouteObserver:
         self.stop_event.set()
         if self.thread is not None:
             self.thread.join(1)
+        self._reconcile_splits()
         return dict(self.routes)
 
 
@@ -120,11 +196,24 @@ def payment_route_check(routes):
     rows = [routes.get(host, {"status": "INFO", "label": "本次未捕获实时连接"})
             for host in PAYMENT_HOSTS]
     failed = any(row["status"] == "FAIL" for row in rows)
+    split_count = sum(1 for row in rows if row.get("split"))
+    bypass_count = sum(1 for row in rows if row["status"] == "FAIL" and not row.get("split"))
     passed = sum(row["status"] == "PASS" for row in rows)
+    reasons = []
+    if split_count:
+        reasons.append(f"与 claude.ai 出口分裂 {split_count} 项")
+    if bypass_count:
+        reasons.append(f"发现直连/阻断 {bypass_count} 项")
+    suffix = ("；" + "、".join(reasons)) if reasons else ""
+    advice = ""
+    if split_count:
+        advice = "移除代理配置中针对 stripe.com / stripe.network / stripecdn.com 的独立分流规则，确保支付/风控与 claude.ai 走同一个代理出口节点。"
+    elif failed:
+        advice = "检查 Stripe 专用分流规则，禁止 Stripe 域名走 DIRECT 或 REJECT。"
     return {"id": "payment_proxy_route", "title": "支付接口 VPN / 代理实时分流",
             "status": "FAIL" if failed else ("PASS" if passed == len(rows) else "INFO"),
-            "severity": "high" if failed else "low",
-            "observed": f"{passed}/{len(rows)} 已观察经代理" + ("；发现直连/阻断" if failed else ""),
+            "severity": "critical" if failed else "low",
+            "observed": f"{passed}/{len(rows)} 已观察经代理" + suffix,
             "detail": "；".join(host + "：" + row["label"] for host, row in zip(PAYMENT_HOSTS, rows)) +
-                      "。仅为本次连接路由证据，不代表支付获批或各域名公网出口相同。",
-            "fix_advice": "检查 Stripe 专用分流规则。" if failed else "", "fix_cmd": ""}
+                      "。已同时对照 claude.ai 实时出口节点（节点名已脱敏）；不代表支付获批。",
+            "fix_advice": advice, "fix_cmd": ""}
