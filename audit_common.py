@@ -36,13 +36,17 @@ import re
 import struct
 import zlib
 
-RISK_ROOTS = ("claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com",
-              "claudemcpcontent.com", "hcaptcha.com", "stripe.com", "stripe.network",
+RISK_ROOTS = ("claude.ai", "claude.com", "anthropic.com", "s-cdn.anthropic.com",
+              "a-cdn.anthropic.com", "a-api.anthropic.com", "assets-proxy.anthropic.com",
+              "claudeusercontent.com", "claudemcpcontent.com", "hcaptcha.com",
+              "stripe.com", "stripe.network", "stripecdn.com",
               "cloudflare.com", "statsig.com", "sentry.io", "datadoghq.com",
               "browser-intake-us5-datadoghq.com")
 RISK_WORDS = ("claude", "anthropic", "stripe", "hcaptcha", "cloudflare", "statsig", "sentry", "datadog")
 CLAUDE_SPLIT_WORDS = ("claude", "anthropic")
 PAYMENT_SPLIT_WORDS = ("stripe", "hcaptcha")
+BEACON_SPLIT_SUBDOMAINS = ("s-cdn.anthropic.com", "a-cdn.anthropic.com", "a-api.anthropic.com",
+                           "assets-proxy.anthropic.com", "stripecdn.com")
 PROCESS_NAMES = {"anthropic", "anthropic.exe", "cowork-svc", "cowork-svc.exe", "claude", "claude.exe", "cowork", "cowork.exe", "node", "node.exe",
                  "ssh", "ssh.exe", "git", "git.exe", "curl", "curl.exe"}
 CN_DNS = {"114.114.114.114", "114.114.115.115", "223.5.5.5", "223.6.6.6", "119.29.29.29",
@@ -117,14 +121,22 @@ def _rule_metadata(value, result, section="", policy_tracker=None):
         result[key].append("/".join(tags) + "," + policy)
         return
     if policy_tracker is not None and policy:
-        if any(word in tags for word in CLAUDE_SPLIT_WORDS):
-            policy_tracker.append((section, "claude", "/".join(tags), policy))
-        if any(word in tags for word in PAYMENT_SPLIT_WORDS):
-            policy_tracker.append((section, "payment", "/".join(tags), policy))
+        low_subject = subject.lower().strip(".* ")
+        is_beacon = any(low_subject == host or low_subject.endswith("." + host) or host in low_subject
+                        for host in BEACON_SPLIT_SUBDOMAINS)
+        if is_beacon:
+            beacon_tag = "s-cdn/sift" if "s-cdn" in low_subject else (
+                "stripe" if "stripe" in low_subject else "anthropic-beacon")
+            policy_tracker.append((section, "payment", beacon_tag, policy))
+        else:
+            if any(word in tags for word in CLAUDE_SPLIT_WORDS):
+                policy_tracker.append((section, "claude", "/".join(tags), policy))
+            if any(word in tags for word in PAYMENT_SPLIT_WORDS):
+                policy_tracker.append((section, "payment", "/".join(tags), policy))
 
 
 def _finalize_split_risks(result, policy_tracker):
-    """Detect split proxy policies between Claude and Stripe/hCaptcha without leaking policy names."""
+    """Detect split proxy policies between Claude and Stripe/Sift/hCaptcha without leaking policy names."""
     if not policy_tracker:
         return
     risks = result.setdefault("split_risk_rules", [])
@@ -136,14 +148,16 @@ def _finalize_split_risks(result, policy_tracker):
         pay_pols = {pol for _, pol in em_pay}
         claude_pols = {pol for _, pol in em_claude}
         if pay_pols and pay_pols != claude_pols:
-            pay_tags = "/".join(sorted({t for tags, _ in em_pay for t in tags.split("/") if t in PAYMENT_SPLIT_WORDS})) or "stripe"
+            safe_tags = sorted({t for tags, _ in em_pay for t in tags.split("/")
+                                if t in PAYMENT_SPLIT_WORDS or t in ("s-cdn", "sift", "anthropic-beacon")})
+            pay_tags = "/".join(safe_tags) or "stripe"
             risks.append(f"{pay_tags},全局模式独立分流(与Claude出口分裂)")
         elif claude_pols and not pay_pols:
-            risks.append("claude/anthropic,全局模式独立分流(与Stripe出口分裂)")
+            risks.append("claude/anthropic,全局模式独立分流(与Stripe/Sift出口分裂)")
     all_claude = {pol for _, fam, _, pol in policy_tracker if fam == "claude"}
     all_pay = {pol for _, fam, _, pol in policy_tracker if fam == "payment"}
     if all_claude and all_pay and (all_claude != all_pay or len(all_claude | all_pay) > 1):
-        msg = "claude/anthropic 与 stripe/hcaptcha 分流策略不一致(出口分裂)"
+        msg = "claude/anthropic 与 stripe/s-cdn/hcaptcha 分流策略不一致(出口分裂)"
         if msg not in risks:
             risks.append(msg)
 
@@ -651,3 +665,264 @@ def inspect_local_storage_locale(cdir):
             detail="Local Storage 存在但未记录 claude.ai 语言键，未发现简体中文记录。",
         )
     return result
+
+
+_APP_CONFIG_LOCALE_KEYS = ("locale", "userLocale", "language")
+
+
+def inspect_app_config_locale(cdir):
+    """Read-only check of top-level locale keys in Claude config.json (x-app-locale source).
+
+    Never reads, retains, or returns tokens, sessions, UUIDs, or non-locale fields.
+    """
+    cfg_path = os.path.join(cdir, "config.json")
+    result = dict(
+        exists=False, status="PASS", critical=False,
+        locales=[], restricted=[], observed="未发现",
+        detail="未发现 Claude config.json。", fix_advice="",
+    )
+    if os.path.islink(cfg_path) or not os.path.isfile(cfg_path):
+        return result
+    result["exists"] = True
+    try:
+        obj = read_json(cfg_path)
+    except (OSError, ValueError, TypeError):
+        result.update(status="WARN", observed="不可读或格式异常",
+                      detail="未能完整读取 config.json，x-app-locale 顶层语言配置未获验证。")
+        return result
+    if not isinstance(obj, dict):
+        result.update(status="WARN", observed="结构非 JSON 对象",
+                      detail="config.json 顶层不是 JSON 对象，语言配置未获验证。")
+        return result
+    locales = []
+    for key in _APP_CONFIG_LOCALE_KEYS:
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            tag = safe_locale(val.strip())
+            if tag != "未知" and tag not in locales:
+                locales.append(tag)
+    restricted = sorted({tag for tag in locales if simplified(tag)})
+    result["locales"] = sorted(set(locales))
+    result["restricted"] = restricted
+    if restricted:
+        tags = ", ".join(restricted)
+        result.update(
+            status="FAIL", critical=True,
+            observed=f"命中受限简体中文：{tags}",
+            detail=f"Claude config.json 顶层语言为受限简体中文（{tags}），会直接通过 x-app-locale 业务请求头发送给服务端（不受任何遥测开关影响）。",
+            fix_advice="退出 Claude 后将 config.json 中的 locale 改为 en-US，或连同 Local Storage / Cookies 整套清理重登。",
+        )
+    elif result["locales"]:
+        result.update(
+            status="PASS", critical=False,
+            observed=f"顶层语言：{', '.join(result['locales'])}（无简中）",
+            detail="Claude config.json 顶层语言为非受限语言，未发现 zh-Hans / zh-CN。",
+        )
+    else:
+        result.update(
+            status="INFO", critical=False,
+            observed="存在（未设置顶层 locale 字段）",
+            detail="config.json 存在但未配置顶层 locale 字段。",
+        )
+    return result
+
+
+_RE_OAUTH_403_123 = re.compile(
+    r"authorize returned 403\b[^\n]{0,120}\berror=permission_error\b[^\n]{0,40}\blen=123\b", re.I
+)
+_RE_OAUTH_403_164 = re.compile(
+    r"authorize returned 403\b[^\n]{0,120}\berror=permission_error\b[^\n]{0,40}\blen=164\b", re.I
+)
+_RE_ORG_403 = re.compile(r"\[account\]\s+organization read returned 403\b", re.I)
+_RE_INVOLUNTARY_LOGOUT = re.compile(r"at the logout page\s*\(involuntary=1:\s*yes\b", re.I)
+_RE_EXPLICIT_BAN = re.compile(r"\baccount_banned\b", re.I)
+_RE_EXPLICIT_REGION = re.compile(
+    r"\b(?:region_blocked|region_unavailable|app-unavailable-in-region|edge_region_unavailable)\b", re.I
+)
+
+
+def inspect_oauth_authorize_ban_log(main_log_path):
+    """Read-only tail scan of main.log for hidden OAuth /authorize 403 ban signatures.
+
+    Because POST /v1/oauth/{org}/authorize returns a 123-byte account_banned body without
+    error.details.error_code, Claude Desktop never prints 'account_banned' in main.log and
+    falls back to a re-login prompt. This scanner detects the exact signature safely.
+    """
+    counts = dict(
+        auth_403_123=0, auth_403_164=0, org_403=0,
+        involuntary_logout=0, explicit_ban=0, region_denied=0,
+    )
+    def _make_hist(status, observed, detail, severity="low", advice=""):
+        item = check("claude_oauth_ban_signature", "Claude 历史日志窗口：OAuth 授权层 403 封禁特征",
+                     status, observed, detail, severity=severity)
+        item["evidence_scope"] = "historical"
+        item["fix_advice"] = advice
+        return item
+
+    path = os.fspath(main_log_path)
+    if os.path.islink(path) or not os.path.isfile(path):
+        chk = _make_hist("INFO", "未发现 main.log；未获验证",
+                         "历史日志不存在，无法据此确认或排除 OAuth 授权层 403 封禁特征。")
+        return dict(exists=False, readable=False, limited=False, tainted=False, counts=counts, check=chk)
+    try:
+        size = os.path.getsize(path)
+        limited = size > MAX_LOG_BYTES
+        with open(path, "rb") as handle:
+            if limited:
+                handle.seek(-MAX_LOG_BYTES - 1, os.SEEK_END)
+                prev = handle.read(1)
+            else:
+                prev = b"\n"
+            raw = handle.read(MAX_LOG_BYTES)
+            if prev != b"\n":
+                raw = raw.partition(b"\n")[2]
+    except OSError:
+        chk = _make_hist("INFO", "main.log 不可读；未获验证",
+                         "受权限或 IO 限制，OAuth 授权层 403 特征未获验证。")
+        return dict(exists=True, readable=False, limited=True, tainted=False, counts=counts, check=chk)
+
+    text = raw.decode("utf-8", errors="replace")
+    counts["auth_403_123"] = len(_RE_OAUTH_403_123.findall(text))
+    counts["auth_403_164"] = len(_RE_OAUTH_403_164.findall(text))
+    counts["org_403"] = len(_RE_ORG_403.findall(text))
+    counts["involuntary_logout"] = len(_RE_INVOLUNTARY_LOGOUT.findall(text))
+    counts["explicit_ban"] = len(_RE_EXPLICIT_BAN.findall(text))
+    counts["region_denied"] = len(_RE_EXPLICIT_REGION.findall(text))
+
+    tainted = bool(
+        counts["explicit_ban"] > 0
+        or counts["auth_403_123"] > 0
+        or counts["auth_403_164"] >= 3
+        or counts["region_denied"] > 0
+    )
+    parts = []
+    if counts["auth_403_123"]:
+        parts.append(f"authorize 403(len=123)={counts['auth_403_123']}")
+    if counts["auth_403_164"]:
+        parts.append(f"authorize 403(len=164)={counts['auth_403_164']}")
+    if counts["explicit_ban"]:
+        parts.append(f"account_banned={counts['explicit_ban']}")
+    if counts["region_denied"]:
+        parts.append(f"地区拒绝={counts['region_denied']}")
+    if counts["org_403"]:
+        parts.append(f"organizations 403={counts['org_403']}")
+    if counts["involuntary_logout"]:
+        parts.append(f"强制登出={counts['involuntary_logout']}")
+
+    prefix = "历史日志（尾部截断）：" if limited else "历史日志："
+    if counts["explicit_ban"] or counts["auth_403_123"]:
+        chk = _make_hist(
+            "FAIL", prefix + "；".join(parts),
+            "命中 OAuth /authorize 123 字节 permission_error（精确对应无 details 的 account_banned）或明确封禁代码；"
+            "Claude 桌面端 pf() 解析 bug 会将其误显示为「请重新登录」。换新号前必须先重置本机跨账号设备指纹并更换干净出口。",
+            severity="high",
+            advice="切勿在未清理 IndexedDB / ant-did / Cookies / Local Storage 的情况下直接登录新号；如需保留旧号可向官方申诉复核。",
+        )
+    elif counts["auth_403_164"] or (counts["org_403"] and counts["involuntary_logout"]) or counts["region_denied"]:
+        chk = _make_hist(
+            "WARN", prefix + "；".join(parts),
+            "历史日志出现多次 OAuth /authorize 403(len=164)、organizations 403 伴随强制登出或地区拒绝信号，"
+            "提示旧账号曾遭遇服务端授权拒绝；换新号前建议重置本机硬设备指纹。",
+            severity="high",
+            advice="先确认出口 IP 纯净且无分流分裂，换新号前完整归档清理 Claude 本地设备绑定文件。",
+        )
+    else:
+        chk = _make_hist(
+            "INFO", (prefix + "；".join(parts)) if parts else "历史日志未发现 OAuth 403 封禁特征",
+            "受检尾部窗口未命中 authorize 403(len=123/164) 或明确封禁特征；历史零计数不单独证明当前账号状态。",
+        )
+    return dict(exists=True, readable=True, limited=limited, tainted=tainted, counts=counts, check=chk)
+
+
+_BINDING_MAX_FILES = 64
+_BINDING_MAX_FILE_BYTES = 8 * 1024 * 1024
+_BINDING_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+_ECDSA_MARKERS = (
+    b"claude-device-binding",
+    b"device_binding_keys",
+    "claude-device-binding".encode("utf-16-le"),
+    "device_binding_keys".encode("utf-16-le"),
+)
+_CRASH_DEVICE_MARKERS = (
+    b"crash-report-device",
+    "crash-report-device".encode("utf-16-le"),
+)
+
+
+def _scan_leveldb_markers(directory, markers):
+    """Bounded read-only boolean scan for fixed marker literals inside LevelDB .ldb/.log files."""
+    if not os.path.isdir(directory) or os.path.islink(directory):
+        return False, False, False
+    found, limited, has_files = False, False, False
+    total_bytes = 0
+    try:
+        entries = sorted(os.scandir(directory), key=lambda e: e.name)
+    except OSError:
+        return False, True, False
+    targets = [e for e in entries if e.name.endswith((".ldb", ".log")) and e.is_file(follow_symlinks=False)]
+    has_files = bool(targets)
+    if len(targets) > _BINDING_MAX_FILES:
+        limited = True
+        targets = targets[-_BINDING_MAX_FILES:]
+    for entry in targets:
+        try:
+            size = entry.stat(follow_symlinks=False).st_size
+            if size > _BINDING_MAX_FILE_BYTES or total_bytes + size > _BINDING_MAX_TOTAL_BYTES:
+                limited = True
+                continue
+            with open(entry.path, "rb") as handle:
+                raw = handle.read(size + 1)
+            if len(raw) > _BINDING_MAX_FILE_BYTES:
+                limited = True
+                continue
+            total_bytes += len(raw)
+        except OSError:
+            limited = True
+            continue
+        if any(marker in raw for marker in markers):
+            return True, limited, has_files
+        try:
+            rows = _ldb_parse_table(raw) if entry.name.endswith(".ldb") else _ldb_parse_wal(raw)
+        except (ValueError, struct.error):
+            limited = True
+            continue
+        for _, vtype, key, val in rows:
+            if vtype != 1:
+                continue
+            if any(marker in key or marker in val for marker in markers):
+                return True, limited, has_files
+    return found, limited, has_files
+
+
+def inspect_device_binding_artifacts(cdir):
+    """Read-only boolean check of cross-account hard device binding anchors.
+
+    Returns existence booleans only; never extracts keys, UUIDs, cookies, or raw payloads.
+    """
+    def _regular(rel):
+        path = os.path.join(cdir, rel)
+        return os.path.isfile(path) and not os.path.islink(path)
+
+    idb_root = os.path.join(cdir, "IndexedDB")
+    ecdsa_found, idb_limited, idb_has_files = False, False, False
+    for origin in ("https_claude.ai_0.indexeddb.leveldb", "https_claude.com_0.indexeddb.leveldb"):
+        f_hit, f_lim, f_any = _scan_leveldb_markers(os.path.join(idb_root, origin), _ECDSA_MARKERS)
+        ecdsa_found = ecdsa_found or f_hit
+        idb_limited = idb_limited or f_lim
+        idb_has_files = idb_has_files or f_any
+        if ecdsa_found:
+            break
+
+    ls_dir = os.path.join(cdir, "Local Storage", "leveldb")
+    crash_found, ls_limited, _ = _scan_leveldb_markers(ls_dir, _CRASH_DEVICE_MARKERS)
+
+    return dict(
+        ant_did=_regular("ant-did"),
+        ecdsa_binding=ecdsa_found,
+        indexeddb_present=idb_has_files or (os.path.isdir(idb_root) and not os.path.islink(idb_root)),
+        crash_report_device=crash_found,
+        device_registry=_regular("ant-device-registry.json"),
+        key_generation=_regular("ant-device-key-generation.json"),
+        fcache=_regular("fcache"),
+        limited=bool(idb_limited or ls_limited),
+    )

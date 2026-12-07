@@ -9,6 +9,8 @@ import threading
 import time
 
 PAYMENT_HOSTS = ("js.stripe.com", "api.stripe.com", "m.stripe.network")
+BEACON_HOSTS = ("s-cdn.anthropic.com", "a-api.anthropic.com", "assets-proxy.anthropic.com",
+                "js.hcaptcha.com", "api.hcaptcha.com")
 CLAUDE_HOSTS = ("claude.ai", "api.anthropic.com", "claude.com")
 TRANSPORTS = {"vless", "vmess", "trojan", "shadowsocks", "shadowsocksr", "socks5",
               "http", "wireguard", "hysteria", "hysteria2", "tuic", "snell", "ssh"}
@@ -52,16 +54,16 @@ class HakoRuntime:
             return {}
 
 
-def classify_payment_route(connection, proxies):
+def classify_payment_route(connection, proxies, role="支付接口"):
     """Never copy node names, addresses, process paths or identifiers to the result."""
     chains = connection.get("chains") or []
     if not isinstance(chains, list) or not chains or not all(isinstance(n, str) for n in chains):
-        return {"status": "INFO", "label": "未取得支付路由证据"}
+        return {"status": "INFO", "label": "未取得支付路由证据" if role == "支付接口" else f"未取得{role}路由证据"}
     types = [str((proxies.get(name) or {}).get("type", "")).lower() for name in chains]
     if any(name.upper() == "DIRECT" for name in chains) or "direct" in types:
-        return {"status": "FAIL", "label": "支付接口正在直连", "transport": "DIRECT"}
+        return {"status": "FAIL", "label": f"{role}正在直连", "transport": "DIRECT"}
     if any(name.upper().startswith("REJECT") for name in chains) or any(t.startswith("reject") for t in types):
-        return {"status": "FAIL", "label": "支付接口被规则阻断", "transport": "REJECT"}
+        return {"status": "FAIL", "label": f"{role}被规则阻断", "transport": "REJECT"}
     transports = sorted({t for t in types if t in TRANSPORTS})
     if transports:
         transport = "/".join(t.upper() for t in transports)
@@ -97,14 +99,16 @@ def _resolve_proxy_leaf(chains, proxies):
 
 
 class PaymentRouteObserver:
-    """Watch new Stripe and Claude connections during this scan; stop after bounded sampling."""
+    """Watch new Stripe, Sift/hCaptcha/asset beacons, and Claude connections during this scan."""
     def __init__(self, runtime=None):
         self.runtime = runtime or HakoRuntime()
         self.proxies = {}
         self.existing_ids = set()
         self.routes = {}
+        self.beacon_routes = {}
         self._claude_leaves = set()
         self._payment_leaves = {}
+        self._beacon_leaves = {}
         self._global_leaf = None
         self.stop_event = threading.Event()
         self.thread = None
@@ -126,31 +130,35 @@ class PaymentRouteObserver:
         self.thread.start()
         return self
 
-    def _reconcile_splits(self):
-        ref_leaves = self._claude_leaves or ({self._global_leaf} if self._global_leaf else set())
-        if not ref_leaves:
-            return
-        claude_transports = sorted({transport for _, transport in ref_leaves if transport})
-        ct_label = "/".join(claude_transports)
-        for host, route in list(self.routes.items()):
+    def _reconcile_group(self, route_map, leaf_map, role_label, ref_leaves, ct_label):
+        for host, route in list(route_map.items()):
             if route.get("status") != "PASS":
                 continue
-            leaf = self._payment_leaves.get(host)
+            leaf = leaf_map.get(host)
             if not leaf or not leaf[0]:
                 continue
             pay_leaf, pay_transport = leaf
             if not any(pay_leaf == c_leaf for c_leaf, _ in ref_leaves):
                 if ct_label and ct_label != pay_transport:
-                    label = f"与 claude.ai 出口分裂（支付 {pay_transport} ≠ Claude {ct_label}）"
+                    label = f"与 claude.ai 出口分裂（{role_label} {pay_transport} ≠ Claude {ct_label}）"
                 else:
                     label = f"与 claude.ai 分流到不同代理节点（{pay_transport}）"
-                self.routes[host] = {
+                route_map[host] = {
                     "status": "FAIL",
                     "split": True,
                     "label": label,
                     "transport": pay_transport,
                     "evidence": "live_connection_split",
                 }
+
+    def _reconcile_splits(self):
+        ref_leaves = self._claude_leaves or ({self._global_leaf} if self._global_leaf else set())
+        if not ref_leaves:
+            return
+        claude_transports = sorted({transport for _, transport in ref_leaves if transport})
+        ct_label = "/".join(claude_transports)
+        self._reconcile_group(self.routes, self._payment_leaves, "支付", ref_leaves, ct_label)
+        self._reconcile_group(self.beacon_routes, self._beacon_leaves, "风控域", ref_leaves, ct_label)
 
     def sample(self):
         for row in self.runtime.read("/connections").get("connections", []):
@@ -162,16 +170,20 @@ class PaymentRouteObserver:
                 if leaf:
                     self._claude_leaves.add(leaf)
                 continue
-            if host not in PAYMENT_HOSTS:
+            if host in PAYMENT_HOSTS:
+                target_routes, target_leaves, role = self.routes, self._payment_leaves, "支付接口"
+            elif host in BEACON_HOSTS:
+                target_routes, target_leaves, role = self.beacon_routes, self._beacon_leaves, "风控/资源域名"
+            else:
                 continue
-            result = classify_payment_route(row, self.proxies)
-            previous = self.routes.get(host, {})
+            result = classify_payment_route(row, self.proxies, role=role)
+            previous = target_routes.get(host, {})
             # A subsequent successful request must not erase an observed bypass or split.
             if previous.get("status") != "FAIL":
-                self.routes[host] = result
+                target_routes[host] = result
                 leaf = _resolve_proxy_leaf(row.get("chains") or [], self.proxies)
                 if leaf:
-                    self._payment_leaves[host] = leaf
+                    target_leaves[host] = leaf
         self._reconcile_splits()
 
     def _watch(self):
@@ -190,6 +202,10 @@ class PaymentRouteObserver:
             self.thread.join(1)
         self._reconcile_splits()
         return dict(self.routes)
+
+    def finish_beacons(self):
+        self._reconcile_splits()
+        return dict(self.beacon_routes)
 
 
 def payment_route_check(routes):
@@ -216,4 +232,29 @@ def payment_route_check(routes):
             "observed": f"{passed}/{len(rows)} 已观察经代理" + suffix,
             "detail": "；".join(host + "：" + row["label"] for host, row in zip(PAYMENT_HOSTS, rows)) +
                       "。已同时对照 claude.ai 实时出口节点（节点名已脱敏）；不代表支付获批。",
+            "fix_advice": advice, "fix_cmd": ""}
+
+
+def beacon_route_check(beacon_routes):
+    rows = [beacon_routes.get(host, {"status": "INFO", "label": "本次未捕获实时连接"})
+            for host in BEACON_HOSTS]
+    failed = any(row["status"] == "FAIL" for row in rows)
+    split_count = sum(1 for row in rows if row.get("split"))
+    bypass_count = sum(1 for row in rows if row["status"] == "FAIL" and not row.get("split"))
+    passed = sum(row["status"] == "PASS" for row in rows)
+    reasons = []
+    if split_count:
+        reasons.append(f"与 claude.ai 出口分裂 {split_count} 项")
+    if bypass_count:
+        reasons.append(f"发现直连/阻断 {bypass_count} 项")
+    suffix = ("；" + "、".join(reasons)) if reasons else ""
+    advice = ""
+    if split_count or bypass_count:
+        advice = "确保 s-cdn.anthropic.com（Sift 反欺诈）、a-api.anthropic.com、assets-proxy.anthropic.com 与 hcaptcha.com 100% 与 claude.ai 同走同一个代理节点，禁止直连或分流。"
+    return {"id": "risk_beacon_proxy_route", "title": "Sift / hCaptcha / 静态资源实时同出口校验",
+            "status": "FAIL" if failed else ("PASS" if passed == len(rows) else "INFO"),
+            "severity": "critical" if failed else "low",
+            "observed": f"{passed}/{len(rows)} 已观察与 Claude 同路" + suffix,
+            "detail": "；".join(host + "：" + row["label"] for host, row in zip(BEACON_HOSTS, rows)) +
+                      "。已对照 claude.ai 实时出口节点（节点名已脱敏），防范 Sift/hCaptcha 出口分裂或漏走直连。",
             "fix_advice": advice, "fix_cmd": ""}

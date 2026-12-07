@@ -1113,7 +1113,8 @@
 
   function isHistoricalCheck(check) {
     return Boolean(check && check.evidence_scope === "historical" &&
-      ["service_response_diagnostics", "claude_service_refusal", "claude_logs", "claude_startup_proxy"].includes(check.id));
+      ["service_response_diagnostics", "claude_service_refusal", "claude_logs",
+       "claude_startup_proxy", "claude_oauth_ban_signature"].includes(check.id));
   }
 
   function renderSummary(report, browserCat) {
@@ -1539,6 +1540,7 @@
       renderDomainMatrix(report);
       renderClaudeInventory(report);
       renderCategories();
+      refreshCleanupPreview();
       btn.textContent = "浏览器实时检测...";
       const browserResult = await withDeadline(runBrowserLiveAudit(target, report), 40000, {
         title: "浏览器实时检测", checks: [{ id: "browser_timeout", title: "浏览器采样未完成", status: "INFO", severity: "low",
@@ -2211,6 +2213,162 @@
   $("scanBtn").addEventListener("click", runFullScan);
   $("exportBtn").addEventListener("click", exportReport);
   $("monitorToggleBtn").addEventListener("click", toggleMonitor);
+  let lastCleanupPreview = null;
+  let cleanupBusy = false;
+
+  function renderCleanupPreview(data) {
+    lastCleanupPreview = data;
+    const badge = $("cleanupBadge");
+    const triggerBtn = $("cleanupTriggerBtn");
+    const listEl = $("cleanupPreviewList");
+    const boundEl = $("cleanupBoundaries");
+    const kcWrap = $("cleanupKeychainWrap");
+    if (kcWrap && data && data.platform && data.platform !== "macos") {
+      kcWrap.classList.add("hidden");
+    }
+    if (!data || !data.supported) {
+      if (badge) {
+        badge.textContent = "当前平台暂不支持";
+        badge.className = "badge info";
+      }
+      if (triggerBtn) triggerBtn.disabled = true;
+      if (listEl) listEl.innerHTML = `<div class="empty-cell">当前平台暂不支持一键清理。</div>`;
+      return;
+    }
+    const items = Number(data.total_items || 0);
+    const files = Number(data.total_files || 0);
+    const human = data.total_human || "0 B";
+    if (badge) {
+      if (items === 0) {
+        badge.textContent = "已还原干净（0 项残留）";
+        badge.className = "badge pass";
+      } else {
+        const procTxt = data.running_process_count > 0 ? ` · ${data.running_process_count} 个进程运行中` : "";
+        badge.textContent = `待清理 ${items} 项 / ${files} 文件 (${human})${procTxt}`;
+        badge.className = "badge warn";
+      }
+    }
+    if (triggerBtn) {
+      triggerBtn.disabled = cleanupBusy || items === 0;
+      triggerBtn.textContent = cleanupBusy ? "正在彻底清理..." : (items === 0 ? "环境已干净" : "一键清理环境");
+    }
+    if (listEl) {
+      const groups = Array.isArray(data.groups) ? data.groups : [];
+      listEl.innerHTML = groups.map((grp) => {
+        const gItems = Array.isArray(grp.items) ? grp.items : [];
+        const gBadge = gItems.length
+          ? `<span class="badge warn">${gItems.length} 项 · ${escapeHtml(grp.total_human || "0 B")}</span>`
+          : `<span class="badge pass">0 残留</span>`;
+        const bodyHtml = gItems.length
+          ? `<ul>${gItems.map((it) => `<li><code class="mono">${escapeHtml(it.label)}</code> <span class="muted">(${escapeHtml(String(it.file_count))} 项 · ${escapeHtml(it.size_human || "")})</span></li>`).join("")}</ul>`
+          : `<div class="clean-zero">未发现残留文件</div>`;
+        return `<div class="cleanup-group"><div class="cleanup-group-head"><span>${escapeHtml(grp.title)}</span>${gBadge}</div>${bodyHtml}</div>`;
+      }).join("") || `<div class="empty-cell">未发现 Claude 残留文件。</div>`;
+    }
+    if (boundEl) {
+      const notes = Array.isArray(data.manual_boundaries) ? data.manual_boundaries : [];
+      if (notes.length) {
+        boundEl.innerHTML = `<strong>边界说明（清理后仍需同步核对）：</strong><ul>${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>`;
+        boundEl.classList.remove("hidden");
+      } else {
+        boundEl.classList.add("hidden");
+      }
+    }
+  }
+
+  async function refreshCleanupPreview() {
+    const listEl = $("cleanupPreviewList");
+    if (!listEl) return;
+    const incCli = $("cleanupIncludeCli") ? ($("cleanupIncludeCli").checked ? "1" : "0") : "1";
+    const incKc = $("cleanupIncludeKeychain") ? ($("cleanupIncludeKeychain").checked ? "1" : "0") : "1";
+    try {
+      const resp = await fetch(`/api/cleanup/preview?include_cli=${incCli}&include_keychain=${incKc}`, { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderCleanupPreview(data);
+    } catch (_) {}
+  }
+
+  function showCleanupConfirm() {
+    const bar = $("cleanupConfirmBar");
+    const txt = $("cleanupConfirmText");
+    if (!bar || !lastCleanupPreview || lastCleanupPreview.total_items <= 0) return;
+    const procWarn = lastCleanupPreview.running_process_count > 0
+      ? `将先自动关闭正在运行的 ${lastCleanupPreview.running_process_count} 个 Claude 相关进程，`
+      : "";
+    if (txt) {
+      txt.textContent = `${procWarn}彻底删除 ${lastCleanupPreview.total_items} 类 / ${lastCleanupPreview.total_files} 个本地文件（共 ${lastCleanupPreview.total_human}）并清空偏好缓存与所选钥匙串条目，还原为首次安装状态。此操作不可撤销，请确认！`;
+    }
+    bar.classList.remove("hidden");
+  }
+
+  function hideCleanupConfirm() {
+    const bar = $("cleanupConfirmBar");
+    if (bar) bar.classList.add("hidden");
+  }
+
+  async function executeClaudeCleanup() {
+    if (cleanupBusy) return;
+    const triggerBtn = $("cleanupTriggerBtn");
+    const confirmBtn = $("cleanupConfirmBtn");
+    const cancelBtn = $("cleanupCancelBtn");
+    const resultBox = $("cleanupResultBox");
+    cleanupBusy = true;
+    if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = "正在彻底清理..."; }
+    if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = "清理执行中..."; }
+    if (cancelBtn) cancelBtn.disabled = true;
+    try {
+      const incCli = $("cleanupIncludeCli") ? Boolean($("cleanupIncludeCli").checked) : true;
+      const incKc = $("cleanupIncludeKeychain") ? Boolean($("cleanupIncludeKeychain").checked) : true;
+      const token = (lastCleanupPreview && lastCleanupPreview.confirm_token) || "RESET_CLAUDE_ENV";
+      const resp = await fetch("/api/cleanup/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Region-Guard": "1" },
+        body: JSON.stringify({ confirm: token, include_cli: incCli, include_keychain: incKc }),
+      });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok || res.error) {
+        throw new Error(res.error || `HTTP ${resp.status}`);
+      }
+      hideCleanupConfirm();
+      if (res.post_verify) renderCleanupPreview(res.post_verify);
+      if (resultBox) {
+        const failed = Array.isArray(res.failed_items) ? res.failed_items : [];
+        const kcCnt = Array.isArray(res.keychain_removed) ? res.keychain_removed.length : 0;
+        const prefCnt = Array.isArray(res.defaults_flushed) ? res.defaults_flushed.length : 0;
+        const remain = res.post_verify ? Number(res.post_verify.total_items || 0) : 0;
+        if (res.clean) {
+          resultBox.className = "cleanup-result pass";
+          resultBox.textContent = `清理完成并复检通过：关闭进程 ${res.stopped_processes || 0} 个，清除 ${res.removed_items || 0} 类（${res.removed_files || 0} 文件 / ${res.removed_human || "0 B"}），清空偏好域 ${prefCnt} 个、钥匙串 ${kcCnt} 项；复检剩余 0 项残留。正在自动复扫验证...`;
+        } else {
+          resultBox.className = "cleanup-result warn";
+          const failNote = failed.length ? ` 失败项：${failed.map((f) => `${f.label}(${f.reason})`).join("、")}。` : "";
+          resultBox.textContent = `已完成部分清理（已清 ${res.removed_items || 0} 类 / ${res.removed_human || "0 B"}），复检剩余 ${remain} 项。${failNote}`;
+        }
+        resultBox.classList.remove("hidden");
+      }
+      runFullScan();
+    } catch (err) {
+      if (resultBox) {
+        resultBox.className = "cleanup-result fail";
+        resultBox.textContent = `一键清理失败：${err.message || err}`;
+        resultBox.classList.remove("hidden");
+      }
+    } finally {
+      cleanupBusy = false;
+      if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = "确认彻底清理并还原"; }
+      if (cancelBtn) cancelBtn.disabled = false;
+      if (lastCleanupPreview) renderCleanupPreview(lastCleanupPreview);
+    }
+  }
+
+  if ($("cleanupRefreshBtn")) $("cleanupRefreshBtn").addEventListener("click", refreshCleanupPreview);
+  if ($("cleanupTriggerBtn")) $("cleanupTriggerBtn").addEventListener("click", showCleanupConfirm);
+  if ($("cleanupCancelBtn")) $("cleanupCancelBtn").addEventListener("click", hideCleanupConfirm);
+  if ($("cleanupConfirmBtn")) $("cleanupConfirmBtn").addEventListener("click", executeClaudeCleanup);
+  if ($("cleanupIncludeCli")) $("cleanupIncludeCli").addEventListener("change", () => { hideCleanupConfirm(); refreshCleanupPreview(); });
+  if ($("cleanupIncludeKeychain")) $("cleanupIncludeKeychain").addEventListener("change", () => { hideCleanupConfirm(); refreshCleanupPreview(); });
+
   $("clearHistoryBtn").addEventListener("click", clearHistory);
   $("pulseInterval").addEventListener("change", () => {
     savePreferences({ interval_sec: Number($("pulseInterval").value) });

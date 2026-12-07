@@ -13,7 +13,9 @@ import glob
 import json
 import locale
 import os
-from audit_common import count_log_tail, inspect_local_storage_locale, inspect_telemetry, RISK_ROOTS, risk_tags
+from audit_common import (count_log_tail, inspect_app_config_locale, inspect_device_binding_artifacts,
+                          inspect_local_storage_locale, inspect_oauth_authorize_ban_log,
+                          inspect_telemetry, RISK_ROOTS, risk_tags)
 import re
 import shutil
 import socket
@@ -2021,6 +2023,8 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
     sentry_st = "PASS"
     fcache_notes: List[str] = []
     fcache_st = "PASS"
+    win_log_tainted = False
+    win_hard_cookies: Set[str] = set()
 
     for r_label, cdir in claude_data_roots:
         # ant-did
@@ -2040,9 +2044,12 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
                 names = {r[1] for r in rows}
                 tracked = [
                     n
-                    for n in ["anthropic-device-id", "hmt_id", "__ssid", "_fbp", "sessionKey", "routingHint", "lastActiveOrg", "cf_clearance", "__cf_bm"]
+                    for n in ["anthropic-device-id", "hmt_id", "__ssid", "_fbp", "sessionKey", "sessionKeyV3", "routingHint", "signin-locale", "lastActiveOrg", "cf_clearance", "__cf_bm"]
                     if n in names
                 ]
+                for hn in ("anthropic-device-id", "__ssid", "routingHint", "signin-locale"):
+                    if hn in names:
+                        win_hard_cookies.add(hn)
                 c_obs = f"{r_label}: {len(rows)}条(追踪键:{','.join(tracked) if tracked else '无'})"
                 cookie_notes.append(c_obs)
                 if any(k in names for k in ("anthropic-device-id", "hmt_id", "sessionKey", "lastActiveOrg")):
@@ -2160,6 +2167,8 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
                 log_st = "FAIL"
                 desktop_status = "FAIL"
                 desktop_sev = "high"
+            if rb_cnt or ban_cnt:
+                win_log_tainted = True
             elif log_st == "PASS" and (lfiles or tele_err_cnt):
                 log_st = "WARN"
 
@@ -2195,7 +2204,7 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
         if exist_subs:
             sub_hits.append(f"{r_label}({len(exist_subs)}项: {', '.join(exist_subs[:5])})")
 
-    ls_results = [inspect_local_storage_locale(cdir) for _, cdir in claude_roots]
+    ls_results = [inspect_local_storage_locale(cdir) for _, cdir in claude_data_roots]
     ls_active_restricted = sorted({t for r in ls_results for t in r.get("active_restricted", [])})
     ls_hist_restricted = sorted({t for r in ls_results for t in r.get("historical_restricted", [])} - set(ls_active_restricted))
     ls_active_all = sorted({t for r in ls_results for t in r.get("active_locales", [])})
@@ -2225,6 +2234,75 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
         checks.append(_make_check(
             "claude_local_storage_locale", "Claude Local Storage 界面语言（防隐形简中）", "PASS",
             f"当前生效语言：{', '.join(ls_active_all)}（无简中）", "未发现 zh-Hans / zh-CN 记录。",
+        ))
+
+    # Module 2 parity: config.json locale (x-app-locale source)
+    cfg_results = [inspect_app_config_locale(cdir) for _, cdir in claude_data_roots]
+    cfg_fail = next((r for r in cfg_results if r.get("status") == "FAIL"), None)
+    cfg_pass = next((r for r in cfg_results if r.get("status") == "PASS"), None)
+    cfg_warn = next((r for r in cfg_results if r.get("status") == "WARN"), None)
+    cfg_pick = cfg_fail or cfg_warn or cfg_pass or (cfg_results[0] if cfg_results else None)
+    if cfg_pick is not None:
+        checks.append(_make_check(
+            "claude_config_locale", "Claude config.json 语言配置（x-app-locale 来源）",
+            cfg_pick["status"], cfg_pick["observed"], cfg_pick["detail"],
+            cfg_pick.get("fix_advice", ""),
+            severity="critical" if cfg_pick.get("critical") else "low",
+        ))
+
+    # Module 3 parity: OAuth /authorize 403 ban signature across all Claude log roots
+    oauth_results = [inspect_oauth_authorize_ban_log(os.path.join(cdir, "logs", "main.log")) for _, cdir in claude_data_roots]
+    oauth_tainted = any(r.get("tainted") for r in oauth_results)
+    oauth_pick = (
+        next((r for r in oauth_results if r["check"]["status"] == "FAIL"), None)
+        or next((r for r in oauth_results if r["check"]["status"] == "WARN"), None)
+        or next((r for r in oauth_results if r.get("exists")), None)
+        or (oauth_results[0] if oauth_results else None)
+    )
+    if oauth_pick is not None:
+        checks.append(oauth_pick["check"])
+
+    # Module 4 parity: Cross-account hard device binding + tainted ban risk
+    bind_results = [inspect_device_binding_artifacts(cdir) for _, cdir in claude_data_roots]
+    win_anchors: List[str] = []
+    if any(r.get("ecdsa_binding") for r in bind_results):
+        win_anchors.append("IndexedDB ECDSA(claude-device-binding)")
+    if ant_did_hits or any(r.get("ant_did") for r in bind_results):
+        win_anchors.append("ant-did")
+    if win_hard_cookies:
+        win_anchors.append(f"Cookies({','.join(sorted(win_hard_cookies))})")
+    if any(r.get("crash_report_device") for r in bind_results):
+        win_anchors.append("Local Storage(crash-report-device)")
+    if fcache_st == "FAIL":
+        win_anchors.append("fcache(组织绑定)")
+    elif any(r.get("fcache") for r in bind_results):
+        win_anchors.append("fcache")
+    if any(r.get("device_registry") for r in bind_results):
+        win_anchors.append("ant-device-registry.json")
+    if any(r.get("key_generation") for r in bind_results):
+        win_anchors.append("ant-device-key-generation.json")
+    win_tainted = bool(oauth_tainted or win_log_tainted)
+    if win_tainted and win_anchors:
+        checks.append(_make_check(
+            "claude_tainted_device_binding", "跨账号硬设备绑定与封禁连坐风险", "FAIL",
+            f"存在历史封禁/OAuth 403 污点，且残留 {len(win_anchors)} 项硬设备绑定：{'、'.join(win_anchors)}",
+            "历史日志已检出封禁/地区拒绝或 OAuth /authorize 403(len=123) 特征，同时本机保留跨账号硬设备绑定锚点；直接登新号极易连坐。",
+            "切勿直接登录新号，先退出 Claude 并完整清理桌面端及 MSIX 容器下的设备指纹目录，再更换干净静态住宅出口 IP。",
+            severity="critical",
+        ))
+    elif win_anchors:
+        checks.append(_make_check(
+            "claude_tainted_device_binding", "跨账号硬设备绑定与封禁连坐风险", "INFO",
+            f"未检出封禁污点；单账号正常设备绑定 {len(win_anchors)} 项：{'、'.join(win_anchors)}",
+            "存在单账号正常的跨会话设备绑定文件（不读取私钥/UUID/Cookie 值）；单账号使用无需清理，换号前需整体重置。",
+            severity="low",
+        ))
+    elif claude_data_roots:
+        checks.append(_make_check(
+            "claude_tainted_device_binding", "跨账号硬设备绑定与封禁连坐风险", "PASS",
+            "未发现跨账号硬设备绑定残留",
+            "IndexedDB ECDSA 密钥、ant-did、追踪 Cookie 与设备注册表均未发现残留。",
+            severity="low",
         ))
 
     if msix_local_extras:

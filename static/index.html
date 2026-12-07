@@ -295,6 +295,44 @@
       </div>
     </section>
 
+    <!-- One-Click Claude Environment Cleaner (Explicit User Trigger Only) -->
+    <section id="cleanupCard" class="card cleanup-card" aria-labelledby="cleanupHeading">
+      <div class="section-head compact">
+        <div>
+          <div class="monitor-head-title">
+            <h2 id="cleanupHeading">一键清理 Claude 本机环境（还原至首次安装状态）</h2>
+            <span id="cleanupBadge" class="badge info" role="status" aria-live="polite">待预检</span>
+          </div>
+          <p class="section-sub">仅在点击确认后执行。彻底清除本机 Claude 桌面端生成的全部指纹、遥测、IndexedDB ECDSA 私钥、Cookies、Local Storage、Sentry、fcache、日志、ShipIt/HTTP 缓存、ByHost 偏好、cfprefsd 内存缓存及钥匙串 Claude 加密根密钥；保留 <code class="mono">Claude.app</code> 本体与浏览器配置，不改系统代理。</p>
+        </div>
+        <div class="cleanup-actions">
+          <button id="cleanupRefreshBtn" class="btn btn-secondary">刷新清理清单</button>
+          <button id="cleanupTriggerBtn" class="btn btn-danger" disabled>一键清理环境</button>
+        </div>
+      </div>
+
+      <div class="cleanup-options">
+        <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeCli" checked /> 同时清理 Claude Code CLI 与浏览器扩展桥接清单（<code class="mono">~/.claude*</code> / <code class="mono">NativeMessagingHosts</code>）</label>
+        <label id="cleanupKeychainWrap" class="notify-toggle"><input type="checkbox" id="cleanupIncludeKeychain" checked /> 同时删除钥匙串 Claude 加密根密钥（<code class="mono">Claude Safe Storage</code> 等，不读取明文）</label>
+      </div>
+
+      <div id="cleanupConfirmBar" class="cleanup-confirm-bar hidden" role="alertdialog" aria-live="assertive">
+        <div id="cleanupConfirmText" class="cleanup-confirm-text">确认彻底清除以上 Claude 本地数据并还原至首次安装状态？此操作不可撤销。</div>
+        <div class="cleanup-confirm-actions">
+          <button id="cleanupConfirmBtn" class="btn btn-danger">确认彻底清理并还原</button>
+          <button id="cleanupCancelBtn" class="btn btn-ghost">取消</button>
+        </div>
+      </div>
+
+      <div id="cleanupResultBox" class="cleanup-result hidden" role="status" aria-live="polite"></div>
+
+      <div id="cleanupPreviewList" class="cleanup-groups">
+        <div class="empty-cell">等待扫描或点击「刷新清理清单」列出本机 Claude 残留文件...</div>
+      </div>
+
+      <div id="cleanupBoundaries" class="cleanup-boundaries hidden"></div>
+    </section>
+
     <!-- Claude Local Generated Files & Device-Linking Residue Inventory -->
     <section class="card inventory-card">
       <div class="section-head compact">

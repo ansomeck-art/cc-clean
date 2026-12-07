@@ -422,7 +422,7 @@ def geoip_consistency_check(rows, egress_ip, target_code, restricted_countries=_
 
 
 HISTORICAL_LOG_IDS = frozenset(('service_response_diagnostics', 'claude_service_refusal', 'claude_logs',
-                              'claude_startup_proxy'))
+                              'claude_startup_proxy', 'claude_oauth_ban_signature'))
 
 
 def current_scan_summary(categories):

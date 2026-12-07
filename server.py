@@ -34,7 +34,8 @@ import time
 import urllib.parse
 import zlib
 import mac_platform
-from proxy_runtime import PaymentRouteObserver, payment_route_check
+import claude_cleaner
+from proxy_runtime import BEACON_HOSTS, PAYMENT_HOSTS, PaymentRouteObserver, beacon_route_check, payment_route_check
 from readonly_telemetry import ReadonlyTelemetryService, telemetry_filter_check
 from service_diagnostics import DIAGNOSTIC_KEYS, DIAGNOSTIC_LABELS, classify_http
 from client_version import ClaudeVersionObserver
@@ -1224,9 +1225,14 @@ def _check_split_dns_resolution() -> Dict[str, Any]:
         "www.claudeusercontent.com",
         "sandbox.claudemcpcontent.com",
         "statsig.anthropic.com",
+        "s-cdn.anthropic.com",
+        "a-api.anthropic.com",
+        "assets-proxy.anthropic.com",
         "o1158394.ingest.us.sentry.io",
+        "js.stripe.com",
         "m.stripe.network",
         "api.stripe.com",
+        "js.hcaptcha.com",
         "api.hcaptcha.com",
         "challenges.cloudflare.com",
     ]
@@ -1551,6 +1557,9 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             ("hCaptcha API", "https://api.hcaptcha.com/", "critical"),
             ("hCaptcha Assets", "https://newassets.hcaptcha.com/", "critical"),
             ("CF Turnstile", "https://challenges.cloudflare.com/turnstile/v0/api.js", "critical"),
+            ("Sift Beacon", "https://s-cdn.anthropic.com/", "critical"),
+            ("Anthropic Event API", "https://a-api.anthropic.com/", "telemetry"),
+            ("Claude Assets Proxy", "https://assets-proxy.anthropic.com/", "critical"),
             ("Anthropic Statsig (旧版)", "https://statsig.anthropic.com/", "legacy"),
             ("Claude Model Catalog", "https://downloads.claude.ai/model-catalog/v1/catalog.json", "telemetry"),
             ("Claude Portal", "https://claude.com/", "critical"),
@@ -1640,9 +1649,12 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         split_dns_res = f_split_dns.result()
         tp_results = [edge_res] + [fut.result() for _, fut in f_tp]
         payment_routes = payment_observer.finish() if payment_observer else {}
+        beacon_routes = payment_observer.finish_beacons() if payment_observer else {}
         for row in tp_results:
             if row["domain"] in payment_routes:
                 row["route"] = payment_routes[row["domain"]]
+            elif row["domain"] in beacon_routes:
+                row["route"] = beacon_routes[row["domain"]]
 
         win_tun_details: Optional[Dict[str, Any]] = None
         mac_tun_details: Optional[Dict[str, Any]] = None
@@ -2088,6 +2100,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
                                           row["note"], row["error"]))
     if IS_MACOS:
         leak_checks.append(payment_route_check(payment_routes))
+        leak_checks.append(beacon_route_check(beacon_routes))
 
     # CN IP split routing check
     cn_ips = [r["ip"] for r in cn_rows if r.get("ip")]
@@ -2403,6 +2416,7 @@ def build_preflight_gate(
     pay_route_chk = by_id.get("payment_proxy_route") or {}
     stripe_route_split = any(
         isinstance(r, dict)
+        and r.get("domain") not in BEACON_HOSTS
         and isinstance(r.get("route"), dict)
         and r["route"].get("status") == "FAIL"
         and r["route"].get("split")
@@ -2410,6 +2424,7 @@ def build_preflight_gate(
     )
     stripe_route_bypass = any(
         isinstance(r, dict)
+        and r.get("domain") not in BEACON_HOSTS
         and isinstance(r.get("route"), dict)
         and r["route"].get("status") == "FAIL"
         and not r["route"].get("split")
@@ -2422,12 +2437,26 @@ def build_preflight_gate(
         if stripe_route_bypass or "直连" in obs or "阻断" in obs or (not stripe_route_split and "分裂" not in obs):
             add_block("Stripe 支付/风控域名正在直连或被规则阻断")
 
+    beacon_route_chk = by_id.get("risk_beacon_proxy_route") or {}
+    beacon_route_fail = (
+        beacon_route_chk.get("status") == "FAIL"
+        or any(
+            isinstance(r, dict)
+            and r.get("domain") in BEACON_HOSTS
+            and isinstance(r.get("route"), dict)
+            and r["route"].get("status") == "FAIL"
+            for r in (tp_results or [])
+        )
+    )
+    if beacon_route_fail:
+        add_block("Sift 反欺诈 / hCaptcha / 静态资源域名直连、被阻断或与 claude.ai 出口分裂")
+
     split_rule_chks = [
         chk for cid, chk in by_id.items()
         if cid.endswith("split_risk_rules") and chk.get("status") == "FAIL"
     ]
     if split_rule_chks:
-        add_block("代理配置将 Stripe/验证域名与 Claude 分流到不同出口节点（出口分裂）")
+        add_block("代理配置将 Stripe/Sift/验证域名与 Claude 分流到不同出口节点（出口分裂）")
 
     edge_rows = [r for r in (tp_results or []) if isinstance(r, dict) and r.get("category") == "edge"]
     if any(r.get("blocked") for r in edge_rows):
@@ -2435,7 +2464,7 @@ def build_preflight_gate(
     elif any(r.get("cf_challenge") for r in edge_rows):
         add_caution("无 Cookie 公开探测遇到 Cloudflare 人机挑战（不作为一票否决，以真实浏览器为准）")
 
-    # 4. Restricted OS country/timezone & Claude Local Storage active zh-Hans/zh-CN
+    # 4. Restricted OS country/timezone, Claude Local Storage/config.json zh-Hans/zh-CN, & tainted device bindings
     for cid, label in (
         ("sys_country", "系统级国家/地区仍设为受限地区"),
         ("sys_timezone", "系统时区仍为受限地区（如 Asia/Shanghai）"),
@@ -2451,11 +2480,29 @@ def build_preflight_gate(
         elif ls_locale_chk.get("status") == "WARN":
             add_caution(f"Claude Local Storage 残留历史简体中文或未完整核验（{ls_locale_chk.get('observed', '')}）")
 
+    cfg_locale_chk = by_id.get("claude_config_locale")
+    if cfg_locale_chk and cfg_locale_chk.get("status") == "FAIL":
+        add_block(f"Claude config.json 语言为受限简体中文（{cfg_locale_chk.get('observed', 'zh-Hans')}），将通过 x-app-locale 请求头直出")
+
+    tainted_bind_chk = by_id.get("claude_tainted_device_binding")
+    if tainted_bind_chk and tainted_bind_chk.get("status") == "FAIL":
+        add_block("本机历史日志存在封禁/OAuth 403 特征，且跨账号硬设备绑定（IndexedDB ECDSA / ant-did / Cookies）未重置，直接登新号极易连坐")
+
     # 5. Known MITM or retired RegionGuard SSL root certificates
     for cid in ("custom_root_trust", "mitm_trust_certs"):
         chk = by_id.get(cid)
         if chk and chk.get("status") == "FAIL":
             add_block(f"本机信任库存在调试代理或历史遗留 SSL 根证书（{chk.get('observed', '')}）")
+
+    # High-priority commercial proxy / pseudo-residential warning (Module 7)
+    rep_chk = by_id.get("ip_reputation_signals") or {}
+    geo_chk = by_id.get("geoip_consistency") or {}
+    rep_reasons = set(rep_chk.get("reason_codes") or ())
+    rep_weak = set(rep_chk.get("weak_signals") or ())
+    if {"third_party_proxy_positive", "third_party_hosting_positive"}.issubset(rep_reasons) and (
+        geo_chk.get("status") in ("WARN", "FAIL") or "geoip_country_variation" in rep_weak
+    ):
+        add_caution("当前出口 IP 同时命中代理与机房托管标记（proxy+hosting）且多库国家归属分裂，极可能为商业代理池/伪住宅段，高风控场景建议更换本土民用宽带静态住宅 IP")
 
     # Non-blocking advisories
     for cid, label in (
@@ -2464,6 +2511,9 @@ def build_preflight_gate(
         ("timezone_reboot", "修改系统时区后尚未重启，常驻进程可能缓存旧时区"),
         ("auto_timezone", "自动设置时区仍开启"),
         ("power_wake", "休眠后台唤醒设置可能造成代理瞬断"),
+        ("mac_nc_vpn_cowork", "检测到系统 VPN 与 Cowork VM 冲突日志，请保持 TUN 开启并避免启用本地 Cowork VM"),
+        ("mac_claude_managed_policy", "消费级 1p 模式下托管策略中的遥测禁用键会被自动剥离（不生效）"),
+        ("mac_home_path_locale", "用户主目录名包含中文/非 ASCII 字符，将通过 window.desktopHomePath 暴露"),
         ("ip_reputation_signals", "第三方信誉库存在风险提示（仅供参考，不等于服务方结论）"),
         ("geoip_consistency", "多 GeoIP 库对出口归属存在分歧"),
     ):
@@ -2476,7 +2526,7 @@ def build_preflight_gate(
         "status": status,
         "block_reasons": block_reasons,
         "caution_reasons": caution_reasons,
-        "note": "红灯仅依据受限出口、路由/DNS/IPv6/UDP 绕过、Stripe 核心不可达或与 Claude 出口分裂、Claude Local Storage 简体中文、受限系统设置或已知调试/遗留 SSL 根证书等硬事实；无 Cookie 弹盾、旧版 Statsig 与第三方商业段分类仅作黄灯参考。浏览器直出 IP 与 WebRTC 检查将在前端采样完成后合并。",
+        "note": "红灯仅依据受限出口、路由/DNS/IPv6/UDP 绕过、Stripe/Sift/hCaptcha 不可达或与 Claude 出口分裂、Claude Local Storage/config.json 简体中文、封禁污点叠加未重置跨账号硬设备绑定、受限系统设置或已知调试/遗留 SSL 根证书等硬事实；无 Cookie 弹盾、旧版 Statsig 与伪住宅/商业段分类仅作黄灯参考。浏览器直出 IP 与 WebRTC 检查将在前端采样完成后合并。",
     }
 
 
@@ -2923,6 +2973,9 @@ _load_pulse_history()
 # ---------------------------------------------------------------------------
 # HTTP Server (Strictly Read-Only Detection & Scoring)
 # ---------------------------------------------------------------------------
+_CLEANUP_LOCK = threading.Lock()
+
+
 class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
     server_version = "RegionGuard/3.5.4"
 
@@ -3081,6 +3134,13 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, CLIENT_VERSION.status())
         elif path == '/api/traffic/status':
             self._send_json(200, CLAUDE_TRAFFIC.status())
+        elif path == "/api/cleanup/preview":
+            try:
+                inc_cli = (qs.get("include_cli") or ["1"])[0].lower() not in {"0", "false", "no"}
+                inc_kc = (qs.get("include_keychain") or ["1"])[0].lower() not in {"0", "false", "no"}
+                self._send_json(200, claude_cleaner.preview_cleanup(include_cli=inc_cli, include_keychain=inc_kc))
+            except Exception:
+                self._send_json(500, {"error": "清理清单读取失败，请重试"})
         else:
             self.send_error(404, "Not found")
 
@@ -3127,6 +3187,23 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, MONITOR.start(target, interval))
             elif parsed.path == "/api/monitor/stop":
                 self._send_json(200, MONITOR.stop())
+            elif parsed.path == "/api/cleanup/execute":
+                body = self._read_json_body()
+                confirm = str(body.get("confirm") or "")
+                inc_cli = bool(body.get("include_cli", True))
+                inc_kc = bool(body.get("include_keychain", True))
+                if not _CLEANUP_LOCK.acquire(blocking=False):
+                    self._send_json(409, {"error": "清理正在执行中，请稍候"})
+                    return
+                try:
+                    result = claude_cleaner.execute_cleanup(
+                        confirm=confirm,
+                        include_cli=inc_cli,
+                        include_keychain=inc_kc,
+                    )
+                    self._send_json(200, result)
+                finally:
+                    _CLEANUP_LOCK.release()
             else:
                 self.send_error(404, "Not found")
         except (ValueError, TypeError):

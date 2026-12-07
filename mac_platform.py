@@ -56,9 +56,11 @@ from pathlib import Path
 from urllib.parse import quote
 from proxy_runtime import HakoRuntime
 from service_diagnostics import DIAGNOSTIC_KEYS, DIAGNOSTIC_LABELS, MAX_LOG_BYTES, inspect_log_diagnostics
-from audit_common import (check, cn_dns, count_log_tail, inspect_local_storage_locale,
-                          inspect_telemetry, read_json, risk_root, risk_tags, safe_locale,
-                          simplified, safe_parse_clash_yaml, safe_parse_surge_conf, RESTRICTED_TZS)
+from audit_common import (check, cn_dns, count_log_tail, inspect_app_config_locale,
+                          inspect_device_binding_artifacts, inspect_local_storage_locale,
+                          inspect_oauth_authorize_ban_log, inspect_telemetry, read_json,
+                          risk_root, risk_tags, safe_locale, simplified,
+                          safe_parse_clash_yaml, safe_parse_surge_conf, RESTRICTED_TZS)
 
 TCC_DETAIL = "受 macOS 隐私权限 (TCC) 限制，未读取 Safari 沙箱目录。可自行在系统设置授予完全磁盘访问权限后复测，或在 Safari 设置 → 隐私 → 管理网站数据中自查。"
 RESTRICTED_COUNTRIES = {"CN", "HK", "MO", "RU", "BY", "KP", "IR", "CU", "SY"}
@@ -895,18 +897,140 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     proxy_chk, refusal_chk = inspect_claude_main_log_checks(logdir / "main.log")
     checks.append(proxy_chk)
     checks.append(refusal_chk)
+    oauth_ban = inspect_oauth_authorize_ban_log(logdir / "main.log")
+    checks.append(oauth_ban["check"])
     ls_locale = inspect_local_storage_locale(str(cdir))
     ls_sev = "critical" if ls_locale["critical"] else ("high" if ls_locale["historical_restricted"] else "low")
     ls_chk = check("claude_local_storage_locale", "Claude Local Storage 界面语言（防隐形简中）",
                    ls_locale["status"], ls_locale["observed"], ls_locale["detail"], severity=ls_sev)
     ls_chk["fix_advice"] = ls_locale["fix_advice"]
     checks.append(ls_chk)
+    cfg_locale = inspect_app_config_locale(str(cdir))
+    cfg_chk = check("claude_config_locale", "Claude config.json 语言配置（x-app-locale 来源）",
+                    cfg_locale["status"], cfg_locale["observed"], cfg_locale["detail"],
+                    severity="critical" if cfg_locale["critical"] else "low")
+    cfg_chk["fix_advice"] = cfg_locale["fix_advice"]
+    checks.append(cfg_chk)
+    # Read-only cookie key allowlist only (never selects value or encrypted_value, never reads Keychain).
+    cookie_allowlist = (
+        "anthropic-device-id", "__ssid", "routingHint", "signin-locale",
+        "sessionKey", "sessionKeyV3", "lastActiveOrg",
+    )
+    cookie_names_found = []
+    cookie_db_state = "missing"
+    for cookie_rel in ("Cookies", "Network/Cookies"):
+        cookie_path = cdir / cookie_rel
+        try:
+            st = _state(cookie_path)
+            if st is None or not stat.S_ISREG(st.st_mode):
+                continue
+        except OSError:
+            cookie_db_state = "denied"
+            continue
+        qstate, qrows = _safe_sqlite_query(
+            cookie_path,
+            "SELECT DISTINCT name FROM cookies WHERE host_key LIKE '%claude.ai' OR host_key LIKE '%anthropic.com'",
+        )
+        cookie_db_state = qstate
+        if qstate in ("ok", "limited"):
+            raw_names = {row[0] for row in qrows if row and isinstance(row[0], str)}
+            cookie_names_found = [n for n in cookie_allowlist if n in raw_names]
+        break
+    bindings = inspect_device_binding_artifacts(str(cdir))
+    hard_cookies = [n for n in ("anthropic-device-id", "__ssid", "routingHint", "signin-locale")
+                    if n in cookie_names_found]
+    binding_anchors = []
+    if bindings["ecdsa_binding"]:
+        binding_anchors.append("IndexedDB ECDSA(claude-device-binding)")
+    if bindings["ant_did"]:
+        binding_anchors.append("ant-did")
+    if hard_cookies:
+        binding_anchors.append(f"Cookies({','.join(hard_cookies)})")
+    if bindings["crash_report_device"]:
+        binding_anchors.append("Local Storage(crash-report-device)")
+    if telemetry["fcache_status"] == "FAIL":
+        binding_anchors.append("fcache(组织绑定)")
+    elif bindings["fcache"]:
+        binding_anchors.append("fcache")
+    if registry["exists"]:
+        binding_anchors.append("ant-device-registry.json")
+    if bindings["key_generation"]:
+        binding_anchors.append("ant-device-key-generation.json")
+    tainted_history = bool(oauth_ban["tainted"] or counts["banned"] > 0 or counts["region"] > 0)
+    if tainted_history and binding_anchors:
+        bind_chk = check(
+            "claude_tainted_device_binding",
+            "跨账号硬设备绑定与封禁连坐风险",
+            "FAIL",
+            f"存在历史封禁/OAuth 403 污点，且残留 {len(binding_anchors)} 项硬设备绑定：{'、'.join(binding_anchors)}",
+            "历史日志已检出封禁/地区拒绝或 OAuth /authorize 403(len=123) 特征，同时本机保留跨账号硬设备绑定锚点"
+            "（IndexedDB ECDSA 非导出私钥、ant-did、anthropic-device-id/__ssid 等）。仅退出重登或卸载应用无法清除，直接登录新号极易触发服务端关联连坐封禁。",
+            severity="critical",
+        )
+        bind_chk["fix_advice"] = (
+            "切勿直接登录新号！先彻底退出 Claude，归档清理 ~/Library/Application Support/Claude/{IndexedDB,Local Storage,"
+            "Cookies,Network/Cookies,ant-did,ant-device-*,fcache,sentry,config.json} 与 ~/Library/Logs/Claude，"
+            "同步更换干净静态住宅出口 IP 后再启用新号。"
+        )
+    elif binding_anchors:
+        bind_chk = check(
+            "claude_tainted_device_binding",
+            "跨账号硬设备绑定与封禁连坐风险",
+            "INFO",
+            f"未检出封禁污点；单账号正常设备绑定 {len(binding_anchors)} 项：{'、'.join(binding_anchors)}",
+            "存在单账号正常的跨会话设备绑定文件（仅统计存在性与固定键名，不读取任何私钥/UUID/Cookie 值）。单账号正常使用无需清理；仅换号或遇封禁前需整体重置。",
+            severity="low",
+        )
+    else:
+        bind_chk = check(
+            "claude_tainted_device_binding",
+            "跨账号硬设备绑定与封禁连坐风险",
+            "PASS",
+            "未发现跨账号硬设备绑定残留" + ("（部分目录扫描受限）" if bindings["limited"] else ""),
+            "IndexedDB ECDSA 密钥、ant-did、追踪 Cookie 与设备注册表均未发现残留。",
+            severity="low",
+        )
+    checks.append(bind_chk)
     # Known third-party paths: existence only, no credential databases or broad TCC enumeration.
     for name in ("Cookies", "Network/Cookies", "Local Storage", "IndexedDB", "DIPS", "Cache", "config.json", "claude_desktop_config.json"):
         if name == "Local Storage":
             inv(name, "~/Library/Application Support/Claude/" + name,
                 "只读检测 claude.ai 语言键（防 zh-Hans/zh-CN 隐形切简中）；不读取令牌/聊天内容",
                 ls_locale["observed"], ls_locale["status"])
+            continue
+        if name == "config.json":
+            inv(name, "~/Library/Application Support/Claude/" + name,
+                "只读检测顶层 locale 字段（x-app-locale 请求头来源）；不读取账号或凭据",
+                cfg_locale["observed"], cfg_locale["status"])
+            continue
+        if name == "IndexedDB":
+            if bindings["ecdsa_binding"]:
+                idb_obs, idb_st = "检测到 ECDSA 设备绑定存储（claude-device-binding；不读取私钥）", ("FAIL" if tainted_history else "INFO")
+            elif bindings["indexeddb_present"]:
+                idb_obs, idb_st = "存在；未命中 ECDSA 绑定标记" + ("（部分受限）" if bindings["limited"] else ""), "INFO"
+            else:
+                idb_obs, idb_st = "未发现", "PASS"
+            inv(name, "~/Library/Application Support/Claude/" + name,
+                "只读检测 IndexedDB ECDSA 设备绑定锚点存在性；不读取私钥材料", idb_obs, idb_st)
+            continue
+        if name in ("Cookies", "Network/Cookies"):
+            try:
+                present = _state(cdir / name) is not None
+            except OSError:
+                present = False
+                cookie_obs, cookie_st = "不可读；未知", "INFO"
+            else:
+                if not present:
+                    cookie_obs, cookie_st = "未发现", "PASS"
+                elif cookie_names_found:
+                    cookie_obs = f"存在；命中固定键名：{', '.join(cookie_names_found)}（不读值/不碰钥匙串）"
+                    cookie_st = "FAIL" if (tainted_history and hard_cookies) else "INFO"
+                elif cookie_db_state in ("ok", "limited"):
+                    cookie_obs, cookie_st = "存在；未命中已知追踪键名（不读值）", "INFO"
+                else:
+                    cookie_obs, cookie_st = "存在；只检查元数据（不读值）", "INFO"
+            inv(name, "~/Library/Application Support/Claude/" + name,
+                "仅查询固定白名单 Cookie 键名存在性；不读取 Cookie 值或钥匙串", cookie_obs, cookie_st)
             continue
         try:
             present = _state(cdir / name) is not None
@@ -1068,6 +1192,207 @@ def inspect_custom_root_trust(run_cmd_fn):
     )
 
 
+_COWORK_VM_LOG_RE = re.compile(r"\[VM:start\]|lam_vm_startup_failed|vpn_routing_conflict", re.I)
+
+
+def inspect_macos_nc_vpn_and_cowork(run_cmd_fn, home=None):
+    """Read-only check of macOS scutil --nc list VPN exposure and Cowork VM conflict logs."""
+    home = _home(home)
+    rc, out, _ = run_cmd_fn(["/usr/sbin/scutil", "--nc", "list"], timeout=4)
+    connected = 0
+    if rc == 0 and isinstance(out, str):
+        for line in out.splitlines():
+            if re.match(r"^\s*\*\s*\(Connected\)", line):
+                connected += 1
+    vm_events = 0
+    for log_name in ("main.log", "cowork_vm_node.log"):
+        path = home / "Library/Logs/Claude" / log_name
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            size = path.stat().st_size
+            with open(path, "rb") as handle:
+                if size > MAX_LOG_BYTES:
+                    handle.seek(-MAX_LOG_BYTES, os.SEEK_END)
+                raw = handle.read(MAX_LOG_BYTES)
+            vm_events += len(_COWORK_VM_LOG_RE.findall(raw.decode("utf-8", errors="replace")))
+        except OSError:
+            continue
+    if rc != 0:
+        return check(
+            "mac_nc_vpn_cowork",
+            "系统 VPN 列表暴露面与 Cowork VM 冲突检测",
+            "INFO",
+            "scutil --nc list 不可读；未知",
+            "未能读取 macOS NetworkExtension VPN 列表状态（不输出任何 VPN 名称或 UUID）。",
+            severity="low",
+        )
+    if connected > 0 and vm_events > 0:
+        chk = check(
+            "mac_nc_vpn_cowork",
+            "系统 VPN 列表暴露面与 Cowork VM 冲突检测",
+            "WARN",
+            f"检测到 {connected} 个 Connected 系统级 VPN，且日志含 {vm_events} 条 Cowork VM 启动/路由冲突记录",
+            "Claude 桌面端 Cowork 启动时会调用 scutil --nc list 检测已连接的系统级 VPN（不输出 VPN 名称/UUID）。"
+            "同时开启 TUN VPN 与本地 Cowork VM 容易引发路由冲突与异常上报；请保持 TUN 开启以防真实 IP 泄漏，并避免启动本地 Cowork VM。",
+            severity="high",
+        )
+        chk["fix_advice"] = "保持代理 TUN 开启（切勿为规避检测而关闭 TUN），并避免在当前代理环境下启动本地 Cowork VM。"
+        return chk
+    if connected > 0:
+        return check(
+            "mac_nc_vpn_cowork",
+            "系统 VPN 列表暴露面与 Cowork VM 冲突检测",
+            "INFO",
+            f"检测到 {connected} 个 Connected 系统级 VPN（未发现 Cowork VM 冲突日志）",
+            "Claude 桌面端仅在启动 Cowork VM 时枚举 scutil --nc list（不输出 VPN 名称/UUID）。"
+            "TUN 模式下出现已连接系统 VPN 属正常现象，请继续保持 TUN 开启以防直连泄漏，尽量不开启本地 Cowork VM。",
+            severity="low",
+        )
+    return check(
+        "mac_nc_vpn_cowork",
+        "系统 VPN 列表暴露面与 Cowork VM 冲突检测",
+        "PASS",
+        "未检测到 Connected 系统级 NetworkExtension VPN",
+        "scutil --nc list 未发现已连接的系统级 VPN 服务（若使用独立 TUN 守护进程仍以 TUN 路由检查为准）。",
+        severity="low",
+    )
+
+
+def inspect_macos_claude_managed_policy(home=None, managed_dirs=None):
+    """Read-only verification of Claude managed policy plist (disableAutoUpdates & 1p telemetry strip)."""
+    home = _home(home)
+    dirs = (
+        (Path("/Library/Managed Preferences") / home.name, Path("/Library/Managed Preferences"))
+        if managed_dirs is None
+        else tuple(Path(d) for d in managed_dirs)
+    )
+    is_3p = False
+    try:
+        if _state(home / "Library/Application Support/Claude-3p") is not None:
+            is_3p = True
+    except OSError:
+        pass
+    if not is_3p:
+        try:
+            cfg_3p = read_json(home / "Library/Application Support/Claude/claude_desktop_config.json")
+            if isinstance(cfg_3p, dict) and str(cfg_3p.get("deploymentMode", "")).lower() == "3p":
+                is_3p = True
+        except (OSError, ValueError):
+            pass
+
+    plist_data = None
+    found_any = False
+    unreadable = False
+    for directory in dirs:
+        candidate = directory / "com.anthropic.claudefordesktop.plist"
+        try:
+            st = _state(candidate)
+            if st is None or candidate.is_symlink() or not stat.S_ISREG(st.st_mode):
+                continue
+            found_any = True
+            with open(candidate, "rb") as handle:
+                loaded = plistlib.load(handle)
+            if isinstance(loaded, dict):
+                plist_data = loaded
+                break
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            unreadable = True
+
+    if not found_any and not unreadable:
+        chk = check(
+            "mac_claude_managed_policy",
+            "Claude 托管策略（自动更新与 1p 遥测开关核验）",
+            "INFO",
+            "未配置系统托管策略 plist（自动更新默认开启）",
+            "未检测到 /Library/Managed Preferences 下的 com.anthropic.claudefordesktop.plist。"
+            "消费级 1p 客户端默认允许静默自动更新，新版本可能引入未审计的风控或网络策略变化。",
+            severity="low",
+        )
+        chk["fix_advice"] = "如需锁定已审计版本，可在托管策略中仅设置 disableAutoUpdates=true（注意：1p 模式下所有 disable*Telemetry 键均会被客户端剥离，不生效）。"
+        return chk
+    if plist_data is None:
+        return check(
+            "mac_claude_managed_policy",
+            "Claude 托管策略（自动更新与 1p 遥测开关核验）",
+            "INFO",
+            "托管策略 plist 存在但不可读；未知",
+            "受权限或格式限制未能解析 com.anthropic.claudefordesktop.plist（仅核验白名单布尔键）。",
+            severity="low",
+        )
+
+    tele_keys = [
+        k for k in ("disableEssentialTelemetry", "disableNonessentialTelemetry", "disableNonessentialServices")
+        if plist_data.get(k) is True
+    ]
+    auto_off = plist_data.get("disableAutoUpdates") is True
+    mode_tag = "3p" if is_3p else "1p"
+    if not is_3p and tele_keys:
+        chk = check(
+            "mac_claude_managed_policy",
+            "Claude 托管策略（自动更新与 1p 遥测开关核验）",
+            "WARN",
+            f"1p 模式配置了无效遥测禁用键({', '.join(tele_keys)})；disableAutoUpdates={'true' if auto_off else 'false'}",
+            "消费级 1p（claude.ai）构建的托管策略 schema 会自动剥离 disableEssentialTelemetry / disableNonessentialTelemetry / disableNonessentialServices，"
+            "使其静默失效（仅企业 3p 模式生效）。请勿误以为遥测已关闭；1p 下仅 disableAutoUpdates 有效。",
+            severity="low",
+        )
+        chk["fix_advice"] = "切勿依赖托管策略关闭 1p 遥测，仍需保持出口 IP、语言与设备绑定纯净；保留 disableAutoUpdates=true 可锁定版本。"
+        return chk
+    if auto_off:
+        return check(
+            "mac_claude_managed_policy",
+            "Claude 托管策略（自动更新与 1p 遥测开关核验）",
+            "PASS",
+            f"已锁定自动更新（disableAutoUpdates=true，模式={mode_tag}）",
+            "托管策略已禁用 Claude 桌面端静默自动更新，降低静默版本升级带来的未审计风控变化风险。",
+            severity="low",
+        )
+    return check(
+        "mac_claude_managed_policy",
+        "Claude 托管策略（自动更新与 1p 遥测开关核验）",
+        "INFO",
+        f"托管策略存在但未锁定自动更新（disableAutoUpdates=false，模式={mode_tag}）",
+        "当前托管策略未禁用自动更新；如需锁定客户端版本可启用 disableAutoUpdates=true。",
+        severity="low",
+    )
+
+
+def inspect_home_path_locale(home=None):
+    """Redacted check for CJK/non-ASCII home directory name exposed via window.desktopHomePath."""
+    name = _home(home).name
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", name))
+    non_ascii = any(ord(ch) > 127 for ch in name)
+    if has_cjk:
+        chk = check(
+            "mac_home_path_locale",
+            "用户主目录路径特征（window.desktopHomePath 脱敏检查）",
+            "WARN",
+            "主目录名包含中文字符（已脱敏）",
+            "Claude 桌面端 preload 会将 os.homedir() 注入渲染进程 window.desktopHomePath。含中文用户目录名存在区域语言特征暴露面（不输出目录名原文）。",
+            severity="high",
+        )
+        chk["fix_advice"] = "建议新建纯英文 ASCII 用户名 macOS 账户运行 Claude，以消除路径层中文特征。"
+        return chk
+    if non_ascii:
+        return check(
+            "mac_home_path_locale",
+            "用户主目录路径特征（window.desktopHomePath 脱敏检查）",
+            "WARN",
+            "主目录名包含非 ASCII 字符（已脱敏）",
+            "Claude 桌面端 preload 会注入 window.desktopHomePath（不输出目录名原文）；建议使用纯英文 ASCII 用户名。",
+            severity="low",
+        )
+    return check(
+        "mac_home_path_locale",
+        "用户主目录路径特征（window.desktopHomePath 脱敏检查）",
+        "PASS",
+        "主目录名为纯 ASCII 字符（无中文路径特征）",
+        "window.desktopHomePath 路径目录名不含中文或非 ASCII 字符（不输出用户名原文）。",
+        severity="low",
+    )
+
+
 def _extra_system_checks(run_cmd_fn, home):
     """Retain legacy environment observations, projecting only state categories."""
     checks = []
@@ -1128,4 +1453,7 @@ def _extra_system_checks(run_cmd_fn, home):
     relay_markers = sum(bool(os.environ.get(key)) for key in ('ANTHROPIC_BASE_URL', 'CLAUDE_CODE_API_KEY_HELPER'))
     checks.append(check('cli_endpoint_override', 'Claude Code 自定义端点标记', 'WARN' if relay_markers else 'INFO',
                         f'覆盖标记={relay_markers}; 值不读取/展示', '不打开可能包含 API Key/OAuth Token 的 CLI 凭据文件；请自行审阅端点来源。'))
+    checks.append(inspect_macos_nc_vpn_and_cowork(run_cmd_fn, home))
+    checks.append(inspect_macos_claude_managed_policy(home))
+    checks.append(inspect_home_path_locale(home))
     return checks
