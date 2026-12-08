@@ -374,6 +374,98 @@ class ReverseReportGuardsTests(unittest.TestCase):
         self.assertEqual(by_id["claude_tainted_device_binding"]["status"], "FAIL")
         self.assertNotIn("SECRET-WIN", json.dumps(result))
 
+    # ── Module 9: Zero-Touch Stealth Pulse & Default Scan (0 Anthropic/CN echo probes) ──
+
+    def test_zero_touch_stealth_pulse_and_scan_never_contact_anthropic(self):
+        forbidden_substrings = (
+            "claude.ai",
+            "claude.com",
+            "anthropic.com",
+            "claudeusercontent.com",
+            "claudemcpcontent.com",
+            "o1158394.ingest.us.sentry.io",
+            "challenges.cloudflare.com",
+            "m.stripe.network",
+            "api.hcaptcha.com",
+            "myip.ipip.net",
+            "ip.3322.net",
+        )
+        seen_urls = []
+        seen_dns = []
+
+        def guard_curl_trace(url, timeout=6):
+            seen_urls.append(url)
+            for bad in forbidden_substrings:
+                self.assertNotIn(bad, url.lower())
+            return True, "ip=8.8.8.8\nloc=US\ncolo=DFW\nwarp=off\n", 42.0, "", None
+
+        def guard_curl_fetch(url, timeout=6, ipv6_only=False, head_only=False):
+            seen_urls.append(url)
+            for bad in forbidden_substrings:
+                self.assertNotIn(bad, url.lower())
+            if head_only:
+                return True, "HTTP/2 200\r\nDate: Mon, 07 Dec 2026 22:00:00 GMT\r\n", 30.0, ""
+            return True, "ip=8.8.8.8\nloc=US\ncolo=DFW\n", 30.0, ""
+
+        def guard_getaddrinfo(host, port, *args, **kwargs):
+            seen_dns.append(host)
+            for bad in forbidden_substrings:
+                self.assertNotIn(bad, str(host).lower())
+            return [(2, 1, 6, "", ("198.18.0.10", port))]
+
+        # 1) Background periodic pulse NEVER touches claude.ai
+        with patch.object(server, "curl_trace_fetch", side_effect=guard_curl_trace), \
+             patch.object(server, "_check_tun_cross_platform", return_value=(True, ["utun4"], [], [])), \
+             patch.object(server, "_append_pulse_log"):
+            pulse_res = server._run_pulse("US")
+        self.assertTrue(pulse_res["event"]["ok"])
+        self.assertIn("https://www.cloudflare.com/cdn-cgi/trace", seen_urls)
+
+        # 2) Clock drift check NEVER touches claude.ai
+        seen_urls.clear()
+        with patch.object(server, "curl_fetch", side_effect=guard_curl_fetch):
+            drift_res = server._check_clock_drift()
+        self.assertTrue(drift_res["ok"])
+        self.assertEqual(seen_urls, ["https://www.cloudflare.com"])
+
+        # 3) Default split-DNS check NEVER resolves Anthropic domains
+        seen_dns.clear()
+        with patch("socket.getaddrinfo", side_effect=guard_getaddrinfo):
+            dns_res = server._check_split_dns_resolution()
+        self.assertTrue(len(dns_res["fakeip_domains"]) >= 6)
+        self.assertTrue(len(seen_dns) >= 6)
+
+        # 4) Full scan in default stealth mode (probe_anthropic=False) NEVER contacts Anthropic or CN echo domains
+        seen_urls.clear()
+        def guard_tp(name, url, cat):
+            seen_urls.append(url)
+            for bad in forbidden_substrings:
+                self.assertNotIn(bad, url.lower())
+            return {"name": name, "url": url, "domain": "js.stripe.com", "category": cat, "http_code": 200, "latency_ms": 20.0, "ok": True, "status": "PASS", "error": ""}
+
+        def guard_curl_json(url, timeout=6):
+            seen_urls.append(url)
+            for bad in forbidden_substrings:
+                self.assertNotIn(bad, url.lower())
+            return True, {"ip": "8.8.8.8", "country": "US", "country_code": "US", "countryCode": "US"}, 25.0, ""
+
+        with patch.object(server, "curl_trace_fetch", side_effect=guard_curl_trace), \
+             patch.object(server, "curl_fetch", side_effect=guard_curl_fetch), \
+             patch.object(server, "curl_json", side_effect=guard_curl_json), \
+             patch.object(server, "_probe_third_party", side_effect=guard_tp), \
+             patch("socket.getaddrinfo", side_effect=guard_getaddrinfo), \
+             patch.object(server, "_stun_probe", return_value={"ok": True, "mapped_ip": "8.8.8.8"}), \
+             patch.object(server, "_ntp_probe", return_value={"ok": True, "drift_sec": 0.01}), \
+             patch.object(server, "_query_whois", return_value={"countries": ["US"], "org_names": ["ISP"], "netname": "NET", "geofeed": ""}), \
+             patch.object(server, "_query_rdns", return_value=""), \
+             patch.object(server, "_query_dnsbl_doh", return_value={"checked": 4, "hits": [], "pbl_residential": False, "spamhaus_ratelimited": False}):
+            full_rep = server._run_full_scan("US")
+        self.assertTrue(full_rep["stealth_mode"])
+        self.assertFalse(full_rep["probe_anthropic"])
+        self.assertEqual(full_rep["geoip_matrix"][0]["source"], "Cloudflare (公共边缘)")
+        self.assertNotIn("RegionGuard", server.RegionGuardHandler.server_version)
+        self.assertEqual(server.RegionGuardHandler.sys_version, "")
+
 
 if __name__ == "__main__":
     unittest.main()

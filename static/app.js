@@ -1525,7 +1525,8 @@
     renderAlerts();
 
     try {
-      const resp = await fetch(`/api/scan?target=${encodeURIComponent(target)}`, { cache: "no-store" });
+      const probeAnth = $("probeAnthropicToggle") && $("probeAnthropicToggle").checked ? "&probe_anthropic=1" : "";
+      const resp = await fetch(`/api/scan?target=${encodeURIComponent(target)}${probeAnth}`, { cache: "no-store" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const report = await resp.json();
       if (report.error) throw new Error(report.error);
@@ -2220,6 +2221,7 @@
     lastCleanupPreview = data;
     const badge = $("cleanupBadge");
     const triggerBtn = $("cleanupTriggerBtn");
+    const topBtn = $("topCleanupBtn");
     const listEl = $("cleanupPreviewList");
     const boundEl = $("cleanupBoundaries");
     const kcWrap = $("cleanupKeychainWrap");
@@ -2232,6 +2234,7 @@
         badge.className = "badge info";
       }
       if (triggerBtn) triggerBtn.disabled = true;
+      if (topBtn) topBtn.disabled = true;
       if (listEl) listEl.innerHTML = `<div class="empty-cell">当前平台暂不支持一键清理。</div>`;
       return;
     }
@@ -2251,6 +2254,12 @@
     if (triggerBtn) {
       triggerBtn.disabled = cleanupBusy || items === 0;
       triggerBtn.textContent = cleanupBusy ? "正在彻底清理..." : (items === 0 ? "环境已干净" : "一键清理环境");
+    }
+    if (topBtn) {
+      topBtn.disabled = cleanupBusy;
+      topBtn.textContent = cleanupBusy
+        ? "正在彻底清理..."
+        : (items === 0 ? "Claude 环境已干净" : `一键清理 Claude 环境 (${items}项)`);
     }
     if (listEl) {
       const groups = Array.isArray(data.groups) ? data.groups : [];
@@ -2281,8 +2290,9 @@
     if (!listEl) return;
     const incCli = $("cleanupIncludeCli") ? ($("cleanupIncludeCli").checked ? "1" : "0") : "1";
     const incKc = $("cleanupIncludeKeychain") ? ($("cleanupIncludeKeychain").checked ? "1" : "0") : "1";
+    const incBr = $("cleanupIncludeBrowsers") ? ($("cleanupIncludeBrowsers").checked ? "1" : "0") : "1";
     try {
-      const resp = await fetch(`/api/cleanup/preview?include_cli=${incCli}&include_keychain=${incKc}`, { cache: "no-store" });
+      const resp = await fetch(`/api/cleanup/preview?include_cli=${incCli}&include_keychain=${incKc}&include_browsers=${incBr}`, { cache: "no-store" });
       if (!resp.ok) return;
       const data = await resp.json();
       renderCleanupPreview(data);
@@ -2293,11 +2303,12 @@
     const bar = $("cleanupConfirmBar");
     const txt = $("cleanupConfirmText");
     if (!bar || !lastCleanupPreview || lastCleanupPreview.total_items <= 0) return;
+    const names = Array.isArray(lastCleanupPreview.running_process_names) ? lastCleanupPreview.running_process_names : [];
     const procWarn = lastCleanupPreview.running_process_count > 0
-      ? `将先自动关闭正在运行的 ${lastCleanupPreview.running_process_count} 个 Claude 相关进程，`
+      ? `将先自动关闭正在运行的关联进程（${names.join("、") || `${lastCleanupPreview.running_process_count} 个`}；若当前页面正由该浏览器打开，退出后后台仍会自动完成清理，重新打开面板即可），`
       : "";
     if (txt) {
-      txt.textContent = `${procWarn}彻底删除 ${lastCleanupPreview.total_items} 类 / ${lastCleanupPreview.total_files} 个本地文件（共 ${lastCleanupPreview.total_human}）并清空偏好缓存与所选钥匙串条目，还原为首次安装状态。此操作不可撤销，请确认！`;
+      txt.textContent = `${procWarn}彻底清理 ${lastCleanupPreview.total_items} 类 / ${lastCleanupPreview.total_files} 项本地与浏览器关联残留（共 ${lastCleanupPreview.total_human}），保留其他网站密码与登录态。此操作不可撤销，请确认！`;
     }
     bar.classList.remove("hidden");
   }
@@ -2320,11 +2331,12 @@
     try {
       const incCli = $("cleanupIncludeCli") ? Boolean($("cleanupIncludeCli").checked) : true;
       const incKc = $("cleanupIncludeKeychain") ? Boolean($("cleanupIncludeKeychain").checked) : true;
+      const incBr = $("cleanupIncludeBrowsers") ? Boolean($("cleanupIncludeBrowsers").checked) : true;
       const token = (lastCleanupPreview && lastCleanupPreview.confirm_token) || "RESET_CLAUDE_ENV";
       const resp = await fetch("/api/cleanup/execute", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Region-Guard": "1" },
-        body: JSON.stringify({ confirm: token, include_cli: incCli, include_keychain: incKc }),
+        body: JSON.stringify({ confirm: token, include_cli: incCli, include_keychain: incKc, include_browsers: incBr }),
       });
       const res = await resp.json().catch(() => ({}));
       if (!resp.ok || res.error) {
@@ -2362,10 +2374,37 @@
     }
   }
 
+  function closeCleanupPanel() {
+    hideCleanupConfirm();
+    const card = $("cleanupCard");
+    if (card) card.classList.add("hidden");
+  }
+
+  async function toggleTopCleanupPanel() {
+    const card = $("cleanupCard");
+    if (!card) return;
+    const isHidden = card.classList.contains("hidden");
+    if (!isHidden) {
+      closeCleanupPanel();
+      return;
+    }
+    card.classList.remove("hidden");
+    if (typeof card.scrollIntoView === "function") {
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    await refreshCleanupPreview();
+    if (lastCleanupPreview && lastCleanupPreview.total_items > 0) {
+      showCleanupConfirm();
+    }
+  }
+
+  if ($("topCleanupBtn")) $("topCleanupBtn").addEventListener("click", toggleTopCleanupPanel);
+  if ($("cleanupCloseBtn")) $("cleanupCloseBtn").addEventListener("click", closeCleanupPanel);
   if ($("cleanupRefreshBtn")) $("cleanupRefreshBtn").addEventListener("click", refreshCleanupPreview);
   if ($("cleanupTriggerBtn")) $("cleanupTriggerBtn").addEventListener("click", showCleanupConfirm);
   if ($("cleanupCancelBtn")) $("cleanupCancelBtn").addEventListener("click", hideCleanupConfirm);
   if ($("cleanupConfirmBtn")) $("cleanupConfirmBtn").addEventListener("click", executeClaudeCleanup);
+  if ($("cleanupIncludeBrowsers")) $("cleanupIncludeBrowsers").addEventListener("change", () => { hideCleanupConfirm(); refreshCleanupPreview(); });
   if ($("cleanupIncludeCli")) $("cleanupIncludeCli").addEventListener("change", () => { hideCleanupConfirm(); refreshCleanupPreview(); });
   if ($("cleanupIncludeKeychain")) $("cleanupIncludeKeychain").addEventListener("change", () => { hideCleanupConfirm(); refreshCleanupPreview(); });
 
@@ -2448,6 +2487,13 @@
     if (telemetryPollRound === 0) refreshTelemetry();
   }, 1000);
   refreshTelemetry();
+  refreshCleanupPreview().then(() => {
+    if (typeof location !== "undefined" && location && location.hash === "#cleanupCard") {
+      const card = $("cleanupCard");
+      if (card) card.classList.remove("hidden");
+      showCleanupConfirm();
+    }
+  });
 
   // Boot
   initManualChecklist();

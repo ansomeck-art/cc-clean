@@ -236,7 +236,13 @@ TARGETS: Dict[str, Dict[str, Any]] = {
         ],
         "utc_offsets_sec": [-28800, -25200, -21600, -18000, -14400, -36000],
         "js_offset_mins": [480, 420, 360, 300, 240, 600],
-        "expected_colos": ["SJC", "LAX", "SEA", "ORD", "DFW", "IAD", "EWR", "MIA", "ATL", "DEN"],
+        "expected_colos": [
+            "SJC", "LAX", "SEA", "ORD", "DFW", "IAD", "EWR", "MIA", "ATL", "DEN",
+            "STL", "BOS", "PHX", "MSP", "DTW", "CLT", "SLC", "PDX", "IAH", "MCI",
+            "PHL", "LAS", "SAN", "BNA", "CMH", "TPA", "SMF", "RDU", "IND", "PIT",
+            "CLE", "AUS", "SAT", "MEM", "OMA", "MKE", "BUF", "ORF", "RIC", "JAX",
+            "HNL", "ANC", "ABQ", "OKC", "TUL", "CHS", "TLH", "FSD", "BOI", "GEG",
+        ],
         "locales": ["en_US", "en-US"],
     },
     "JP": {
@@ -1006,6 +1012,14 @@ def _probe_claude_edge_redirect() -> Dict[str, Any]:
 
 def edge_gate_check(edge):
     """A bare 403 cannot establish region rejection or an account ban."""
+    if isinstance(edge, dict) and edge.get('skipped_stealth'):
+        return make_check(
+            'claude_edge_gate',
+            'Claude 公开登录入口响应分类',
+            'INFO',
+            '零触碰静默模式（未请求 claude.ai/login）',
+            '默认不向 claude.ai/login 发送命令行 curl 探测包，避免在 Anthropic 的 Cloudflare Enterprise 日志中留下非浏览器 TLS (JA3/JA4) 指纹。',
+        )
     diagnostic = edge.get('diagnostic') or {}
     codes = [key for key in DIAGNOSTIC_KEYS if key in diagnostic.get('reason_codes', [])]
     if edge.get('blocked'):
@@ -1206,36 +1220,51 @@ def _trace_domain(domain: str) -> Dict[str, Any]:
     }
 
 
-def _check_split_dns_resolution() -> Dict[str, Any]:
+def _trace_neutral_cloudflare() -> Dict[str, Any]:
+    """Probe Cloudflare's neutral public root zone (zero Anthropic/Claude traffic)."""
+    res = _trace_domain("www.cloudflare.com")
+    if not res.get("ok"):
+        alt = _trace_domain("1.1.1.1")
+        if alt.get("ok"):
+            return alt
+    return res
+
+
+def _check_split_dns_resolution(include_anthropic: bool = False) -> Dict[str, Any]:
     """
-    Resolve critical Anthropic/Stripe/hCaptcha/Statsig/Cloudflare domains via OS resolver
-    to detect DNS poisoning (0.0.0.0/127.0.0.1) or Fake-IP split divergence (e.g. claude.ai
-    gets 198.18.x.x Fake-IP while m.stripe.network or statsig.anthropic.com bypasses Fake-IP).
+    Resolve critical Stripe/hCaptcha/Cloudflare/telemetry domains (and optionally Anthropic
+    & anti-bot challenge domains when active probing is explicitly requested) via OS resolver
+    to detect DNS poisoning (0.0.0.0/127.0.0.1) or Fake-IP split divergence.
     """
     domains = [
-        "claude.ai",
-        "api.anthropic.com",
-        "downloads.claude.ai",
-        "releases.claude.com",
-        "assets.claude.ai",
-        "bridge.claudeusercontent.com",
-        "config.claude.com",
-        "pivot.claude.ai",
-        "browser-intake-us5-datadoghq.com",
-        "www.claudeusercontent.com",
-        "sandbox.claudemcpcontent.com",
-        "statsig.anthropic.com",
-        "s-cdn.anthropic.com",
-        "a-api.anthropic.com",
-        "assets-proxy.anthropic.com",
-        "o1158394.ingest.us.sentry.io",
         "js.stripe.com",
-        "m.stripe.network",
         "api.stripe.com",
         "js.hcaptcha.com",
-        "api.hcaptcha.com",
-        "challenges.cloudflare.com",
+        "one.one.one.one",
+        "www.cloudflare.com",
+        "browser-intake-us5-datadoghq.com",
     ]
+    if include_anthropic:
+        domains = [
+            "claude.ai",
+            "api.anthropic.com",
+            "downloads.claude.ai",
+            "releases.claude.com",
+            "assets.claude.ai",
+            "bridge.claudeusercontent.com",
+            "config.claude.com",
+            "pivot.claude.ai",
+            "www.claudeusercontent.com",
+            "sandbox.claudemcpcontent.com",
+            "statsig.anthropic.com",
+            "s-cdn.anthropic.com",
+            "a-api.anthropic.com",
+            "assets-proxy.anthropic.com",
+            "o1158394.ingest.us.sentry.io",
+            "m.stripe.network",
+            "api.hcaptcha.com",
+            "challenges.cloudflare.com",
+        ] + domains
     resolved: Dict[str, str] = {}
     poisoned: List[str] = []
     fakeip_doms: List[str] = []
@@ -1325,7 +1354,7 @@ def _stun_probe(host: str, port: int) -> Dict[str, Any]:
 
 def _check_clock_drift() -> Dict[str, Any]:
     local_utc = datetime.datetime.now(datetime.timezone.utc)
-    ok, headers, ms, err = curl_fetch("https://claude.ai", timeout=5, head_only=True)
+    ok, headers, ms, err = curl_fetch("https://www.cloudflare.com", timeout=5, head_only=True)
     if not ok:
         return {"ok": False, "error": err}
     for line in headers.splitlines():
@@ -1501,18 +1530,19 @@ _SCAN_LOCK = threading.Lock()
 _SCAN_FLIGHTS: Dict[str, concurrent.futures.Future] = {}
 
 
-def run_full_scan(target_code: str) -> Dict[str, Any]:
+def run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str, Any]:
     target_code = target_code.upper() if target_code.upper() in TARGETS else "US"
+    flight_key = f"{target_code}:active" if probe_anthropic else target_code
     with _SCAN_LOCK:
-        flight = _SCAN_FLIGHTS.get(target_code)
+        flight = _SCAN_FLIGHTS.get(flight_key)
         owner = flight is None
         if owner:
             flight = concurrent.futures.Future()
-            _SCAN_FLIGHTS[target_code] = flight
+            _SCAN_FLIGHTS[flight_key] = flight
     if not owner:
         return flight.result()
     try:
-        result = _run_full_scan(target_code)
+        result = _run_full_scan(target_code, True) if probe_anthropic else _run_full_scan(target_code)
         flight.set_result(result)
         return result
     except BaseException as exc:
@@ -1520,22 +1550,23 @@ def run_full_scan(target_code: str) -> Dict[str, Any]:
         raise
     finally:
         with _SCAN_LOCK:
-            _SCAN_FLIGHTS.pop(target_code, None)
+            _SCAN_FLIGHTS.pop(flight_key, None)
 
 
-def _run_full_scan(target_code: str) -> Dict[str, Any]:
+def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str, Any]:
     t0 = time.monotonic()
     target_code = target_code.upper()
     if target_code not in TARGETS:
         target_code = "SG"
     target_cfg = TARGETS[target_code]
+    stealth_mode = not bool(probe_anthropic)
 
-    cf_domains = list(DOMAIN_CONSISTENCY_DOMAINS)
+    cf_domains = ["one.one.one.one"] if stealth_mode else list(DOMAIN_CONSISTENCY_DOMAINS)
 
     payment_observer = PaymentRouteObserver().start() if IS_MACOS else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=44) as pool:
         # Phase A: immediate parallel launch
-        f_primary = pool.submit(_trace_domain, "claude.ai")
+        f_primary = pool.submit(_trace_neutral_cloudflare) if stealth_mode else pool.submit(_trace_domain, "claude.ai")
         f_ipinfo = pool.submit(_query_geoip_ipinfo)
         f_ipapi = pool.submit(_query_geoip_ipapi)
         f_ifconfig = pool.submit(_query_geoip_ifconfig)
@@ -1547,15 +1578,21 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         f_stun_cf = pool.submit(_stun_probe, "stun.cloudflare.com", 3478)
         f_stun_gg = pool.submit(_stun_probe, "stun.l.google.com", 19302)
         f_ntp = pool.submit(_ntp_probe)
-        f_edge = pool.submit(_probe_claude_edge_redirect)
-        f_split_dns = pool.submit(_check_split_dns_resolution)
-        tp_specs = [
+        f_edge = None if stealth_mode else pool.submit(_probe_claude_edge_redirect)
+        f_split_dns = pool.submit(_check_split_dns_resolution, bool(probe_anthropic))
+        neutral_tp_specs = [
             ("Stripe JS", "https://js.stripe.com/v3/", "critical"),
             ("Stripe API", "https://api.stripe.com/", "critical"),
-            ("Stripe Radar", "https://m.stripe.network/", "critical"),
             ("hCaptcha JS", "https://js.hcaptcha.com/1/api.js", "critical"),
-            ("hCaptcha API", "https://api.hcaptcha.com/", "critical"),
             ("hCaptcha Assets", "https://newassets.hcaptcha.com/", "critical"),
+            ("Google OAuth", "https://accounts.google.com/Generate204", "critical"),
+            ("Apple OAuth", "https://appleid.apple.com/", "critical"),
+            ("Datadog RUM", "https://browser-intake-us5-datadoghq.com/", "telemetry"),
+            ("Intercom", "https://widget.intercom.io/", "telemetry"),
+        ]
+        anthropic_tp_specs = [
+            ("Stripe Radar", "https://m.stripe.network/", "critical"),
+            ("hCaptcha API", "https://api.hcaptcha.com/", "critical"),
             ("CF Turnstile", "https://challenges.cloudflare.com/turnstile/v0/api.js", "critical"),
             ("Sift Beacon", "https://s-cdn.anthropic.com/", "critical"),
             ("Anthropic Event API", "https://a-api.anthropic.com/", "telemetry"),
@@ -1563,14 +1600,11 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             ("Anthropic Statsig (旧版)", "https://statsig.anthropic.com/", "legacy"),
             ("Claude Model Catalog", "https://downloads.claude.ai/model-catalog/v1/catalog.json", "telemetry"),
             ("Claude Portal", "https://claude.com/", "critical"),
-            ("Google OAuth", "https://accounts.google.com/Generate204", "critical"),
-            ("Apple OAuth", "https://appleid.apple.com/", "critical"),
             ("Claude Artifact Sandbox", "https://www.claudeusercontent.com/", "telemetry"),
             ("Claude MCP Proxy", "https://mcp-proxy.anthropic.com/", "telemetry"),
-            ("Datadog RUM", "https://browser-intake-us5-datadoghq.com/", "telemetry"),
-            ("Sentry", "https://o1158394.ingest.us.sentry.io/", "telemetry"),
-            ("Intercom", "https://widget.intercom.io/", "telemetry"),
+            ("Sentry (Anthropic)", "https://o1158394.ingest.us.sentry.io/", "telemetry"),
         ]
+        tp_specs = neutral_tp_specs if stealth_mode else (neutral_tp_specs + anthropic_tp_specs)
         f_tp = [(name, pool.submit(_probe_third_party, name, url, cat)) for name, url, cat in tp_specs]
 
         # Platform-specific system, TUN, proxy & residue audits
@@ -1596,9 +1630,10 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             f_os_sys = pool.submit(_audit_linux_system_basic, target_cfg)
             f_residue = pool.submit(_audit_linux_residue_basic)
 
-        f_domains = {d: pool.submit(_trace_domain, d) for d in cf_domains[1:]}
-        f_cn1 = pool.submit(_check_cn_ip_url, "myip.ipip.net", "https://myip.ipip.net")
-        f_cn2 = pool.submit(_check_cn_ip_url, "ip.3322.net", "http://ip.3322.net")
+        extra_cf = cf_domains if stealth_mode else cf_domains[1:]
+        f_domains = {d: pool.submit(_trace_domain, d) for d in extra_cf}
+        f_cn1 = None if stealth_mode else pool.submit(_check_cn_ip_url, "myip.ipip.net", "https://myip.ipip.net")
+        f_cn2 = None if stealth_mode else pool.submit(_check_cn_ip_url, "ip.3322.net", "http://ip.3322.net")
 
         primary_trace = f_primary.result()
         ipinfo_self = f_ipinfo.result()
@@ -1645,7 +1680,26 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         stun_cf = f_stun_cf.result()
         stun_gg = f_stun_gg.result()
         ntp_res = f_ntp.result()
-        edge_res = f_edge.result()
+        edge_res = (
+            {
+                "name": "Claude Login Edge",
+                "url": "",
+                "domain": "claude.ai/login",
+                "category": "edge",
+                "http_code": 0,
+                "redirect_url": "",
+                "blocked": False,
+                "cf_challenge": False,
+                "latency_ms": 0,
+                "ok": True,
+                "skipped_stealth": True,
+                "status": "INFO",
+                "note": "零触碰静默保护（默认不请求 claude.ai/login，防暴露 curl TLS 指纹）",
+                "error": "",
+            }
+            if f_edge is None
+            else f_edge.result()
+        )
         split_dns_res = f_split_dns.result()
         tp_results = [edge_res] + [fut.result() for _, fut in f_tp]
         payment_routes = payment_observer.finish() if payment_observer else {}
@@ -1681,8 +1735,8 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         cat_os_sys = f_os_sys.result()
         cat_residue = f_residue.result()
 
-        domain_rows: List[Dict[str, Any]] = [primary_trace] + [f_domains[d].result() for d in cf_domains[1:]]
-        cn_rows: List[Dict[str, Any]] = [f_cn1.result(), f_cn2.result()]
+        domain_rows: List[Dict[str, Any]] = [primary_trace] + [f_domains[d].result() for d in extra_cf]
+        cn_rows: List[Dict[str, Any]] = [] if (f_cn1 is None or f_cn2 is None) else [f_cn1.result(), f_cn2.result()]
 
         ipinfo_res = ip_futures["ipinfo_true"].result() if "ipinfo_true" in ip_futures else ipinfo_self
         ipapi_res = ip_futures["ipapi_true"].result() if "ipapi_true" in ip_futures else ipapi_self
@@ -1723,8 +1777,14 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
     # Build Category 1: ip_reputation
     # -----------------------------------------------------------------------
     cf_warp = str(primary_trace.get("warp", "unknown") or "unknown").lower()
+    cf_source_label = "Cloudflare (公共边缘)" if stealth_mode else "Cloudflare (claude.ai)"
+    cf_check_title = (
+        "Cloudflare 入口归属与接入机房 (公共边缘 · 零触碰模式)"
+        if stealth_mode
+        else "Cloudflare 入口归属与接入机房 (claude.ai)"
+    )
     cf_row = {
-        "source": "Cloudflare (claude.ai)",
+        "source": cf_source_label,
         "ip": primary_trace.get("ip", ""),
         "country": primary_trace.get("loc", ""),
         "city": f"colo={primary_trace.get('colo', '')}",
@@ -1772,10 +1832,10 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         ip_checks.append(
             make_check(
                 "cf_trace",
-                "Cloudflare 入口归属与接入机房 (claude.ai)",
+                cf_check_title,
                 "FAIL",
                 primary_trace.get("error", "请求失败"),
-                "无法连接 claude.ai/cdn-cgi/trace，请检查代理连通性。",
+                "无法连接 Cloudflare 边缘 trace 接口，请检查代理连通性。",
                 "检查代理客户端节点是否可用" + ("，并确认已开启 TUN 模式。" if IS_WINDOWS else "。"),
             )
         )
@@ -1784,7 +1844,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             ip_checks.append(
                 make_check(
                     "cf_trace",
-                    "Cloudflare 入口归属与接入机房 (claude.ai)",
+                    cf_check_title,
                     "FAIL",
                     f"IP={egress_ip} | loc={cf_loc} | colo={cf_colo} (受限区域机房!)",
                     f"Cloudflare 识别国家为 {cf_loc}，但实际 BGP 接入机房为受限/高敏地区 PoP ({cf_colo})！极易在跨境广播路由或节点中转异常时触发风控。",
@@ -1796,7 +1856,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             ip_checks.append(
                 make_check(
                     "cf_trace",
-                    "Cloudflare 入口归属与接入机房 (claude.ai)",
+                    cf_check_title,
                     "WARN",
                     f"IP={egress_ip} | loc={cf_loc} | colo={cf_colo} (跨区 PoP)",
                     f"Cloudflare 识别国家与目标 {target_cfg['code']} 一致，但边缘接入机房 {cf_colo} 不在 {target_cfg['code']} 常见本土机房列表 ({', '.join(sorted(expected_colos)[:5])}) 内，常见于绕路/跨国广播段。",
@@ -1807,7 +1867,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
             ip_checks.append(
                 make_check(
                     "cf_trace",
-                    "Cloudflare 入口归属与接入机房 (claude.ai)",
+                    cf_check_title,
                     "PASS",
                     f"IP={egress_ip} | loc={cf_loc} | colo={cf_colo}" + (f" | WARP={cf_warp}" if cf_warp in {"on", "plus"} else ""),
                     f"Cloudflare 边缘识别国家码与本土机房均与目标地区 {target_cfg['code']} 一致。",
@@ -1818,7 +1878,7 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
         ip_checks.append(
             make_check(
                 "cf_trace",
-                "Cloudflare 入口归属与接入机房 (claude.ai)",
+                cf_check_title,
                 "FAIL",
                 f"IP={egress_ip} | loc={cf_loc or '?'} | colo={cf_colo or '?'}",
                 f"Cloudflare 将当前出口识别为 {cf_loc}，与目标 {target_cfg['code']} 不一致。",
@@ -1956,7 +2016,37 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
     leak_checks: List[Dict[str, str]] = []
     domain_matrix = domain_rows + cn_rows
 
-    leak_checks.append(domain_consistency_check(domain_rows, target_cfg["code"]))
+    if stealth_mode:
+        verified_stealth = [
+            r for r in domain_rows
+            if r.get("ok") and r.get("ip") and str(r.get("loc") or "").upper()
+        ]
+        stealth_ips = {r["ip"] for r in verified_stealth}
+        stealth_locs = {str(r["loc"]).upper() for r in verified_stealth}
+        if len(stealth_ips) > 1 or (stealth_locs and stealth_locs != {target_cfg["code"]}):
+            leak_checks.append(
+                make_check(
+                    "domain_consistency",
+                    "Cloudflare 中立边缘出口一致性（零触碰静默模式）",
+                    "FAIL",
+                    f"中立边缘出口/地区不一致 ({', '.join(sorted(stealth_locs))})",
+                    "中立 Cloudflare 边缘探测发现出口 IP 分裂或与目标国家不一致。",
+                    "检查代理规则，确保 Cloudflare 与海外流量统一走同一目标地区节点。",
+                    severity="high",
+                )
+            )
+        else:
+            leak_checks.append(
+                make_check(
+                    "domain_consistency",
+                    "Cloudflare 中立边缘出口一致性（零触碰静默模式）",
+                    "INFO" if len(verified_stealth) < len(domain_rows) else "PASS",
+                    f"零触碰静默模式：已核验 {len(verified_stealth)}/{len(domain_rows)} 个中立 Cloudflare 边缘（0 次请求 Anthropic 域名）",
+                    "默认不向 claude.ai / anthropic.com 发送任何 curl 探测包，避免暴露命令行 TLS 指纹；分流一致性由本地代理规则审计与中立出口联合校验。",
+                )
+            )
+    else:
+        leak_checks.append(domain_consistency_check(domain_rows, target_cfg["code"]))
 
     # Multi-Group Proxy Split-Exit Detection (AI Group IP vs Default Overseas Proxy Group IP!)
     default_probes = [
@@ -2104,7 +2194,17 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
 
     # CN IP split routing check
     cn_ips = [r["ip"] for r in cn_rows if r.get("ip")]
-    if cn_ips and all(ip == egress_ip for ip in cn_ips):
+    if stealth_mode:
+        leak_checks.append(
+            make_check(
+                "cn_split_check",
+                "国内探测点路由方向",
+                "INFO",
+                "零触碰静默模式（已跳过向国内 IP 回显站发送探测）",
+                "默认不向 myip.ipip.net / ip.3322.net 发送请求，避免让干净海外住宅出口向国内回显站暴露明文探测流量；分流策略已由本地代理配置静态核验。",
+            )
+        )
+    elif cn_ips and all(ip == egress_ip for ip in cn_ips):
         leak_checks.append(
             make_check(
                 "cn_split_check",
@@ -2337,6 +2437,8 @@ def _run_full_scan(target_code: str) -> Dict[str, Any]:
     return {
         "timestamp": now_iso(),
         "duration_ms": duration_ms,
+        "stealth_mode": stealth_mode,
+        "probe_anthropic": bool(probe_anthropic),
         "platform": PLATFORM_KEY,
         "platform_label": PLATFORM_LABEL,
         "target": target_cfg,
@@ -2667,7 +2769,7 @@ def _run_pulse(target_code: str, wake_detected: bool = False) -> Dict[str, Any]:
     if target_code not in TARGETS:
         target_code = "SG"
 
-    trace = _trace_domain("claude.ai")
+    trace = _trace_neutral_cloudflare()
     fast = MONITOR.protection.status() if MONITOR.protection is not None else {}
     if IS_MACOS and fast.get("running") and fast.get("enabled") and fast.get("last_check_age_ms") is not None and fast["last_check_age_ms"] < 1000:
         utun_up, utun_ips = fast.get("local_safe") is True, fast.get("interfaces", [])
@@ -2977,7 +3079,8 @@ _CLEANUP_LOCK = threading.Lock()
 
 
 class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "RegionGuard/3.5.4"
+    server_version = "LocalHTTP"
+    sys_version = ""
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -3108,7 +3211,8 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
             )
         elif path == "/api/scan":
             try:
-                report = run_full_scan(target)
+                probe_anth = (qs.get("probe_anthropic") or ["0"])[0].lower() in {"1", "true", "yes"}
+                report = run_full_scan(target, probe_anthropic=True) if probe_anth else run_full_scan(target)
                 self._send_json(200, report)
             except Exception as exc:
                 self._send_json(500, {"error": "检测未能完成，请重试"})
@@ -3138,7 +3242,15 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
             try:
                 inc_cli = (qs.get("include_cli") or ["1"])[0].lower() not in {"0", "false", "no"}
                 inc_kc = (qs.get("include_keychain") or ["1"])[0].lower() not in {"0", "false", "no"}
-                self._send_json(200, claude_cleaner.preview_cleanup(include_cli=inc_cli, include_keychain=inc_kc))
+                inc_br = (qs.get("include_browsers") or ["1"])[0].lower() not in {"0", "false", "no"}
+                self._send_json(
+                    200,
+                    claude_cleaner.preview_cleanup(
+                        include_cli=inc_cli,
+                        include_keychain=inc_kc,
+                        include_browsers=inc_br,
+                    ),
+                )
             except Exception:
                 self._send_json(500, {"error": "清理清单读取失败，请重试"})
         else:
@@ -3192,6 +3304,7 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                 confirm = str(body.get("confirm") or "")
                 inc_cli = bool(body.get("include_cli", True))
                 inc_kc = bool(body.get("include_keychain", True))
+                inc_br = bool(body.get("include_browsers", True))
                 if not _CLEANUP_LOCK.acquire(blocking=False):
                     self._send_json(409, {"error": "清理正在执行中，请稍候"})
                     return
@@ -3200,6 +3313,7 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                         confirm=confirm,
                         include_cli=inc_cli,
                         include_keychain=inc_kc,
+                        include_browsers=inc_br,
                     )
                     self._send_json(200, result)
                 finally:

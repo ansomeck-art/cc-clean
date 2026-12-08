@@ -418,6 +418,7 @@ def _run_macos_menubar(runtime):
             self.tunnel_line = self.item('隧道: 初始化中', enabled=False)
             self.menu.addItem_(AppKit.NSMenuItem.separatorItem())
             self.item('打开全景监测台', 'openDashboard:', 'o')
+            self.item('一键清理 Claude 环境…', 'openCleanup:')
             self.item('立即探测一次', 'probeNow:', 'r')
             self.monitor_item = self.item('开启后台持续监控', 'toggleMonitor:')
             self.notify_item = self.item('异常桌面弹窗通知', 'toggleNotify:')
@@ -516,6 +517,10 @@ def _run_macos_menubar(runtime):
         @objc.IBAction
         def openDashboard_(self, sender):
             runtime.submit(open_dashboard, runtime.url)
+
+        @objc.IBAction
+        def openCleanup_(self, sender):
+            runtime.submit(open_dashboard, runtime.url + '#cleanupCard')
 
         @objc.IBAction
         def probeNow_(self, sender):
@@ -618,6 +623,7 @@ def _run_windows_pystray(runtime):
     icon = pystray.Icon('RegionGuard', icon_image('gray'), 'RegionGuard')
     icon.menu = pystray.Menu(
         pystray.MenuItem('打开监测台', lambda *_: runtime.submit(open_dashboard, runtime.url), default=True),
+        pystray.MenuItem('一键清理 Claude 环境…', lambda *_: runtime.submit(open_dashboard, runtime.url + '#cleanupCard')),
         pystray.MenuItem('立即探测', lambda *_: runtime.submit(runtime.probe)),
         pystray.MenuItem('退出', lambda *_: icon.stop()),
     )

@@ -349,6 +349,9 @@ _GEOIP_SOURCES = frozenset((
     'Cloudflare (claude.ai)', 'IPinfo', 'ip-api.com', 'ipapi.is', 'ipwho.is',
     'ip2location.io', 'api.ip.sb', 'db-ip.com', 'geojs.io', 'ifconfig.co', 'RIPE MaxMind',
 ))
+_GEOIP_SOURCE_ALIASES = {
+    'Cloudflare (公共边缘)': 'Cloudflare (claude.ai)',
+}
 _RESTRICTED_COUNTRIES = frozenset(('CN', 'HK', 'MO', 'RU', 'BY', 'KP', 'IR', 'CU', 'SY'))
 _GEOIP_COUNTRY_CODES = frozenset(('''
 AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ
@@ -380,8 +383,9 @@ def geoip_consistency_check(rows, egress_ip, target_code, restricted_countries=_
         if type(row) is not dict:
             unknown += 1
             continue
-        source = row.get('source')
-        if type(source) is not str or source not in _GEOIP_SOURCES:
+        raw_source = row.get('source')
+        source = _GEOIP_SOURCE_ALIASES.get(raw_source, raw_source) if type(raw_source) is str else None
+        if source is None or source not in _GEOIP_SOURCES:
             unknown += 1
             continue
         duplicate = source in seen
@@ -393,7 +397,7 @@ def geoip_consistency_check(rows, egress_ip, target_code, restricted_countries=_
                  and _trace_address(row.get('ip')) == address and country is not None)
         if valid:
             observations.setdefault(source, country)
-            all_valid.append((source, country))
+            all_valid.append((raw_source, country))
         if not valid or duplicate:
             unknown += 1
     unknown += len(_GEOIP_SOURCES - seen)

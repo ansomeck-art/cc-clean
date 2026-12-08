@@ -18,11 +18,16 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import urllib.parse
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+from audit_common import risk_root, risk_tags
 
 CONFIRM_TOKEN = "RESET_CLAUDE_ENV"
 
@@ -74,10 +79,40 @@ _MAC_BROWSER_NMH_DIRS = (
 )
 
 _MANUAL_BOUNDARIES = [
-    "浏览器站点数据（Safari / Chrome / Arc 等）：本工具不会清空你的浏览器配置，换新号前请新建独立浏览器 Profile 或手动清除 claude.ai / anthropic.com / stripe.com / hcaptcha.com 站点数据。",
+    "浏览器其他网站数据保护：勾选浏览器站点清理时，仅外科手术式移除 Claude / Anthropic / Stripe / hCaptcha 等风控关联域名记录，保留你其他所有网站的密码、书签与登录态（为追求极致隔离，仍建议为新号新建独立空白浏览器 Profile）。",
     "硬件不可变标识：macOS IOPlatformUUID / 硬件序列号 / Secure Enclave 硬件背书密钥无法通过删除本地文件改写。",
     "网络层红线：若当前仍存在 Stripe/Sift 出口分裂或脏/伪住宅 IP，清理本地后直接登录新号仍会触发风控——请先修复分流规则并确认出口干净，再重新打开 Claude。",
 ]
+
+_WEBKIT_STRUCTURAL = frozenset({
+    "WebsiteData", "Default", "Custom", "LocalStorage", "IndexedDB",
+    "ResourceLoadStatistics", "CacheStorage", "ServiceWorkers", "AlternativeServices",
+})
+
+_MAC_CHROMIUM_ROOTS = (
+    ("Chrome", "Library/Application Support/Google/Chrome", ("Google Chrome",)),
+    ("Chrome Canary", "Library/Application Support/Google/Chrome Canary", ("Google Chrome Canary",)),
+    ("Chromium", "Library/Application Support/Chromium", ("Chromium",)),
+    ("Arc", "Library/Application Support/Arc", ("Arc",)),
+    ("Brave", "Library/Application Support/BraveSoftware/Brave-Browser", ("Brave Browser",)),
+    ("Edge", "Library/Application Support/Microsoft Edge", ("Microsoft Edge",)),
+    ("Vivaldi", "Library/Application Support/Vivaldi", ("Vivaldi",)),
+)
+
+_MAC_FIREFOX_ROOTS = (
+    ("Firefox", "Library/Application Support/Firefox", ("firefox", "Firefox")),
+    ("Zen", "Library/Application Support/zen", ("zen", "Zen")),
+    ("Zen", ".zen", ("zen", "Zen")),
+)
+
+_WIN_CHROMIUM_ROOTS = (
+    ("Chrome", "Google/Chrome/User Data", ("chrome.exe",)),
+    ("Edge", "Microsoft/Edge/User Data", ("msedge.exe",)),
+    ("Brave", "BraveSoftware/Brave-Browser/User Data", ("brave.exe",)),
+    ("Arc", "Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data", ("Arc.exe",)),
+    ("Vivaldi", "Vivaldi/User Data", ("vivaldi.exe",)),
+    ("Chromium", "Chromium/User Data", ("chromium.exe",)),
+)
 
 
 def _default_run_cmd(cmd: Sequence[str], timeout: int = 8) -> Tuple[int, str, str]:
@@ -298,16 +333,665 @@ def _stop_mac_claude_processes(
     return len(stopped_pids)
 
 
+def _stop_mac_named_processes(
+    proc_names: Set[str],
+    run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
+    kill_fn: Optional[Callable[[int, int], None]] = None,
+) -> int:
+    """Cleanly stop current-user processes whose basename is in proc_names."""
+    if not proc_names:
+        return 0
+    killer = kill_fn or os.kill
+
+    def _matching_pids() -> List[int]:
+        rc, out, _ = run_cmd_fn(["/bin/ps", "-axo", "pid=,uid=,comm="], 4)
+        if rc != 0 or not isinstance(out, str):
+            return []
+        my_uid = os.getuid()
+        my_pid = os.getpid()
+        pids = []
+        for line in out.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid, uid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            if uid == my_uid and pid != my_pid and os.path.basename(parts[2].strip()) in proc_names:
+                pids.append(pid)
+        return pids
+
+    targets = _matching_pids()
+    if not targets:
+        return 0
+    stopped = set()
+    for pid in targets:
+        try:
+            killer(pid, signal.SIGTERM)
+            stopped.add(pid)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 2.2
+    while time.monotonic() < deadline:
+        if not [p for p in _matching_pids() if p in stopped]:
+            return len(stopped)
+        time.sleep(0.15)
+    for pid in _matching_pids():
+        if pid in stopped:
+            try:
+                killer(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    time.sleep(0.25)
+    return len(stopped)
+
+
+def _host_is_risk(raw_host_or_url: Any) -> bool:
+    if not isinstance(raw_host_or_url, str) or not raw_host_or_url:
+        return False
+    s = raw_host_or_url.strip()
+    if "://" in s:
+        try:
+            host = urllib.parse.urlsplit(s).hostname or ""
+        except ValueError:
+            host = ""
+    else:
+        host = s.split("/", 1)[0].split(":", 1)[0]
+    host = host.strip().lstrip(".").lower()
+    return bool(host and risk_root(host))
+
+
+def _snapshot_sqlite_rows(db_path: Path, sql: str) -> Tuple[str, List[Tuple[Any, ...]]]:
+    """Read-only snapshot query without locking or touching live browser DBs."""
+    try:
+        if not db_path.is_file() or db_path.is_symlink():
+            return "missing", []
+    except OSError as exc:
+        return ("denied" if isinstance(exc, PermissionError) else "error"), []
+    try:
+        with tempfile.TemporaryDirectory(prefix="rg-bclean-") as tmp:
+            dst = Path(tmp) / "snap.db"
+            for suffix in ("", "-wal", "-shm"):
+                src = Path(str(db_path) + suffix)
+                if src.is_file() and not src.is_symlink():
+                    shutil.copyfile(src, str(dst) + suffix)
+            uri = "file:" + urllib.parse.quote(str(dst)) + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2)
+            try:
+                conn.execute("PRAGMA query_only=ON")
+                rows = conn.execute(sql).fetchmany(50000)
+                return "ok", rows
+            finally:
+                conn.close()
+    except PermissionError:
+        return "denied", []
+    except (OSError, sqlite3.Error):
+        return "error", []
+
+
+def _filter_binarycookies_bytes(raw: bytes) -> Tuple[int, Optional[bytes]]:
+    """Surgically strip only risk_root cookies from Apple Cookies.binarycookies.
+
+    Verifies original 32-bit page checksum and 0x07172005 footer magic before touching
+    anything, then rebuilds remaining pages and recomputes the exact 32-bit checksum.
+    Never extracts or logs cookie values.
+    """
+    if len(raw) < 16 or raw[:4] != b"cook":
+        return 0, None
+    num_pages = struct.unpack(">I", raw[4:8])[0]
+    hdr_end = 8 + 4 * num_pages
+    if num_pages > 100000 or hdr_end > len(raw):
+        return 0, None
+    page_sizes = struct.unpack(f">{num_pages}I", raw[8:hdr_end])
+    off = hdr_end
+    orig_pages: List[bytes] = []
+    orig_sum = 0
+    for ps in page_sizes:
+        if ps < 16 or off + ps > len(raw):
+            return 0, None
+        page = raw[off:off + ps]
+        if page[:4] != b"\x00\x00\x01\x00":
+            return 0, None
+        orig_pages.append(page)
+        orig_sum += sum(page[i] for i in range(0, len(page), 4))
+        off += ps
+    tail = raw[off:]
+    if len(tail) < 8 or tail[4:8] != b"\x07\x17\x20\x05":
+        return 0, None
+    stored_ck = struct.unpack(">I", tail[:4])[0]
+    if (orig_sum & 0xFFFFFFFF) != stored_ck:
+        return 0, None
+
+    removed = 0
+    new_pages: List[bytes] = []
+    for page in orig_pages:
+        nc = struct.unpack("<I", page[4:8])[0]
+        if nc > 100000 or 12 + 4 * nc > len(page):
+            return 0, None
+        c_offs = struct.unpack(f"<{nc}I", page[8:8 + 4 * nc])
+        kept_records: List[bytes] = []
+        for co in c_offs:
+            if co + 44 > len(page):
+                return 0, None
+            csz = struct.unpack("<I", page[co:co + 4])[0]
+            if csz < 44 or co + csz > len(page):
+                return 0, None
+            rec = page[co:co + csz]
+            url_off = struct.unpack("<I", rec[16:20])[0]
+            if url_off >= len(rec):
+                return 0, None
+            nul = rec.find(b"\x00", url_off)
+            if nul < 0:
+                return 0, None
+            dom = rec[url_off:nul].decode("utf-8", errors="ignore")
+            if _host_is_risk(dom):
+                removed += 1
+            else:
+                kept_records.append(rec)
+        if kept_records:
+            p_hdr_len = 12 + 4 * len(kept_records)
+            new_offs = []
+            cur = p_hdr_len
+            for rec in kept_records:
+                new_offs.append(cur)
+                cur += len(rec)
+            rebuilt_page = (
+                b"\x00\x00\x01\x00"
+                + struct.pack("<I", len(kept_records))
+                + struct.pack(f"<{len(kept_records)}I", *new_offs)
+                + b"\x00\x00\x00\x00"
+                + b"".join(kept_records)
+            )
+            new_pages.append(rebuilt_page)
+
+    if removed == 0:
+        return 0, raw
+    new_sum = sum(p[i] for p in new_pages for i in range(0, len(p), 4)) & 0xFFFFFFFF
+    rebuilt = (
+        b"cook"
+        + struct.pack(">I", len(new_pages))
+        + (struct.pack(f">{len(new_pages)}I", *(len(p) for p in new_pages)) if new_pages else b"")
+        + b"".join(new_pages)
+        + struct.pack(">I", new_sum)
+        + tail[4:]
+    )
+    return removed, rebuilt
+
+
+def _atomic_replace_bytes(target: Path, content: bytes, allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
+    if not _is_within_boundary(target, allowed_roots) or target.is_symlink():
+        return False, "boundary_rejected"
+    try:
+        mode = target.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    fd = -1
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".rg-bc-", dir=str(target.parent))
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(content)
+        os.replace(tmp_path, target)
+        return True, "updated"
+    except PermissionError:
+        return False, "permission_denied"
+    except OSError:
+        return False, "io_error"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _clean_webkit_origin_dir(target: Path, allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
+    parent = target.parent
+    ok, reason = _safe_remove_path(target, allowed_roots)
+    if ok and parent.name not in _WEBKIT_STRUCTURAL and parent.parent.name != "Custom":
+        try:
+            if parent.is_dir() and not parent.is_symlink() and not any(parent.iterdir()):
+                _safe_remove_path(parent, allowed_roots)
+        except OSError:
+            pass
+    return ok, reason
+
+
+def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
+    db_path: Path = item["_real_path"]
+    op: str = item["_sqlite_op"]
+    if not db_path.is_file() or db_path.is_symlink():
+        return True, "already_absent"
+    if not _is_within_boundary(db_path, allowed_roots):
+        return False, "boundary_rejected"
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=4)
+        try:
+            cur = conn.cursor()
+            if op == "safari_itp":
+                rows = cur.execute("SELECT domainID, registrableDomain FROM ObservedDomains").fetchall()
+                bad_ids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                if bad_ids:
+                    placeholders = ",".join("?" for _ in bad_ids)
+                    tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                    for tbl in tables:
+                        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(tbl)):
+                            continue
+                        cols = [c[1] for c in cur.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+                        for col in cols:
+                            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(col)) and str(col).lower().endswith("domainid"):
+                                cur.execute(f'DELETE FROM "{tbl}" WHERE "{col}" IN ({placeholders})', bad_ids)
+            elif op == "safari_history":
+                rows = cur.execute("SELECT id, url FROM history_items").fetchall()
+                bad_ids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                if bad_ids:
+                    placeholders = ",".join("?" for _ in bad_ids)
+                    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "history_visits" in tables:
+                        cur.execute(f"DELETE FROM history_visits WHERE history_item IN ({placeholders})", bad_ids)
+                    if "history_items_to_tags" in tables:
+                        cur.execute(f"DELETE FROM history_items_to_tags WHERE history_item IN ({placeholders})", bad_ids)
+                    cur.execute(f"DELETE FROM history_items WHERE id IN ({placeholders})", bad_ids)
+                tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "history_tombstones" in tables:
+                    trows = cur.execute("SELECT id, url FROM history_tombstones").fetchall()
+                    tbad = [r[0] for r in trows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                    if tbad:
+                        tp = ",".join("?" for _ in tbad)
+                        cur.execute(f"DELETE FROM history_tombstones WHERE id IN ({tp})", tbad)
+            elif op == "safari_favicons":
+                rows = cur.execute("SELECT rowid, url, uuid FROM page_url").fetchall()
+                bad_rowids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                bad_uuids = [r[2] for r in rows if r and len(r) >= 3 and r[2] and _host_is_risk(str(r[1] or ""))]
+                if bad_rowids:
+                    ph = ",".join("?" for _ in bad_rowids)
+                    cur.execute(f"DELETE FROM page_url WHERE rowid IN ({ph})", bad_rowids)
+                tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if bad_uuids and "icon_info" in tables:
+                    uh = ",".join("?" for _ in bad_uuids)
+                    cur.execute(f"DELETE FROM icon_info WHERE uuid IN ({uh}) AND uuid NOT IN (SELECT uuid FROM page_url)", bad_uuids)
+            elif op == "chromium_cookies":
+                rows = cur.execute("SELECT rowid, host_key FROM cookies").fetchall()
+                bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                if bad:
+                    ph = ",".join("?" for _ in bad)
+                    cur.execute(f"DELETE FROM cookies WHERE rowid IN ({ph})", bad)
+            elif op == "chromium_dips":
+                tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                for tbl in tables:
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(tbl)):
+                        continue
+                    cols = [c[1] for c in cur.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+                    for col in cols:
+                        if col in {"site", "host", "top_level_site", "registrable_domain"}:
+                            rows = cur.execute(f'SELECT rowid, "{col}" FROM "{tbl}"').fetchall()
+                            bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                            if bad:
+                                ph = ",".join("?" for _ in bad)
+                                cur.execute(f'DELETE FROM "{tbl}" WHERE rowid IN ({ph})', bad)
+            elif op == "chromium_history":
+                rows = cur.execute("SELECT id, url FROM urls").fetchall()
+                bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                if bad:
+                    ph = ",".join("?" for _ in bad)
+                    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "visits" in tables:
+                        cur.execute(f"DELETE FROM visits WHERE url IN ({ph})", bad)
+                    cur.execute(f"DELETE FROM urls WHERE id IN ({ph})", bad)
+            elif op == "firefox_cookies":
+                rows = cur.execute("SELECT id, host FROM moz_cookies").fetchall()
+                bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                if bad:
+                    ph = ",".join("?" for _ in bad)
+                    cur.execute(f"DELETE FROM moz_cookies WHERE id IN ({ph})", bad)
+            elif op == "firefox_places":
+                rows = cur.execute("SELECT id, url FROM moz_places").fetchall()
+                bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                if bad:
+                    ph = ",".join("?" for _ in bad)
+                    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "moz_historyvisits" in tables:
+                        cur.execute(f"DELETE FROM moz_historyvisits WHERE place_id IN ({ph})", bad)
+                    cur.execute(f"DELETE FROM moz_places WHERE id IN ({ph})", bad)
+            conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            return True, "cleaned"
+        finally:
+            conn.close()
+    except PermissionError:
+        return False, "permission_denied"
+    except (OSError, sqlite3.Error):
+        return False, "sqlite_locked_or_error"
+
+
+def _discover_chromium_browser_items(
+    browser_name: str,
+    root: Path,
+    proc_names: Tuple[str, ...],
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    try:
+        if not root.is_dir() or root.is_symlink():
+            return items
+        base = root
+        profiles = [c for c in sorted(base.iterdir()) if c.is_dir() and not c.is_symlink() and (c.name == "Default" or c.name.startswith("Profile "))]
+        if not profiles and (base / "User Data").is_dir() and not (base / "User Data").is_symlink():
+            base = base / "User Data"
+            profiles = [c for c in sorted(base.iterdir()) if c.is_dir() and not c.is_symlink() and (c.name == "Default" or c.name.startswith("Profile "))]
+    except OSError:
+        return items
+
+    for prof in profiles:
+        p_label = "Default" if prof.name == "Default" else "Profile *"
+        for crel in ("Cookies", "Network/Cookies"):
+            cdb = prof / crel
+            st, rows = _snapshot_sqlite_rows(cdb, "SELECT host_key FROM cookies")
+            if st == "ok":
+                cnt = sum(1 for (h,) in rows if _host_is_risk(str(h or "")))
+                if cnt:
+                    items.append({
+                        "label": f"{browser_name} ({p_label}) 关联站点 Cookies：{cnt} 条记录",
+                        "kind": "browser_sqlite",
+                        "file_count": cnt,
+                        "size_bytes": 0,
+                        "size_human": f"{cnt} 条记录",
+                        "_real_path": cdb,
+                        "_sqlite_op": "chromium_cookies",
+                        "_browser_procs": proc_names,
+                    })
+        dips = prof / "DIPS"
+        st_t, tables = _snapshot_sqlite_rows(dips, "SELECT name FROM sqlite_master WHERE type='table'")
+        if st_t == "ok":
+            dips_cnt = 0
+            for (tbl,) in tables:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(tbl)):
+                    continue
+                st_c, cols = _snapshot_sqlite_rows(dips, f'PRAGMA table_info("{tbl}")')
+                if st_c != "ok":
+                    continue
+                for col in (c[1] for c in cols if c[1] in {"site", "host", "top_level_site", "registrable_domain"}):
+                    st_r, rrows = _snapshot_sqlite_rows(dips, f'SELECT "{col}" FROM "{tbl}"')
+                    if st_r == "ok":
+                        dips_cnt += sum(1 for (v,) in rrows if _host_is_risk(str(v or "")))
+            if dips_cnt:
+                items.append({
+                    "label": f"{browser_name} ({p_label}) DIPS 防追踪库：{dips_cnt} 条记录",
+                    "kind": "browser_sqlite",
+                    "file_count": dips_cnt,
+                    "size_bytes": 0,
+                    "size_human": f"{dips_cnt} 条记录",
+                    "_real_path": dips,
+                    "_sqlite_op": "chromium_dips",
+                    "_browser_procs": proc_names,
+                })
+        hdb = prof / "History"
+        st_h, hrows = _snapshot_sqlite_rows(hdb, "SELECT url FROM urls")
+        if st_h == "ok":
+            hcnt = sum(1 for (u,) in hrows if _host_is_risk(str(u or "")))
+            if hcnt:
+                items.append({
+                    "label": f"{browser_name} ({p_label}) 关联站点历史记录：{hcnt} 条记录",
+                    "kind": "browser_sqlite",
+                    "file_count": hcnt,
+                    "size_bytes": 0,
+                    "size_human": f"{hcnt} 条记录",
+                    "_real_path": hdb,
+                    "_sqlite_op": "chromium_history",
+                    "_browser_procs": proc_names,
+                })
+        idb_root = prof / "IndexedDB"
+        try:
+            if idb_root.is_dir() and not idb_root.is_symlink():
+                for child in sorted(idb_root.iterdir()):
+                    if risk_tags(child.name):
+                        fc, sz = _measure_path(child)
+                        items.append({
+                            "label": f"{browser_name} ({p_label}) IndexedDB 关联源存储",
+                            "kind": "browser_path",
+                            "file_count": fc,
+                            "size_bytes": sz,
+                            "size_human": _fmt_bytes(sz),
+                            "_real_path": child,
+                            "_browser_procs": proc_names,
+                        })
+        except OSError:
+            pass
+    return items
+
+
+def _discover_firefox_browser_items(
+    browser_name: str,
+    root: Path,
+    proc_names: Tuple[str, ...],
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    try:
+        if not root.is_dir() or root.is_symlink():
+            return items
+        p_parent = root / "Profiles" if (root / "Profiles").is_dir() else root
+        profiles = [c for c in sorted(p_parent.iterdir()) if c.is_dir() and not c.is_symlink()]
+    except OSError:
+        return items
+
+    for prof in profiles:
+        cdb = prof / "cookies.sqlite"
+        st_c, crows = _snapshot_sqlite_rows(cdb, "SELECT host FROM moz_cookies")
+        if st_c == "ok":
+            ccnt = sum(1 for (h,) in crows if _host_is_risk(str(h or "")))
+            if ccnt:
+                items.append({
+                    "label": f"{browser_name} 关联站点 Cookies：{ccnt} 条记录",
+                    "kind": "browser_sqlite",
+                    "file_count": ccnt,
+                    "size_bytes": 0,
+                    "size_human": f"{ccnt} 条记录",
+                    "_real_path": cdb,
+                    "_sqlite_op": "firefox_cookies",
+                    "_browser_procs": proc_names,
+                })
+        pdb = prof / "places.sqlite"
+        st_p, prows = _snapshot_sqlite_rows(pdb, "SELECT url FROM moz_places")
+        if st_p == "ok":
+            pcnt = sum(1 for (u,) in prows if _host_is_risk(str(u or "")))
+            if pcnt:
+                items.append({
+                    "label": f"{browser_name} 关联站点历史记录：{pcnt} 条记录",
+                    "kind": "browser_sqlite",
+                    "file_count": pcnt,
+                    "size_bytes": 0,
+                    "size_human": f"{pcnt} 条记录",
+                    "_real_path": pdb,
+                    "_sqlite_op": "firefox_places",
+                    "_browser_procs": proc_names,
+                })
+        sdir = prof / "storage/default"
+        try:
+            if sdir.is_dir() and not sdir.is_symlink():
+                for child in sorted(sdir.iterdir()):
+                    if risk_tags(child.name):
+                        fc, sz = _measure_path(child)
+                        items.append({
+                            "label": f"{browser_name} 关联站点本地存储",
+                            "kind": "browser_path",
+                            "file_count": fc,
+                            "size_bytes": sz,
+                            "size_human": _fmt_bytes(sz),
+                            "_real_path": child,
+                            "_browser_procs": proc_names,
+                        })
+        except OSError:
+            pass
+    return items
+
+
+def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, Any]], bool]:
+    """Discover Safari (and Orion) risk-domain site data, ITP, binarycookies, and history.
+
+    Returns (items, tcc_denied).
+    """
+    items: List[Dict[str, Any]] = []
+    tcc_denied = False
+    safari_procs = ("Safari", "com.apple.WebKit.Networking", "cookied")
+
+    for label_prefix, wk_root, procs in (
+        ("Safari", home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData", safari_procs),
+        ("Safari", home / "Library/WebKit/com.apple.Safari/WebsiteData", safari_procs),
+        ("Orion", home / "Library/Application Support/Orion/Defaults/WebsiteData", ("Orion",)),
+    ):
+        try:
+            if not wk_root.exists():
+                continue
+        except PermissionError:
+            tcc_denied = True
+            continue
+        except OSError:
+            continue
+
+        def _on_walk_err(exc: OSError) -> None:
+            nonlocal tcc_denied
+            if isinstance(exc, PermissionError):
+                tcc_denied = True
+
+        matched_dirs: List[Path] = []
+        itp_dbs: List[Path] = []
+        for directory, dirs, files in os.walk(wk_root, onerror=_on_walk_err, followlinks=False):
+            dpath = Path(directory)
+            dirs[:] = [n for n in dirs if not (dpath / n).is_symlink()]
+            if "origin" in files and dpath.name not in _WEBKIT_STRUCTURAL and dpath.parent.name != "Custom":
+                try:
+                    raw = (dpath / "origin").read_bytes()[:4096].decode("latin-1", errors="ignore")
+                    if any(risk_root(c) for c in re.findall(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", raw)):
+                        matched_dirs.append(dpath)
+                except PermissionError:
+                    tcc_denied = True
+                except OSError:
+                    pass
+            if "observations.db" in files:
+                itp_dbs.append(dpath / "observations.db")
+
+        # Keep top-most matched origin dirs if nested
+        matched_set = set(matched_dirs)
+        dedup_dirs = [d for d in matched_dirs if not any(p in matched_set for p in d.parents)]
+        for od in dedup_dirs:
+            fc, sz = _measure_path(od)
+            items.append({
+                "label": f"{label_prefix} WebsiteData 关联站点存储桶",
+                "kind": "webkit_origin_dir",
+                "file_count": fc,
+                "size_bytes": sz,
+                "size_human": _fmt_bytes(sz),
+                "_real_path": od,
+                "_browser_procs": procs,
+            })
+
+        for itp_db in itp_dbs:
+            st_i, irows = _snapshot_sqlite_rows(itp_db, "SELECT registrableDomain FROM ObservedDomains")
+            if st_i == "denied":
+                tcc_denied = True
+            elif st_i == "ok":
+                icnt = sum(1 for (d,) in irows if _host_is_risk(str(d or "")))
+                if icnt:
+                    items.append({
+                        "label": f"{label_prefix} ITP 防追踪库 (observations.db)：{icnt} 个关联域名",
+                        "kind": "browser_sqlite",
+                        "file_count": icnt,
+                        "size_bytes": 0,
+                        "size_human": f"{icnt} 个域名",
+                        "_real_path": itp_db,
+                        "_sqlite_op": "safari_itp",
+                        "_browser_procs": procs,
+                    })
+
+    # Safari Cookies.binarycookies
+    for bc_rel in (
+        "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+        "Library/Cookies/Cookies.binarycookies",
+    ):
+        bc_path = home / bc_rel
+        try:
+            if not bc_path.is_file() or bc_path.is_symlink():
+                continue
+            raw_bc = bc_path.read_bytes()
+        except PermissionError:
+            tcc_denied = True
+            continue
+        except OSError:
+            continue
+        rm_cnt, _ = _filter_binarycookies_bytes(raw_bc)
+        if rm_cnt > 0:
+            items.append({
+                "label": f"Safari Cookies.binarycookies：{rm_cnt} 条关联 Cookie（仅剔除关联域）",
+                "kind": "safari_binarycookies",
+                "file_count": rm_cnt,
+                "size_bytes": 0,
+                "size_human": f"{rm_cnt} 条 Cookie",
+                "_real_path": bc_path,
+                "_browser_procs": safari_procs,
+            })
+
+    # Safari History.db & Favicon Cache/favicons.db
+    hist_path = home / "Library/Safari/History.db"
+    st_h, hrows = _snapshot_sqlite_rows(hist_path, "SELECT url FROM history_items")
+    if st_h == "denied":
+        tcc_denied = True
+    elif st_h == "ok":
+        hcnt = sum(1 for (u,) in hrows if _host_is_risk(str(u or "")))
+        if hcnt:
+            items.append({
+                "label": f"Safari 浏览历史 (History.db)：{hcnt} 条关联历史记录",
+                "kind": "browser_sqlite",
+                "file_count": hcnt,
+                "size_bytes": 0,
+                "size_human": f"{hcnt} 条记录",
+                "_real_path": hist_path,
+                "_sqlite_op": "safari_history",
+                "_browser_procs": safari_procs,
+            })
+
+    fav_path = home / "Library/Safari/Favicon Cache/favicons.db"
+    st_f, frows = _snapshot_sqlite_rows(fav_path, "SELECT url FROM page_url")
+    if st_f == "denied":
+        tcc_denied = True
+    elif st_f == "ok":
+        fcnt = sum(1 for (u,) in frows if _host_is_risk(str(u or "")))
+        if fcnt:
+            items.append({
+                "label": f"Safari 图标缓存 (favicons.db)：{fcnt} 条关联记录",
+                "kind": "browser_sqlite",
+                "file_count": fcnt,
+                "size_bytes": 0,
+                "size_human": f"{fcnt} 条记录",
+                "_real_path": fav_path,
+                "_sqlite_op": "safari_favicons",
+                "_browser_procs": safari_procs,
+            })
+
+    return items, tcc_denied
+
+
 def _discover_mac_targets(
     home: Path,
     tmpdir: Path,
     include_cli: bool,
     include_keychain: bool,
+    include_browsers: bool,
     run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
-) -> Tuple[List[Dict[str, Any]], List[str], List[str], bool]:
+) -> Tuple[List[Dict[str, Any]], List[str], List[str], bool, bool]:
     """Build grouped macOS cleanup inventory using strict allowlists only.
 
-    Returns (groups_with_real_paths, active_defaults_domains, keychain_services, has_hw_key).
+    Returns (groups_with_real_paths, active_defaults_domains, keychain_services, has_hw_key, browser_tcc_denied).
     Note: `_real_path` is strictly internal and stripped before serializing any API output.
     """
     groups: List[Dict[str, Any]] = []
@@ -524,13 +1208,30 @@ def _discover_mac_targets(
                 pass
     add_group("cli_and_bridge", "Claude Code CLI 本地状态与浏览器扩展桥接清单（可选）", cli_items)
 
-    return groups, active_domains, kc_services, has_hw_key
+    # 7. Optional: Surgical browser site-data cleanup (Safari / Chromium / Firefox risk domains only)
+    browser_items: List[Dict[str, Any]] = []
+    browser_tcc_denied = False
+    if include_browsers:
+        safari_items, browser_tcc_denied = _discover_mac_safari_and_webkit_items(home)
+        browser_items.extend(safari_items)
+        for bname, brel, bprocs in _MAC_CHROMIUM_ROOTS:
+            browser_items.extend(_discover_chromium_browser_items(bname, home / brel, bprocs))
+        for bname, brel, bprocs in _MAC_FIREFOX_ROOTS:
+            browser_items.extend(_discover_firefox_browser_items(bname, home / brel, bprocs))
+    add_group(
+        "browser_site_data",
+        "浏览器关联站点定向清理（Safari / Chrome / Arc / Edge / Firefox，仅删关联域名）",
+        browser_items,
+    )
+
+    return groups, active_domains, kc_services, has_hw_key, browser_tcc_denied
 
 
 def _discover_win_targets(
     home: Path,
     tmpdir: Path,
     include_cli: bool,
+    include_browsers: bool = True,
 ) -> List[Dict[str, Any]]:
     appdata = Path(os.environ.get("APPDATA") or (home / "AppData/Roaming"))
     localappdata = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData/Local"))
@@ -604,7 +1305,74 @@ def _discover_win_targets(
         except OSError:
             pass
     groups.append({"id": "cli_and_bridge", "title": "Claude Code CLI 本地状态（可选）", "items": cli_items})
+
+    browser_items: List[Dict[str, Any]] = []
+    if include_browsers:
+        for bname, brel, bprocs in _WIN_CHROMIUM_ROOTS:
+            browser_items.extend(_discover_chromium_browser_items(bname, localappdata / brel, bprocs))
+        browser_items.extend(_discover_firefox_browser_items("Firefox", appdata / "Mozilla/Firefox", ("firefox.exe",)))
+    groups.append({
+        "id": "browser_site_data",
+        "title": "浏览器关联站点定向清理（Chrome / Edge / Brave / Arc / Firefox，仅删关联域名）",
+        "items": browser_items,
+    })
     return groups
+
+
+def _find_mac_running_named_pids(
+    proc_names: Set[str],
+    run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
+) -> List[Tuple[int, str]]:
+    if not proc_names:
+        return []
+    rc, out, _ = run_cmd_fn(["/bin/ps", "-axo", "pid=,uid=,comm="], 4)
+    if rc != 0 or not isinstance(out, str):
+        return []
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    matches: List[Tuple[int, str]] = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, uid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if uid != my_uid or pid == my_pid:
+            continue
+        base = os.path.basename(parts[2].strip())
+        if base in proc_names:
+            matches.append((pid, base))
+    return matches
+
+
+def _execute_fs_or_browser_item(
+    item: Dict[str, Any],
+    allowed_roots: Sequence[Path],
+) -> Tuple[bool, str]:
+    kind = item["kind"]
+    real_p: Path = item["_real_path"]
+    if kind in ("path", "browser_path"):
+        return _safe_remove_path(real_p, allowed_roots)
+    if kind == "webkit_origin_dir":
+        return _clean_webkit_origin_dir(real_p, allowed_roots)
+    if kind == "browser_sqlite":
+        return _execute_browser_sqlite_clean(item, allowed_roots)
+    if kind == "safari_binarycookies":
+        if not _path_exists_lstat(real_p):
+            return True, "already_absent"
+        try:
+            raw_bc = real_p.read_bytes()
+        except PermissionError:
+            return False, "permission_denied"
+        except OSError:
+            return False, "io_error"
+        _, new_bc = _filter_binarycookies_bytes(raw_bc)
+        if new_bc is None:
+            return False, "binarycookies_format_unverified"
+        return _atomic_replace_bytes(real_p, new_bc, allowed_roots)
+    return False, f"unsupported_kind:{kind}"
 
 
 def _public_groups(groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int, int, int]:
@@ -638,9 +1406,16 @@ def _public_groups(groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], 
     return out, total_items, total_files, total_bytes
 
 
+_TCC_SAFARI_NOTE = (
+    "受 macOS 隐私权限 (TCC) 限制，未能完整读取 Safari 沙箱目录；可在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」"
+    "勾选 RegionGuard 后重试，或在 Safari「设置 → 隐私 → 管理网站数据」中手动清理。"
+)
+
+
 def preview_cleanup(
     include_cli: bool = True,
     include_keychain: bool = True,
+    include_browsers: bool = True,
     *,
     home: Optional[Path] = None,
     tmpdir: Optional[Path] = None,
@@ -654,11 +1429,25 @@ def preview_cleanup(
     runner = run_cmd_fn or _default_run_cmd
 
     if plat == "darwin":
-        groups, _, _, has_hw_key = _discover_mac_targets(user_home, user_tmp, include_cli, include_keychain, runner)
-        running = _find_mac_running_claude_pids(runner)
+        groups, _, _, has_hw_key, browser_tcc_denied = _discover_mac_targets(
+            user_home, user_tmp, include_cli, include_keychain, include_browsers, runner
+        )
+        running = list(_find_mac_running_claude_pids(runner))
+        matched_browser_apps = {
+            p for grp in groups for it in grp["items"] for p in it.get("_browser_procs", ())
+            if p not in {"cookied", "com.apple.WebKit.Networking"}
+        }
+        if matched_browser_apps:
+            seen_pids = {pid for pid, _ in running}
+            for pid, bname in _find_mac_running_named_pids(matched_browser_apps, runner):
+                if pid not in seen_pids:
+                    running.append((pid, bname))
+                    seen_pids.add(pid)
         running_labels = sorted({name for _, name in running})
         pub_groups, total_items, total_files, total_bytes = _public_groups(groups)
         manual_notes = list(_MANUAL_BOUNDARIES)
+        if browser_tcc_denied:
+            manual_notes.insert(0, _TCC_SAFARI_NOTE)
         if has_hw_key:
             manual_notes.insert(0, "检测到受系统保护的硬件 Keychain 条目（com.anthropic.claude.hwkey），CLI 无法直接删除，请在「钥匙串访问」中人工确认。")
         return {
@@ -667,6 +1456,8 @@ def preview_cleanup(
             "confirm_token": CONFIRM_TOKEN,
             "include_cli": bool(include_cli),
             "include_keychain": bool(include_keychain),
+            "include_browsers": bool(include_browsers),
+            "browser_tcc_denied": bool(browser_tcc_denied),
             "running_process_count": len(running),
             "running_process_names": running_labels,
             "total_items": total_items,
@@ -679,7 +1470,7 @@ def preview_cleanup(
         }
 
     if plat == "win32":
-        groups = _discover_win_targets(user_home, user_tmp, include_cli)
+        groups = _discover_win_targets(user_home, user_tmp, include_cli, include_browsers)
         pub_groups, total_items, total_files, total_bytes = _public_groups(groups)
         return {
             "platform": "windows",
@@ -687,6 +1478,8 @@ def preview_cleanup(
             "confirm_token": CONFIRM_TOKEN,
             "include_cli": bool(include_cli),
             "include_keychain": False,
+            "include_browsers": bool(include_browsers),
+            "browser_tcc_denied": False,
             "running_process_count": 0,
             "running_process_names": [],
             "total_items": total_items,
@@ -704,6 +1497,8 @@ def preview_cleanup(
         "confirm_token": CONFIRM_TOKEN,
         "include_cli": bool(include_cli),
         "include_keychain": False,
+        "include_browsers": bool(include_browsers),
+        "browser_tcc_denied": False,
         "running_process_count": 0,
         "running_process_names": [],
         "total_items": 0,
@@ -720,6 +1515,7 @@ def execute_cleanup(
     confirm: str,
     include_cli: bool = True,
     include_keychain: bool = True,
+    include_browsers: bool = True,
     *,
     home: Optional[Path] = None,
     tmpdir: Optional[Path] = None,
@@ -759,9 +1555,17 @@ def execute_cleanup(
 
     if plat == "darwin":
         stopped_processes = _stop_mac_claude_processes(runner, kill_fn=kill_fn)
-        groups, active_domains, kc_services, has_hw_key = _discover_mac_targets(
-            user_home, user_tmp, include_cli, include_keychain, runner
+        groups, active_domains, kc_services, has_hw_key, browser_tcc_denied = _discover_mac_targets(
+            user_home, user_tmp, include_cli, include_keychain, include_browsers, runner
         )
+        # Stop ONLY browsers that actually have matched risk-domain residue so they don't hold locks or flush RAM cache back
+        browser_procs = {p for grp in groups for it in grp["items"] for p in it.get("_browser_procs", ())}
+        app_procs = browser_procs - {"cookied"}
+        if app_procs:
+            stopped_processes += _stop_mac_named_processes(app_procs, runner, kill_fn=kill_fn)
+        if "cookied" in browser_procs:
+            stopped_processes += _stop_mac_named_processes({"cookied"}, runner, kill_fn=kill_fn)
+
         # Flush cfprefsd (normal + currentHost ByHost) BEFORE deleting plist files so cfprefsd won't rewrite them.
         for dom in _MAC_DEFAULTS_DOMAINS:
             rc_std, _, _ = runner(["/usr/bin/defaults", "delete", dom], 4)
@@ -784,9 +1588,8 @@ def execute_cleanup(
                         removed_bytes += item["size_bytes"]
                     else:
                         failed_items.append({"label": item["label"], "reason": reason})
-                elif kind == "path":
-                    real_p = item["_real_path"]
-                    ok, reason = _safe_remove_path(real_p, allowed_roots)
+                elif kind in ("path", "browser_path", "webkit_origin_dir", "browser_sqlite", "safari_binarycookies"):
+                    ok, reason = _execute_fs_or_browser_item(item, allowed_roots)
                     if ok:
                         removed_items += 1
                         removed_files += item["file_count"]
@@ -814,6 +1617,8 @@ def execute_cleanup(
                     else:
                         failed_items.append({"label": item["label"], "reason": "keychain_delete_failed"})
 
+        if browser_tcc_denied:
+            manual_notes.insert(0, _TCC_SAFARI_NOTE)
         if has_hw_key:
             manual_notes.insert(0, "本机存在受系统保护的硬件 Keychain 条目（com.anthropic.claude.hwkey），需在「钥匙串访问」中人工确认。")
 
@@ -822,13 +1627,18 @@ def execute_cleanup(
             rc, _, _ = runner(["taskkill", "/F", "/IM", img], 5)
             if rc == 0:
                 stopped_processes += 1
-        groups = _discover_win_targets(user_home, user_tmp, include_cli)
+        groups = _discover_win_targets(user_home, user_tmp, include_cli, include_browsers)
+        browser_procs = sorted({p for grp in groups for it in grp["items"] for p in it.get("_browser_procs", ())})
+        for img in browser_procs:
+            rc, _, _ = runner(["taskkill", "/F", "/IM", img], 5)
+            if rc == 0:
+                stopped_processes += 1
         appdata = Path(os.environ.get("APPDATA") or (user_home / "AppData/Roaming"))
         localappdata = Path(os.environ.get("LOCALAPPDATA") or (user_home / "AppData/Local"))
         allowed_roots = [user_home, user_tmp, appdata, localappdata]
         for grp in groups:
             for item in grp["items"]:
-                ok, reason = _safe_remove_path(item["_real_path"], allowed_roots)
+                ok, reason = _execute_fs_or_browser_item(item, allowed_roots)
                 if ok:
                     removed_items += 1
                     removed_files += item["file_count"]
@@ -839,6 +1649,7 @@ def execute_cleanup(
     post = preview_cleanup(
         include_cli=include_cli,
         include_keychain=include_keychain,
+        include_browsers=include_browsers,
         home=user_home,
         tmpdir=user_tmp,
         platform_name=plat,
