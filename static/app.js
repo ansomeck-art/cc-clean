@@ -54,6 +54,8 @@
     if (localInterval && [50, 100, 250, 500].includes(prefs.local_interval_ms)) localInterval.value = String(prefs.local_interval_ms);
     const protectionMode = $("protectionMode");
     if (protectionMode && ["alert", "hard_leak"].includes(prefs.protection_mode)) protectionMode.value = prefs.protection_mode;
+    const networkMode = $("networkMode");
+    if (networkMode && ["local_tun", "gateway"].includes(prefs.network_mode)) networkMode.value = prefs.network_mode;
     const mode = $("runModeBadge");
     if (mode) mode.textContent = prefs.run_mode === "menubar" ? "菜单栏常驻模式" : "CLI 终端模式";
   }
@@ -1657,7 +1659,7 @@
       .map((ev) => {
         const st = ev.anomaly ? "FAIL" : "PASS";
         const rowCls = ev.anomaly ? "row-danger" : "";
-        const tunTxt = ev.utun_up ? "在线" : "离线";
+        const tunTxt = ev.network_mode === "gateway" ? "网关模式" : (ev.utun_up ? "在线" : "离线");
         const reasonTxt = ev.anomaly_reasons && ev.anomaly_reasons.length ? ev.anomaly_reasons.join("；") : "正常";
         return `<tr class="${rowCls}">
           <td class="mono">${escapeHtml((ev.timestamp || "").replace("T", " "))}</td>
@@ -2487,6 +2489,9 @@
   });
   if ($("protectionMode")) $("protectionMode").addEventListener("change", () => {
     savePreferences({ protection_mode: $("protectionMode").value });
+  });
+  if ($("networkMode")) $("networkMode").addEventListener("change", async () => {
+    if (await savePreferences({ network_mode: $("networkMode").value })) runFullScan();
   });
   if ($("notifyEnabled")) $("notifyEnabled").addEventListener("change", () => {
     savePreferences({ notify_enabled: $("notifyEnabled").checked });

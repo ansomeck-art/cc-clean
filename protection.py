@@ -48,6 +48,11 @@ HARD_LEAK_REASONS = frozenset(('restricted_egress', 'ipv4_bypass', 'ipv6_bypass'
                                'connection_route_bypass', 'telemetry_cn_country',
                                'telemetry_cn_locale', 'telemetry_cn_timezone'))
 PENDING_REASONS = frozenset(('remote_pending', 'wake_pending', 'route_pending', 'telemetry_pending'))
+# 'local_tun': this Mac runs the proxy (Clash/Hako TUN) and every public route must go through utun.
+# 'gateway': a router/side-router proxies this Mac transparently; a physical default route is expected,
+# so "route not via utun" is not a leak. Real egress is verified by the public pulse instead.
+NETWORK_MODES = ('local_tun', 'gateway')
+GATEWAY_IGNORED_REASONS = frozenset(('ipv4_bypass', 'tun_down'))
 
 TELEMETRY_COVERAGE = '8 组固定来源；地区字段、日志码及元数据分开观察；不读取 Cookie 值、设备 ID、MCP 配置内容或离线队列正文'
 TELEMETRY_REASONS = frozenset(code for code in REASONS if code.startswith('telemetry_') and code != 'telemetry_pending')
@@ -81,6 +86,7 @@ class FastProtector:
         if kill_policy not in KILL_POLICIES:
             raise ValueError('unknown kill policy')
         self._kill_policy = kill_policy
+        self._network_mode = 'local_tun'
         self.supported = sys.platform == 'darwin' if supported is None else supported
         self.network_factory, self.process_factory = network_factory, process_factory
         self.telemetry_factory = telemetry_factory
@@ -123,6 +129,7 @@ class FastProtector:
         self._last_failed_action = None
 
     def set_callback(self, callback):
+        self._state.setdefault('network_mode', self._network_mode)
         self.callback = callback
 
     def set_kill_policy(self, policy):
@@ -143,6 +150,28 @@ class FastProtector:
     def kill_policy(self):
         with self._lock:
             return self._kill_policy
+
+    def set_network_mode(self, mode):
+        """Select whether this Mac's own TUN is required ('local_tun') or a router proxies it ('gateway')."""
+        if mode not in NETWORK_MODES:
+            raise ValueError('unknown network mode')
+        with self._action_lock:
+            with self._lock:
+                changed = mode != self._network_mode
+                self._network_mode = mode
+                self._state['network_mode'] = mode
+                if changed:
+                    self._last_failed_action = None
+                    self._last_local_safe = self._last_fingerprint = None
+                    self._remote, self._remote_at = None, None
+                    self._remote_after = self.clock()
+        if changed:
+            self._refresh.set()
+            self._enqueue()
+
+    def network_mode(self):
+        with self._lock:
+            return self._network_mode
 
     def _pause_file_status(self):
         """Caller holds the state lock; old evidence never looks active after stop."""
@@ -312,7 +341,7 @@ class FastProtector:
                     codes.append('restricted_egress')
                 if '出口进入受限地区' in (event.get('anomaly_reasons') or []):
                     codes.append('restricted_egress')
-                if not event.get('utun_up'):
+                if not event.get('utun_up') and self._network_mode != 'gateway':
                     codes.append('tun_down')
                 if event.get('changed_ip'):
                     codes.append('ip_changed')
@@ -492,6 +521,21 @@ class FastProtector:
                 codes = ['kernel_unknown']
         except Exception:
             local, codes = {}, ['kernel_unknown']
+        with self._lock:
+            gateway = self._network_mode == 'gateway'
+        if gateway:
+            # A router proxies this Mac: a physical default route is the expected path, not a bypass.
+            codes = [code for code in codes if code not in GATEWAY_IGNORED_REASONS]
+            if isinstance(local, dict) and local:
+                local = dict(local, safe=not codes)
+            if connection_blocked:
+                # Every Claude socket routes via the physical NIC by design; clear the latch without acting.
+                if self.connection_acknowledge is not None:
+                    try:
+                        self.connection_acknowledge(connection_sequence)
+                    except Exception:
+                        pass
+                connection_blocked = False
         codes.extend(code for code in telemetry['reason_codes'] if code in TELEMETRY_RISK_REASONS)
         if connection_blocked:
             codes.append('connection_route_bypass')

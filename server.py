@@ -1587,6 +1587,7 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         target_code = "SG"
     target_cfg = TARGETS[target_code]
     stealth_mode = not bool(probe_anthropic)
+    gateway_mode = get_prefs().get("network_mode") == "gateway"
 
     cf_domains = ["one.one.one.one"] if stealth_mode else list(DOMAIN_CONSISTENCY_DOMAINS)
 
@@ -2393,7 +2394,8 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         or win_phys_v6_routes
     )
     clash_chks_v6 = (cat_clash.get("checks") or []) if isinstance(cat_clash, dict) else []
-    proxy_v6_chks = [c for c in clash_chks_v6 if str(c.get("id") or "").endswith("_ipv6") or c.get("id") == "clash_ipv6"]
+    proxy_v6_chks = [] if gateway_mode else [
+        c for c in clash_chks_v6 if str(c.get("id") or "").endswith("_ipv6") or c.get("id") == "clash_ipv6"]
     proxy_v6_enabled = any(c.get("status") == "WARN" for c in proxy_v6_chks)
     proxy_v6_disabled = bool(proxy_v6_chks) and all(c.get("status") == "PASS" for c in proxy_v6_chks)
     v6_live_ip = ""
@@ -2405,7 +2407,8 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
             v6_live_loc = (_vp.get("loc") or "").upper()
 
     nic_label = "未关闭" if nic_v6_not_off else ("已关闭" if (mac_v6_chk and mac_v6_chk.get("status") == "PASS") or not IS_MACOS else "未知")
-    proxy_label = "未禁用(开启)" if proxy_v6_enabled else ("已禁用" if proxy_v6_disabled else "未显式配置")
+    proxy_label = ("由路由器负责" if gateway_mode else
+                   ("未禁用(开启)" if proxy_v6_enabled else ("已禁用" if proxy_v6_disabled else "未显式配置")))
     ext_label = f"仍可通 ({v6_live_ip}/{v6_live_loc or '?'})" if v6_live_ip else "不可达(纯IPv4)"
     v6_summary_obs = f"系统网卡={nic_label} | 代理软件={proxy_label} | 外网IPv6={ext_label}"
 
@@ -2587,6 +2590,8 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         "os_system": cat_os_sys,
         "claude_residue": cat_residue,
     }
+    if gateway_mode:
+        _apply_gateway_mode(categories)
 
     summary = current_scan_summary(categories)
     duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -2610,6 +2615,43 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         **summary,
         "preflight_gate": preflight_gate,
     }
+
+
+# Checks that only make sense when this computer itself runs the proxy (local TUN).
+_GATEWAY_RELAXED_IDS = frozenset((
+    "mac_nwi_priority", "killswitch_routes", "win_sys_proxy", "claude_traffic_coverage",
+))
+
+
+def _apply_gateway_mode(categories: Dict[str, Any]) -> None:
+    """Router/side-router proxy mode: a physical default route and absent local TUN are expected.
+
+    Local-TUN-only checks and local proxy-client config checks become informational; real
+    egress safety stays enforced by public exit country/IP, DNS, IPv6, UDP/WebRTC checks.
+    """
+    for cat_id, cat in categories.items():
+        if not isinstance(cat, dict):
+            continue
+        for chk in cat.get("checks") or []:
+            cid = str(chk.get("id") or "")
+            local_proxy_cfg = cat_id == "clash_proxy" and (cid.startswith("proxy_") or cid.startswith("clash_")) \
+                and cid != "proxy_discovery"
+            if (cid in _GATEWAY_RELAXED_IDS or local_proxy_cfg) and chk.get("status") in {"FAIL", "WARN"}:
+                chk["status"] = "INFO"
+                chk["severity"] = "low"
+                chk["observed"] = "网关模式（仅供参考）：" + str(chk.get("observed") or "")
+                chk["detail"] = ("已选择「路由器/网关代理」模式：本机无需 TUN 或本机代理软件，物理网卡默认路由属正常；"
+                                 "实际出口安全以出口国家/IP、DNS、IPv6 与 WebRTC 检测为准。原判定：" + str(chk.get("detail") or ""))
+                chk["fix_advice"] = ""
+                chk["fix_cmd"] = ""
+    leaks = categories.get("routing_leaks")
+    if isinstance(leaks, dict):
+        leaks.setdefault("checks", []).insert(0, make_check(
+            "network_mode", "网络模式：路由器 / 网关代理", "INFO",
+            "本机不运行代理，由路由器（旁路由）透明代理",
+            "已关闭「本机必须有 TUN」类判定；出口是否安全由公网出口国家/IP、IP 跳变、DNS、IPv6、UDP/WebRTC 等检测判断。"
+            "请确保路由器对这台电脑使用全局单出口、关闭 IPv6 下发并使用海外 DNS。",
+        ))
 
 
 def build_preflight_gate(
@@ -2800,10 +2842,13 @@ def build_preflight_gate(
 RUN_MODE = "cli"
 NATIVE_READY = False
 PREFS_DEFAULTS = {"target": "US", "interval_sec": 30, "auto_start_monitor": True, "notify_enabled": True,
-                  "protection_enabled": IS_MACOS, "local_interval_ms": 100, "protection_mode": "alert"}
+                  "protection_enabled": IS_MACOS, "local_interval_ms": 100, "protection_mode": "alert",
+                  "network_mode": "local_tun"}
 # 'alert': observe and notify only. 'hard_leak': terminate Claude only on an explicit,
 # observed leak (restricted egress, TUN/route bypass, CN fields in Claude's own files).
 PROTECTION_MODES = ("alert", "hard_leak")
+# 'local_tun': this computer runs the proxy (Clash/Hako TUN). 'gateway': a router proxies it transparently.
+NETWORK_MODES = ("local_tun", "gateway")
 _PREFS_LOCK = threading.RLock()
 _PREFS = dict(PREFS_DEFAULTS)
 PULSE_LOCK = threading.Lock()
@@ -2845,6 +2890,8 @@ def _validate_prefs(changes):
             raise ValueError("preference must be boolean")
     if "protection_mode" in result and result["protection_mode"] not in PROTECTION_MODES:
         raise ValueError("protection mode must be alert or hard_leak")
+    if "network_mode" in result and result["network_mode"] not in NETWORK_MODES:
+        raise ValueError("network mode must be local_tun or gateway")
     return result
 
 
@@ -2945,6 +2992,7 @@ def _run_pulse(target_code: str, wake_detected: bool = False) -> Dict[str, Any]:
     loc = trace.get("loc", "").upper()
     colo = trace.get("colo", "").upper()
     ok = bool(trace.get("ok") and ip)
+    gateway_mode = get_prefs().get("network_mode") == "gateway"
 
     with HISTORY_LOCK:
         prev = next((e for e in reversed(PULSE_HISTORY) if e.get("target") == target_code), None)
@@ -2959,7 +3007,7 @@ def _run_pulse(target_code: str, wake_detected: bool = False) -> Dict[str, Any]:
             anomaly_reasons.append(f"地区不匹配({loc} != {target_code})")
         if loc in RESTRICTED_COUNTRIES or colo in RESTRICTED_COLOS:
             anomaly_reasons.append("出口进入受限地区")
-        if not utun_up:
+        if not utun_up and not gateway_mode:
             anomaly_reasons.append("TUN隧道离线")
         if changed_ip:
             anomaly_reasons.append(f"IP跳变({prev['ip']} -> {ip})")
@@ -2974,6 +3022,7 @@ def _run_pulse(target_code: str, wake_detected: bool = False) -> Dict[str, Any]:
             "latency_ms": trace.get("latency_ms", 0),
             "utun_up": utun_up,
             "utun_ips": utun_ips,
+            "network_mode": "gateway" if gateway_mode else "local_tun",
             "changed_ip": changed_ip,
             "changed_loc": changed_loc,
             "wake_detected": wake_detected,
@@ -3076,6 +3125,13 @@ class MonitorController:
 
     def _apply_kill_policy(self, prefs):
         """Never let a missing/invalid preference fall back to the fail-closed library default."""
+        net_setter = getattr(self.protection, "set_network_mode", None)
+        if callable(net_setter):
+            net_mode = prefs.get("network_mode")
+            try:
+                net_setter(net_mode if net_mode in NETWORK_MODES else "local_tun")
+            except Exception:
+                pass
         setter = getattr(self.protection, "set_kill_policy", None)
         if not callable(setter):
             return

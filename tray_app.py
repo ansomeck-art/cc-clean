@@ -81,7 +81,7 @@ def status_view(snapshot):
             cadence += ' · 后台连接: ' + connection_label
         return dict(state=state, title=title, status=status, tunnel=cadence)
     return dict(state=state, title=title, status=status,
-                tunnel=f"隧道: {tunnel} {'在线' if latest.get('utun_up') else '离线/未知'} · 每 {snapshot.get('interval_sec', 30)}s" + (' 守护中' if snapshot.get('running') else ' 已暂停'))
+                tunnel=f"隧道: {tunnel} {'网关模式' if latest.get('network_mode') == 'gateway' else ('在线' if latest.get('utun_up') else '离线/未知')} · 每 {snapshot.get('interval_sec', 30)}s" + (' 守护中' if snapshot.get('running') else ' 已暂停'))
 
 
 class NotificationGate:

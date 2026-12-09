@@ -205,6 +205,12 @@
             <option value="hard_leak">仅明确泄漏时强退 Claude</option>
           </select>
         </label>
+        <label class="select-wrap" for="networkMode"><span>网络模式</span>
+          <select id="networkMode" title="本机开 Clash/Hako TUN 选第一项；路由器/旁路由翻墙、本机不开代理选第二项">
+            <option value="local_tun" selected>本机代理（Clash/Hako TUN）</option>
+            <option value="gateway">路由器 / 网关代理（本机不开代理）</option>
+          </select>
+        </label>
         <label class="select-wrap" for="localGuardInterval"><span>本地检测</span>
           <select id="localGuardInterval"><option value="50">50 毫秒</option><option value="100" selected>100 毫秒</option><option value="250">250 毫秒</option><option value="500">500 毫秒</option></select>
         </label>
