@@ -125,6 +125,33 @@ class GatewayServerTests(unittest.TestCase):
         self.assertNotIn("TUN隧道离线", event["anomaly_reasons"])
         self.assertEqual(event["network_mode"], "gateway")
 
+    def test_detect_recommends_local_tun_when_proxy_process_runs(self):
+        ps_out = ("/Applications/Clash.app/Contents/MacOS/Clash\n"
+                  "/Applications/RegionGuard.app/Contents/MacOS/RegionGuard\n/usr/sbin/cfprefsd\n")
+        with patch.object(server, "IS_WINDOWS", False), patch.object(server, "IS_MACOS", True), \
+             patch.object(server, "run_cmd", return_value=(0, ps_out, "")), \
+             patch.object(server.mac_platform, "mac_check_tun_details", return_value={"tun_up": True}):
+            det = server.detect_network_mode()
+        self.assertEqual(det["recommended"], "local_tun")
+        self.assertEqual(det["proxy_clients"], ["Clash"])
+        self.assertNotIn("/Applications", str(det))  # no paths leak
+
+    def test_detect_recommends_gateway_when_nothing_local(self):
+        with patch.object(server, "IS_WINDOWS", False), patch.object(server, "IS_MACOS", True), \
+             patch.object(server, "run_cmd", return_value=(0, "/usr/sbin/cfprefsd\n/sbin/launchd\n", "")), \
+             patch.object(server.mac_platform, "mac_check_tun_details", return_value={"tun_up": False}):
+            det = server.detect_network_mode()
+        self.assertEqual(det["recommended"], "gateway")
+        self.assertFalse(det["local_proxy_running"])
+
+    def test_consistency_check_flags_wrong_mode(self):
+        running = {"local_proxy_running": True, "reason": "检测到本机正在运行 Clash"}
+        idle = {"local_proxy_running": False, "reason": "本机未发现代理"}
+        self.assertEqual(server.network_mode_consistency_check("gateway", running)["status"], "WARN")
+        self.assertEqual(server.network_mode_consistency_check("local_tun", idle)["status"], "INFO")
+        self.assertEqual(server.network_mode_consistency_check("local_tun", running)["status"], "PASS")
+        self.assertEqual(server.network_mode_consistency_check("gateway", idle)["status"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

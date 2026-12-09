@@ -2592,6 +2592,12 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
     }
     if gateway_mode:
         _apply_gateway_mode(categories)
+    try:
+        _detection = detect_network_mode()
+        categories["routing_leaks"]["checks"].insert(
+            0, network_mode_consistency_check("gateway" if gateway_mode else "local_tun", _detection))
+    except Exception:
+        pass
 
     summary = current_scan_summary(categories)
     duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -2615,6 +2621,88 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         **summary,
         "preflight_gate": preflight_gate,
     }
+
+
+# Local proxy / VPN client process keywords (matched case-insensitively on process basename only).
+_LOCAL_PROXY_KEYWORDS = (
+    ("clash", "Clash"), ("mihomo", "Mihomo"), ("surge", "Surge"), ("shadowrocket", "Shadowrocket"),
+    ("stash", "Stash"), ("sing-box", "sing-box"), ("singbox", "sing-box"), ("hiddify", "Hiddify"),
+    ("v2ray", "V2Ray"), ("xray", "Xray"), ("quantumult", "Quantumult"), ("loon", "Loon"),
+    ("nekoray", "NekoRay"), ("flclash", "FlClash"), ("trojan", "Trojan"), ("shadowsocks", "Shadowsocks"),
+    ("wireguard", "WireGuard"), ("openvpn", "OpenVPN"), ("expressvpn", "ExpressVPN"), ("nordvpn", "NordVPN"),
+    ("astrill", "Astrill"), ("letsvpn", "LetsVPN"),
+)
+
+
+def detect_network_mode() -> Dict[str, Any]:
+    """Read-only recommendation: is a proxy/VPN client running on THIS computer?
+
+    Only generic client labels leave this function (no paths, node names or ports). This is a
+    recommendation for the user's explicit choice; it never switches modes silently, because a
+    crashed local tunnel must stay a visible leak rather than be reinterpreted as gateway mode.
+    """
+    clients: List[str] = []
+    if IS_WINDOWS:
+        rc, out, _ = run_cmd(["tasklist", "/FO", "CSV", "/NH"], timeout=5)
+        names = [line.split('","')[0].strip('"') for line in (out or "").splitlines() if line.strip()] if rc == 0 else []
+    else:
+        rc, out, _ = run_cmd(["/bin/ps", "-axo", "comm="], timeout=4)
+        names = [os.path.basename(line.strip()) for line in (out or "").splitlines() if line.strip()] if rc == 0 else []
+    for name in names:
+        low = name.lower()
+        if "regionguard" in low:
+            continue
+        for key, label in _LOCAL_PROXY_KEYWORDS:
+            if key in low and label not in clients:
+                clients.append(label)
+    tun_up = False
+    try:
+        if IS_WINDOWS and win_platform is not None:
+            tun_up = bool(win_platform.win_check_tun_details().get("tun_up"))
+        elif IS_MACOS:
+            tun_up = bool(mac_platform.mac_check_tun_details(run_cmd).get("tun_up"))
+        else:
+            tun_up = bool(_check_tun_cross_platform()[0])
+    except Exception:
+        tun_up = False
+    local_running = bool(clients or tun_up)
+    if clients and tun_up:
+        reason = f"检测到本机正在运行 {'/'.join(clients[:3])}，且 TUN 虚拟网卡已接管路由"
+    elif clients:
+        reason = f"检测到本机正在运行 {'/'.join(clients[:3])}（未确认 TUN 接管）"
+    elif tun_up:
+        reason = "检测到本机 TUN 虚拟网卡已接管路由"
+    else:
+        reason = "本机未发现代理/VPN 程序或 TUN 虚拟网卡，可能由路由器/旁路由翻墙"
+    return {
+        "recommended": "local_tun" if local_running else "gateway",
+        "local_proxy_running": local_running,
+        "proxy_clients": clients[:6],
+        "tun_up": tun_up,
+        "reason": reason,
+        "current": get_prefs().get("network_mode", "local_tun"),
+    }
+
+
+def network_mode_consistency_check(mode: str, detection: Dict[str, Any]) -> Dict[str, Any]:
+    running = bool(detection.get("local_proxy_running"))
+    obs = f"当前={'路由器/网关代理' if mode == 'gateway' else '本机代理'} | 识别：{detection.get('reason', '未知')}"
+    if mode == "gateway" and running:
+        return make_check(
+            "network_mode_consistency", "网络模式选择与本机实际情况是否一致", "WARN", obs,
+            "你选择了「路由器/网关代理」，但本机仍在运行代理/VPN 程序或 TUN。若实际仍靠本机翻墙，"
+            "网关模式会放宽 TUN 相关检测，可能漏报本机隧道掉线。",
+            "若本机仍在用 Clash 等翻墙，请把网络模式切回「本机代理」；若已改用路由器翻墙，请退出本机代理软件。",
+            severity="high",
+        )
+    if mode == "local_tun" and not running:
+        return make_check(
+            "network_mode_consistency", "网络模式选择与本机实际情况是否一致", "INFO", obs,
+            "你选择了「本机代理」，但本机未发现代理程序或 TUN。若你已改用路由器翻墙，请切换到「路由器/网关代理」模式，"
+            "否则 TUN 相关检测会持续报红；若本机代理意外退出，请立即重新打开。",
+        )
+    return make_check("network_mode_consistency", "网络模式选择与本机实际情况是否一致", "PASS", obs,
+                      "所选网络模式与本机检测到的代理运行情况一致。")
 
 
 # Checks that only make sense when this computer itself runs the proxy (local TUN).
@@ -3448,6 +3536,11 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                 items = list(PULSE_HISTORY)
                 baseline = BASELINE_IP
             self._send_json(200, {"items": items, "baseline_ip": baseline})
+        elif path == "/api/network/detect":
+            try:
+                self._send_json(200, detect_network_mode())
+            except Exception:
+                self._send_json(500, {"error": "网络模式识别失败"})
         elif path == "/api/prefs":
             self._send_json(200, get_prefs())
         elif path == "/api/monitor/status":

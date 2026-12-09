@@ -40,6 +40,7 @@
           <input type="checkbox" id="probeAnthropicToggle" /> 主动连测 Anthropic 域名
         </label>
         <button id="scanBtn" class="btn btn-primary">立即全面扫描</button>
+        <button id="nmReopenBtn" class="btn btn-secondary" title="重新弹出网络模式选择">切换网络模式</button>
         <button id="topCleanupBtn" class="btn btn-danger">一键清理 Claude 环境</button>
         <button id="exportBtn" class="btn btn-secondary" disabled>导出脱敏 JSON</button>
       </div>
@@ -47,6 +48,36 @@
 
     <!-- Alert Banner (hidden by default) -->
     <div id="alertBanner" class="alert-banner hidden" role="alert"></div>
+
+    <!-- Network Mode Selection (shown on open, before the first scan) -->
+    <div id="networkModeModal" class="nm-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="nmTitle">
+      <div class="nm-dialog">
+        <h2 id="nmTitle">开始扫描前，请先选择网络模式</h2>
+        <p id="nmDetect" class="nm-detect">正在自动识别本机代理状态...</p>
+        <div class="nm-options">
+          <label class="nm-option" id="nmOptLocal">
+            <input type="radio" name="nmMode" value="local_tun" />
+            <strong>本机代理（Clash / Hako TUN）</strong>
+            <span>这台电脑自己开着翻墙软件，并打开了 TUN 虚拟网卡。</span>
+            <em id="nmRecLocal" class="nm-rec hidden">推荐</em>
+          </label>
+          <label class="nm-option" id="nmOptGateway">
+            <input type="radio" name="nmMode" value="gateway" />
+            <strong>路由器 / 旁路由翻墙（本机不开代理）</strong>
+            <span>由路由器给这台电脑透明翻墙，电脑上不运行任何 VPN / 代理软件。</span>
+            <em id="nmRecGateway" class="nm-rec hidden">推荐</em>
+          </label>
+        </div>
+        <div class="nm-warning">
+          <strong>⚠️ 开通 Claude 会员（Pro / Max）后，强烈建议改用路由器翻墙</strong>
+          <p>特别是要用桌面端 <b>Cowork 本地虚拟机</b>时<b>必须</b>用路由器翻墙、本机不开任何 VPN / TUN：Cowork 虚拟机和本机 TUN 冲突启动失败时，Claude 会把系统 VPN 状态（<code class="mono">vpn_active</code>）一起上报。只用网页版、普通对话或 Claude Code 时，本机 TUN 也可以。</p>
+        </div>
+        <div class="nm-actions">
+          <label class="notify-toggle"><input type="checkbox" id="nmRemember" /> 记住选择，下次打开不再询问</label>
+          <button id="nmConfirm" class="btn btn-primary" disabled>确认并开始扫描</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Pre-Flight Hard-Fact Gate (Backend + Browser Live Merge) -->
     <section id="preflightGate" class="preflight-gate hidden" aria-live="polite">

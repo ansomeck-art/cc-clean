@@ -20,6 +20,8 @@
   let pulseJumpCount = 0;
   let pulseWakeCount = 0;
   let prefsReady = Promise.resolve();
+  let networkModeGate = Promise.resolve();
+  const NM_REMEMBER_KEY = "region_guard_network_mode_remember_v1";
   let preferenceVersion = 0;
   let preferenceQueue = Promise.resolve();
   let preferenceSaving = false;
@@ -1582,6 +1584,7 @@
 
   async function runFullScan() {
     await prefsReady;
+    await networkModeGate;
     const generation = ++scanGeneration;
     const btn = $("scanBtn");
     const target = $("targetSelect").value;
@@ -2491,7 +2494,70 @@
     savePreferences({ protection_mode: $("protectionMode").value });
   });
   if ($("networkMode")) $("networkMode").addEventListener("change", async () => {
-    if (await savePreferences({ network_mode: $("networkMode").value })) runFullScan();
+    const chosen = $("networkMode").value;
+    if (await savePreferences({ network_mode: chosen })) {
+      try { if (localStorage.getItem(NM_REMEMBER_KEY)) localStorage.setItem(NM_REMEMBER_KEY, chosen); } catch (_) {}
+      runFullScan();
+    }
+  });
+
+  function initNetworkModeGate() {
+    const modal = $("networkModeModal");
+    // Only a real DOM dialog may block scanning; headless/test harness elements resolve immediately.
+    if (!modal || typeof modal.querySelectorAll !== "function") return Promise.resolve();
+    let remembered = "";
+    try { remembered = localStorage.getItem(NM_REMEMBER_KEY) || ""; } catch (_) {}
+    if (["local_tun", "gateway"].includes(remembered)) return Promise.resolve();
+    return new Promise((resolve) => {
+      modal.classList.remove("hidden");
+      const radios = Array.from(modal.querySelectorAll('input[name="nmMode"]'));
+      const confirmBtn = $("nmConfirm");
+      const select = (value) => {
+        radios.forEach((r) => {
+          r.checked = r.value === value;
+          const opt = typeof r.closest === "function" ? r.closest(".nm-option") : null;
+          if (opt) opt.classList.toggle("selected", r.checked);
+        });
+        if (confirmBtn) confirmBtn.disabled = !value;
+      };
+      radios.forEach((r) => r.addEventListener("change", () => select(r.value)));
+      prefsReady.then(() => {
+        const cur = confirmedPreferences && confirmedPreferences.network_mode;
+        if (cur && !radios.some((r) => r.checked)) select(cur);
+      });
+      requestLocalJson("/api/network/detect", {}, 8000).then((d) => {
+        const recName = d.recommended === "gateway" ? "路由器 / 旁路由翻墙" : "本机代理";
+        if ($("nmDetect")) $("nmDetect").textContent = `自动识别：${d.reason || "未知"} → 推荐「${recName}」（可手动修改）`;
+        if ($("nmRecLocal")) $("nmRecLocal").classList.toggle("hidden", d.recommended !== "local_tun");
+        if ($("nmRecGateway")) $("nmRecGateway").classList.toggle("hidden", d.recommended !== "gateway");
+        if (["local_tun", "gateway"].includes(d.recommended)) select(d.recommended);
+      }).catch(() => {
+        if ($("nmDetect")) $("nmDetect").textContent = "自动识别失败，请根据实际情况手动选择。";
+      });
+      if (confirmBtn) confirmBtn.addEventListener("click", async () => {
+        const picked = radios.find((r) => r.checked);
+        if (!picked) return;
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = "正在保存...";
+        const saved = await savePreferences({ network_mode: picked.value });
+        if (!saved) {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "保存失败，点击重试";
+          return;
+        }
+        try {
+          if ($("nmRemember") && $("nmRemember").checked) localStorage.setItem(NM_REMEMBER_KEY, picked.value);
+          else localStorage.removeItem(NM_REMEMBER_KEY);
+        } catch (_) {}
+        modal.classList.add("hidden");
+        resolve();
+      });
+    });
+  }
+
+  if ($("nmReopenBtn")) $("nmReopenBtn").addEventListener("click", () => {
+    try { localStorage.removeItem(NM_REMEMBER_KEY); } catch (_) {}
+    if (typeof location !== "undefined" && location && typeof location.reload === "function") location.reload();
   });
   if ($("notifyEnabled")) $("notifyEnabled").addEventListener("change", () => {
     savePreferences({ notify_enabled: $("notifyEnabled").checked });
@@ -2549,6 +2615,7 @@
   if ($("localGuardInterval")) $("localGuardInterval").disabled = true;
   if ($("protectionMode")) $("protectionMode").disabled = true;
   prefsReady = refreshPreferences();
+  networkModeGate = initNetworkModeGate();
   monitorPollTimer = setInterval(() => {
     refreshPreferences();
     refreshMonitorStatus();
