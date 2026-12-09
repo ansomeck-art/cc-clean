@@ -472,6 +472,21 @@ class ReverseReportGuardsTests(unittest.TestCase):
         self.assertNotIn("RegionGuard", server.RegionGuardHandler.server_version)
         self.assertEqual(server.RegionGuardHandler.sys_version, "")
 
+    def test_proxy_and_global_ipv6_disabled_checks(self):
+        # 1) mac_audit_proxy detects ipv6: true as WARN/high and ipv6: false as PASS
+        cfg_dir = self.home / ".config/clash"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = cfg_dir / "config.yaml"
+        cfg_path.write_text("mode: global\nipv6: true\n", encoding="utf-8")
+        rep_on = mac_platform.mac_audit_proxy(lambda *a, **k: (0, "", ""), self.home)
+        v6_on = next(c for c in rep_on["checks"] if c["id"].endswith("_ipv6"))
+        self.assertEqual((v6_on["status"], v6_on["severity"]), ("WARN", "high"))
+
+        cfg_path.write_text("mode: global\nipv6: false\n", encoding="utf-8")
+        rep_off = mac_platform.mac_audit_proxy(lambda *a, **k: (0, "", ""), self.home)
+        v6_off = next(c for c in rep_off["checks"] if c["id"].endswith("_ipv6"))
+        self.assertEqual(v6_off["status"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

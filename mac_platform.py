@@ -318,7 +318,37 @@ def mac_audit_proxy(run_cmd_fn, home=None):
                                     f"enable={parsed['tun_enable']}; strict-route={parsed['tun_strict_route']}; auto-route={parsed['tun_auto_route']}", "仅为配置意图，实际接管需对照内核路由。", "high" if not strict else "low"))
             dns = sum((parsed[k] for k in ("dns_nameserver", "dns_default_nameserver", "dns_proxy_server_nameserver", "dns_fallback")), [])
         else:
+            native = {}
             dns = parsed["dns"]
+        cfg_v6 = parsed.get("ipv6")
+        rt_v6 = native.get("ipv6") if isinstance(native, dict) else None
+        if rt_v6 is True or (rt_v6 is None and cfg_v6 is True):
+            v6_item = check(
+                prefix + "ipv6",
+                label + " IPv6 禁用状态",
+                "WARN",
+                "IPv6 未禁用（" + ("运行时 ipv6=True" if rt_v6 is True else "配置 ipv6=true") + "）",
+                "代理客户端开启了 IPv6 转发；连接双栈代理节点时可能对外暴露与 IPv4 归属地/ASN 不一致的机房 IPv6，建议彻底关闭代理 IPv6。",
+                "high",
+            )
+            v6_item["fix_advice"] = "在代理客户端设置中关闭 IPv6（设置 ipv6: false 与 dns.ipv6: false），强制纯 IPv4 单出口。"
+            checks.append(v6_item)
+        elif rt_v6 is False or (rt_v6 is None and cfg_v6 is False):
+            checks.append(check(
+                prefix + "ipv6",
+                label + " IPv6 禁用状态",
+                "PASS",
+                "已禁用（ipv6=false）",
+                "代理客户端已关闭 IPv6 转发，仅走纯 IPv4 出口。",
+            ))
+        else:
+            checks.append(check(
+                prefix + "ipv6",
+                label + " IPv6 禁用状态",
+                "INFO",
+                "未显式声明 ipv6: false",
+                "配置文件未显式写明 ipv6: false；建议在代理客户端设置中显式关闭 IPv6。",
+            ))
         bad_dns = any(value == "system" or "国内" in value for value in dns)
         checks.append(check(prefix + "dns", label + " DNS", "WARN" if bad_dns else ("PASS" if dns else "INFO"), "system/国内上游" if bad_dns else ("独立上游(地址已脱敏)" if dns else "未知")))
         for key, title in (("direct_risk_rules", "DIRECT 风险"), ("process_direct_risks", "进程直连"),

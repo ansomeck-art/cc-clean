@@ -47,9 +47,12 @@ class HakoRuntime:
 
     def tun_state(self):
         try:
-            tun = self.read("/configs").get("tun") or {}
+            cfg = self.read("/configs")
+            tun = cfg.get("tun") or {}
+            v6 = cfg.get("ipv6")
             return {"enabled": tun.get("enable") is True,
-                    "packet_flow": tun.get("device") == "clash-packet-flow"}
+                    "packet_flow": tun.get("device") == "clash-packet-flow",
+                    "ipv6": v6 if type(v6) is bool else None}
         except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
             return {}
 

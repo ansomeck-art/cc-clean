@@ -2352,6 +2352,67 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
                 )
             )
 
+    # Consolidated End-to-End IPv6 Disabled Verification (Physical NICs + Proxy Client + Live IPv6 Channel)
+    os_chks_v6 = (cat_os_sys.get("checks") or []) if isinstance(cat_os_sys, dict) else []
+    mac_v6_chk = next((c for c in os_chks_v6 if c.get("id") == "mac_ipv6_disabled"), None)
+    nic_v6_not_off = bool(
+        (mac_v6_chk and mac_v6_chk.get("status") == "FAIL")
+        or global_v6
+        or (win_tun_details and win_tun_details.get("ipv6_default_routes"))
+    )
+    clash_chks_v6 = (cat_clash.get("checks") or []) if isinstance(cat_clash, dict) else []
+    proxy_v6_chks = [c for c in clash_chks_v6 if str(c.get("id") or "").endswith("_ipv6") or c.get("id") == "clash_ipv6"]
+    proxy_v6_enabled = any(c.get("status") == "WARN" for c in proxy_v6_chks)
+    proxy_v6_disabled = bool(proxy_v6_chks) and all(c.get("status") == "PASS" for c in proxy_v6_chks)
+    v6_live_ip = ""
+    v6_live_loc = ""
+    if v6_ok:
+        _vp = parse_cf_trace(v6_body)
+        if ":" in (_vp.get("ip") or ""):
+            v6_live_ip = _vp.get("ip", "")
+            v6_live_loc = (_vp.get("loc") or "").upper()
+
+    nic_label = "未关闭" if nic_v6_not_off else ("已关闭" if (mac_v6_chk and mac_v6_chk.get("status") == "PASS") or not IS_MACOS else "未知")
+    proxy_label = "未禁用(开启)" if proxy_v6_enabled else ("已禁用" if proxy_v6_disabled else "未显式配置")
+    ext_label = f"仍可通 ({v6_live_ip}/{v6_live_loc or '?'})" if v6_live_ip else "不可达(纯IPv4)"
+    v6_summary_obs = f"系统网卡={nic_label} | 代理软件={proxy_label} | 外网IPv6={ext_label}"
+
+    if nic_v6_not_off or (v6_live_ip and v6_live_loc != target_cfg["code"]):
+        v6_dis_sev = "critical" if (v6_live_ip and v6_live_loc in RESTRICTED_COUNTRIES) else "high"
+        leak_checks.append(
+            make_check(
+                "ipv6_fully_disabled",
+                "IPv6 全局彻底禁用核验（系统网卡 + 代理软件 + 外网通道）",
+                "FAIL",
+                v6_summary_obs,
+                "未彻底禁用 IPv6！系统物理网卡仍开启 IPv6、存在公网 IPv6 地址，或外网 IPv6 归属与目标地区不一致，浏览器 Happy Eyeballs / QUIC 可能绕过代理泄漏真实地址。",
+                "先在系统网络设置关闭全部物理网卡 IPv6，再在代理软件（Clash/路由器）中关闭 IPv6（ipv6: false）。",
+                severity=v6_dis_sev,
+            )
+        )
+    elif proxy_v6_enabled or v6_live_ip:
+        leak_checks.append(
+            make_check(
+                "ipv6_fully_disabled",
+                "IPv6 全局彻底禁用核验（系统网卡 + 代理软件 + 外网通道）",
+                "WARN",
+                v6_summary_obs,
+                "系统物理网卡已关闭 IPv6，但代理软件仍开启 IPv6（或双栈节点仍可连出 IPv6）；双栈节点的 IPv6 往往与 IPv4 归属地/ASN 不一致，建议在代理软件中一并关闭以实现 100% 纯 IPv4。",
+                "在 Clash / 代理客户端设置中关闭 IPv6 开关（设置 ipv6: false 与 dns.ipv6: false）。",
+                severity="high",
+            )
+        )
+    else:
+        leak_checks.append(
+            make_check(
+                "ipv6_fully_disabled",
+                "IPv6 全局彻底禁用核验（系统网卡 + 代理软件 + 外网通道）",
+                "PASS",
+                v6_summary_obs,
+                "系统物理网卡、代理配置与外网通道均已处于纯 IPv4 状态，无任何 IPv6 暴露。",
+            )
+        )
+
     # UDP / STUN & NTP leak check
     stun_results = [stun_cf, stun_gg]
     stun_ips = [r["ip"] for r in stun_results if r.get("ok") and r.get("ip")]

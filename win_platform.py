@@ -985,6 +985,41 @@ def win_audit_clash_proxy(
             )
         )
 
+        # Proxy client IPv6 disabled check
+        cfg_v6 = parsed.get("ipv6")
+        if cfg_v6 is True:
+            checks.append(
+                _make_check(
+                    "clash_ipv6",
+                    f"{client_label} IPv6 禁用状态",
+                    "WARN",
+                    "IPv6 未禁用（配置 ipv6=true）",
+                    "代理客户端开启了 IPv6 转发；连接双栈代理节点时可能暴露与 IPv4 归属地不一致的 IPv6，建议设为 ipv6: false。",
+                    "在 Clash / Mihomo 设置中关闭 IPv6（ipv6: false 与 dns.ipv6: false），强制纯 IPv4 单出口。",
+                    severity="high",
+                )
+            )
+        elif cfg_v6 is False:
+            checks.append(
+                _make_check(
+                    "clash_ipv6",
+                    f"{client_label} IPv6 禁用状态",
+                    "PASS",
+                    "已禁用（ipv6=false）",
+                    "代理客户端已关闭 IPv6 转发，仅走纯 IPv4 出口。",
+                )
+            )
+        else:
+            checks.append(
+                _make_check(
+                    "clash_ipv6",
+                    f"{client_label} IPv6 禁用状态",
+                    "INFO",
+                    "未显式声明 ipv6: false",
+                    "配置文件未显式写明 ipv6: false；建议在代理客户端设置中显式关闭 IPv6。",
+                )
+            )
+
         # Check TUN config, direct risk rules, PROCESS-NAME direct leaks & REJECT side-effects
         tun_en = parsed.get("tun_enable")
         strict_rt = parsed.get("tun_strict_route")
