@@ -2116,7 +2116,32 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         for src, dip, dcc in default_probes
         if dip and claude_ip and not _same_trusted_exit(dip)
     ]
-    if claude_ip and diff_default:
+    if stealth_mode and claude_ip:
+        # Zero-touch mode never contacts claude.ai, so an AI-group split cannot be observed here;
+        # only general neutral-exit consistency is measurable. AI/payment split is covered by static split_risk_rules.
+        if diff_default:
+            leak_checks.append(
+                make_check(
+                    "ai_vs_default_proxy_split",
+                    "通用出口一致性（零触碰模式：未探测 claude.ai）",
+                    "WARN",
+                    f"中立出口={claude_ip}({cf_loc}) ≠ 其他探测源: {', '.join(diff_default[:3])}",
+                    "多个中立探测源看到的出口 IP 不一致，常见于负载均衡/多出口节点或分流规则；零触碰模式未请求 claude.ai，无法直接证明 AI 组与默认组分裂（由代理配置静态分流审计负责）。",
+                    "使用 Claude 时切为 Global 全局模式并固定单一节点；如需直接核验 AI 组出口，可临时勾选「主动连测 Anthropic 域名」测一次。",
+                    severity="high",
+                )
+            )
+        else:
+            leak_checks.append(
+                make_check(
+                    "ai_vs_default_proxy_split",
+                    "通用出口一致性（零触碰模式：未探测 claude.ai）",
+                    "INFO",
+                    f"中立出口与其他探测源一致 ({claude_ip})",
+                    "零触碰模式未请求 claude.ai，此项仅证明通用流量为单一出口；AI 专属组与默认组是否分裂由代理配置静态分流审计负责。",
+                )
+            )
+    elif claude_ip and diff_default:
         leak_checks.append(
             make_check(
                 "ai_vs_default_proxy_split",
@@ -2192,7 +2217,9 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
                 "风控关键域名本地 DNS 污染与 Fake-IP 分叉检测",
                 "PASS",
                 mode_tag,
-                "claude.ai、api.anthropic.com、downloads.claude.ai、releases.claude.com、claudeusercontent.com、sentry.io、m.stripe.network 等全部域名解析模式一致且无 DNS 劫持。",
+                ("Stripe / hCaptcha / Cloudflare / Datadog 等中立风控与支付域名" if stealth_mode
+                 else "claude.ai、api.anthropic.com、downloads.claude.ai、releases.claude.com、claudeusercontent.com、sentry.io、m.stripe.network 等")
+                + f"共 {total_dns_doms} 个域名解析模式一致且无 DNS 劫持。",
             )
         )
 

@@ -1440,7 +1440,7 @@
         if (r.blocked) st = "FAIL";
         if (r.route && r.route.status === "FAIL") st = "FAIL";
         const rowCls = st === "FAIL" ? "row-danger" : (st === "WARN" ? "row-conflict" : "");
-        const col2 = r.http_code ? `HTTP ${r.http_code}` : (r.error || "ERR");
+        const col2 = r.skipped_stealth ? "已跳过" : (r.http_code ? `HTTP ${r.http_code}` : (r.error || "ERR"));
         const responseNote = r.note || (r.redirect_url
           ? `-> ${r.redirect_url}`
           : (r.cf_challenge ? "自动探测遇到 CF 挑战，浏览器准入待核验" : (r.ok ? "HTTP 可达" : (r.error || "不可达"))));

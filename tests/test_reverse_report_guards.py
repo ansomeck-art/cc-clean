@@ -469,6 +469,11 @@ class ReverseReportGuardsTests(unittest.TestCase):
         self.assertTrue(full_rep["stealth_mode"])
         self.assertFalse(full_rep["probe_anthropic"])
         self.assertEqual(full_rep["geoip_matrix"][0]["source"], "Cloudflare (公共边缘)")
+        # Stealth mode never probes claude.ai, so it must not claim an AI-group PASS or blame claude.ai
+        split_chk = next(c for c in full_rep["categories"]["routing_leaks"]["checks"]
+                         if c["id"] == "ai_vs_default_proxy_split")
+        self.assertIn(split_chk["status"], {"INFO", "WARN"})
+        self.assertNotIn("claude.ai=", split_chk["observed"])
         self.assertNotIn("RegionGuard", server.RegionGuardHandler.server_version)
         self.assertEqual(server.RegionGuardHandler.sys_version, "")
 
