@@ -18,10 +18,29 @@ assert(
   appSrc.includes("const publicLeaks = rtc.srflx.filter((ip) => !isTrustedEgressIp(ip));"),
   "browser_webrtc must filter srflx against isTrustedEgressIp"
 );
+assert(
+  appSrc.includes('chk.id === "browser_ipv6_direct" && chk.status === "FAIL"'),
+  "renderPreflightGate must block on browser_ipv6_direct FAIL"
+);
+assert(
+  appSrc.includes("America/Detroit") && appSrc.includes("America/Anchorage"),
+  "TARGET_PROFILES.US must include Detroit & Anchorage IANA timezones"
+);
+
+const lanMatch = appSrc.match(/function isPrivateLanIp\(ip\) \{[\s\S]*?\n  \}/);
+assert(lanMatch, "isPrivateLanIp must exist in static/app.js");
 
 const sandbox = {};
-vm.runInNewContext(normMatch[0] + "\nthis.normalizeIpForCompare = normalizeIpForCompare;", sandbox);
-const { normalizeIpForCompare } = sandbox;
+vm.runInNewContext(
+  normMatch[0] + "\n" + lanMatch[0] + "\nthis.normalizeIpForCompare = normalizeIpForCompare;\nthis.isPrivateLanIp = isPrivateLanIp;",
+  sandbox
+);
+const { normalizeIpForCompare, isPrivateLanIp } = sandbox;
+
+assert.strictEqual(isPrivateLanIp("fdab:1234::1"), true);
+assert.strictEqual(isPrivateLanIp("fe80::1"), true);
+assert.strictEqual(isPrivateLanIp("169.254.10.2"), true);
+assert.strictEqual(isPrivateLanIp("2a01:7e03::2000:15ff:fe55:af13"), false);
 
 // 1. Canonical IPv6 comparison matches compressed, expanded, bracketed & uppercase notations
 assert.strictEqual(

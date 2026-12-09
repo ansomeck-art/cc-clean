@@ -1,12 +1,12 @@
 (() => {
   const TARGET_PROFILES = {
     SG: { code: "SG", name: "新加坡 (Singapore)", timezones: ["Asia/Singapore"], jsOffsets: [-480], langs: ["en-sg", "en-us", "en"] },
-    US: { code: "US", name: "美国 (United States)", timezones: ["America/Los_Angeles", "America/New_York", "America/Chicago", "America/Denver", "America/Phoenix", "Pacific/Honolulu"], jsOffsets: [480, 420, 360, 300, 240, 600], langs: ["en-us", "en"] },
+    US: { code: "US", name: "美国 (United States)", timezones: ["America/Los_Angeles", "America/New_York", "America/Chicago", "America/Denver", "America/Phoenix", "America/Detroit", "America/Indiana/Indianapolis", "America/Kentucky/Louisville", "America/Boise", "America/Anchorage", "America/Juneau", "Pacific/Honolulu"], jsOffsets: [600, 540, 480, 420, 360, 300, 240], langs: ["en-us", "en"] },
     JP: { code: "JP", name: "日本 (Japan)", timezones: ["Asia/Tokyo"], jsOffsets: [-540], langs: ["ja-jp", "ja", "en-us", "en"] },
     GB: { code: "GB", name: "英国 (United Kingdom)", timezones: ["Europe/London"], jsOffsets: [0, -60], langs: ["en-gb", "en-us", "en"] },
     TW: { code: "TW", name: "台湾 (Taiwan)", timezones: ["Asia/Taipei"], jsOffsets: [-480], langs: ["zh-tw", "zh-hant", "en-us", "en"] },
-    AU: { code: "AU", name: "澳大利亚 (Australia)", timezones: ["Australia/Sydney", "Australia/Melbourne", "Australia/Brisbane", "Australia/Perth"], jsOffsets: [-600, -660, -570, -480], langs: ["en-au", "en-us", "en"] },
-    CA: { code: "CA", name: "加拿大 (Canada)", timezones: ["America/Toronto", "America/Vancouver", "America/Edmonton", "America/Montreal"], jsOffsets: [480, 420, 360, 300, 240], langs: ["en-ca", "fr-ca", "en-us", "en"] },
+    AU: { code: "AU", name: "澳大利亚 (Australia)", timezones: ["Australia/Sydney", "Australia/Melbourne", "Australia/Brisbane", "Australia/Perth", "Australia/Adelaide", "Australia/Hobart", "Australia/Darwin"], jsOffsets: [-660, -630, -600, -570, -480], langs: ["en-au", "en-us", "en"] },
+    CA: { code: "CA", name: "加拿大 (Canada)", timezones: ["America/Toronto", "America/Vancouver", "America/Edmonton", "America/Montreal", "America/Winnipeg", "America/Halifax", "America/Regina", "America/St_Johns"], jsOffsets: [480, 420, 360, 300, 240, 210, 180, 150], langs: ["en-ca", "fr-ca", "en-us", "en"] },
     DE: { code: "DE", name: "德国 (Germany)", timezones: ["Europe/Berlin"], jsOffsets: [-60, -120], langs: ["de-de", "de", "en-us", "en"] },
   };
 
@@ -207,11 +207,15 @@
   }
 
   function isPrivateLanIp(ip) {
+    const clean = String(ip || "").trim().replace(/^\[|\]$/g, "");
     return (
-      /^192\.168\./.test(ip) ||
-      /^10\./.test(ip) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip) ||
-      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)
+      /^192\.168\./.test(clean) ||
+      /^10\./.test(clean) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(clean) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(clean) ||
+      /^169\.254\./.test(clean) ||
+      /^f[cd][0-9a-f]{2}:/i.test(clean) ||
+      /^fe[89ab][0-9a-f]:/i.test(clean)
     );
   }
 
@@ -562,7 +566,7 @@
     if (!acceptLang) {
       alStatus = "INFO";
       alDetail = "未收到 Accept-Language 请求头。";
-    } else if (/^zh(-cn|-hans)?/i.test(alLow) || alLow.includes("zh-cn") || alLow.includes("zh-hans")) {
+    } else if (/^zh(?:[-_](?:cn|hans))?(?:$|[,;])/i.test(alLow) || alLow.includes("zh-cn") || alLow.includes("zh-hans")) {
       alStatus = targetCode === "TW" ? "INFO" : "FAIL";
       alSev = alStatus === "FAIL" ? "high" : "low";
       alDetail = `当前浏览器在 HTTP 请求头里直接发送了 ${acceptLang}，服务端与 Cloudflare 每次请求都能直接看到中文偏好。`;
@@ -730,7 +734,7 @@
     if (navigator.permissions && navigator.permissions.query) {
       try {
         const perm = await withDeadline(navigator.permissions.query({ name: "geolocation" }), 1200);
-        geoState = perm.state;
+        if (perm && perm.state) geoState = perm.state;
       } catch (_) {}
     }
     let geoStatus = "INFO";
@@ -873,7 +877,7 @@
       for (const pname of permNames) {
         try {
           const p = await withDeadline(navigator.permissions.query({ name: pname }), 1200);
-          permStates.push(`${pname}=${p.state}`);
+          permStates.push(`${pname}=${p && p.state ? p.state : "timeout"}`);
         } catch (_) {
           permStates.push(`${pname}=unsupported`);
         }
@@ -1050,23 +1054,35 @@
     // 12. WebGPU Adapter vs WebGL Cross-Check & Storage/Cookie Readiness
     let webgpuStr = "不支持/未启用";
     let webgpuMismatch = false;
+    let webgpuHybridNote = false;
     try {
       if (navigator.gpu && navigator.gpu.requestAdapter) {
         const adapter = await withDeadline(navigator.gpu.requestAdapter(), 1200);
         if (adapter) {
-          const info = adapter.info || (adapter.requestAdapterInfo ? await withDeadline(adapter.requestAdapterInfo(), 1200, {}) : {});
+          const info = adapter.info || (adapter.requestAdapterInfo ? await withDeadline(adapter.requestAdapterInfo(), 1200, {}) : {}) || {};
           const v = info.vendor || "";
           const arch = info.architecture || "";
           const desc = info.description || info.device || "";
           webgpuStr = [v, arch, desc].filter(Boolean).join(" / ") || "WebGPU Adapter";
           const glLow = webglStr.toLowerCase();
           const gpuLow = webgpuStr.toLowerCase();
-          if (
-            (gpuLow.includes("nvidia") && !glLow.includes("nvidia")) ||
-            (gpuLow.includes("amd") && !glLow.includes("amd") && !glLow.includes("radeon")) ||
-            (gpuLow.includes("intel") && !glLow.includes("intel"))
-          ) {
-            webgpuMismatch = true;
+          const glVendor = glLow.includes("nvidia") ? "nvidia"
+            : (glLow.includes("amd") || glLow.includes("radeon") ? "amd"
+              : (glLow.includes("intel") ? "intel"
+                : (glLow.includes("apple") ? "apple" : "")));
+          const gpuVendor = gpuLow.includes("nvidia") ? "nvidia"
+            : (gpuLow.includes("amd") || gpuLow.includes("radeon") ? "amd"
+              : (gpuLow.includes("intel") ? "intel"
+                : (gpuLow.includes("apple") ? "apple" : "")));
+          if (glVendor && gpuVendor && glVendor !== gpuVendor) {
+            // Intel iGPU + AMD/NVIDIA dGPU is normal hybrid dual-GPU laptop switching, not a spoofing plugin
+            const isHybridLaptop = (glVendor === "intel" && (gpuVendor === "amd" || gpuVendor === "nvidia"))
+              || (gpuVendor === "intel" && (glVendor === "amd" || glVendor === "nvidia"));
+            if (isHybridLaptop) {
+              webgpuHybridNote = true;
+            } else {
+              webgpuMismatch = true;
+            }
           }
         }
       }
@@ -1086,7 +1102,9 @@
       observed: `WebGPU=${webgpuStr} | StorageQuota=${quotaMb || "-"}`,
       detail: webgpuMismatch
         ? `WebGPU 显卡 (${webgpuStr}) 与 WebGL (${webglStr}) 厂商不一致！说明存在 WebGL 伪装插件穿帮。`
-        : "WebGPU 与 WebGL 硬件栈一致（提示：无痕模式配额极小且每次重启清空验证令牌，新号建议使用独立常规 Profile 保持连续可信会话）。",
+        : (webgpuHybridNote
+          ? `检测到双显卡笔记本切换（WebGPU=${webgpuStr}，WebGL=${webglStr}），属于正常硬件双卡调度而非插件伪装。`
+          : "WebGPU 与 WebGL 硬件栈一致（提示：无痕模式配额极小且每次重启清空验证令牌，新号建议使用独立常规 Profile 保持连续可信会话）。"),
       fix_advice: webgpuMismatch ? "关闭修改 WebGL 的指纹插件，保持原生显卡栈一致。" : "",
       fix_cmd: "",
     });
@@ -1109,8 +1127,12 @@
       for (const chk of browserCat.checks) {
         if (chk.id === "browser_ip_match" && chk.status === "FAIL") {
           blockReasons.push(`浏览器直出 IP 与后端代理出口分叉（${chk.observed || "不一致"}）`);
+        } else if (chk.id === "browser_ipv6_direct" && chk.status === "FAIL") {
+          blockReasons.push(`浏览器存在未关闭物理网卡的 IPv6 直出泄漏（${chk.observed || ""}）`);
         } else if (chk.id === "browser_webrtc" && chk.status === "FAIL") {
           blockReasons.push(`浏览器 WebRTC 暴露与代理不同的公网 IP（${chk.observed || ""}）`);
+        } else if ((chk.id === "browser_accept_lang" || chk.id === "browser_nav_lang") && chk.status === "FAIL") {
+          blockReasons.push(`浏览器语言请求头/JS 语言异常（${chk.observed || ""}）`);
         } else if (chk.id === "browser_timezone" && chk.status === "FAIL" && chk.severity === "critical") {
           blockReasons.push(`浏览器 JS 时区暴露受限地区（${chk.observed || ""}）`);
         } else if (chk.id === "browser_geolocation" && chk.status === "FAIL") {

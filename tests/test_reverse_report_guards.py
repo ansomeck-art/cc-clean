@@ -393,8 +393,11 @@ class ReverseReportGuardsTests(unittest.TestCase):
         seen_urls = []
         seen_dns = []
 
-        def guard_curl_trace(url, timeout=6):
+        seen_v4_flags = []
+
+        def guard_curl_trace(url, timeout=6, ipv4_only=False):
             seen_urls.append(url)
+            seen_v4_flags.append(bool(ipv4_only))
             for bad in forbidden_substrings:
                 self.assertNotIn(bad, url.lower())
             return True, "ip=8.8.8.8\nloc=US\ncolo=DFW\nwarp=off\n", 42.0, "", None
@@ -420,6 +423,9 @@ class ReverseReportGuardsTests(unittest.TestCase):
             pulse_res = server._run_pulse("US")
         self.assertTrue(pulse_res["event"]["ok"])
         self.assertIn("https://www.cloudflare.com/cdn-cgi/trace", seen_urls)
+        self.assertTrue(seen_v4_flags[0], "pulse must prefer IPv4 to avoid v4/v6 flapping on dual-stack nodes")
+        self.assertIn("America/Detroit", server.TARGETS["US"]["timezones"])
+        self.assertIn("America/Anchorage", server.TARGETS["US"]["timezones"])
 
         # 2) Clock drift check NEVER touches claude.ai
         seen_urls.clear()

@@ -232,10 +232,16 @@ TARGETS: Dict[str, Dict[str, Any]] = {
             "America/Chicago",
             "America/Denver",
             "America/Phoenix",
+            "America/Detroit",
+            "America/Indiana/Indianapolis",
+            "America/Kentucky/Louisville",
+            "America/Boise",
+            "America/Anchorage",
+            "America/Juneau",
             "Pacific/Honolulu",
         ],
-        "utc_offsets_sec": [-28800, -25200, -21600, -18000, -14400, -36000],
-        "js_offset_mins": [480, 420, 360, 300, 240, 600],
+        "utc_offsets_sec": [-36000, -32400, -28800, -25200, -21600, -18000, -14400],
+        "js_offset_mins": [600, 540, 480, 420, 360, 300, 240],
         "expected_colos": [
             "SJC", "LAX", "SEA", "ORD", "DFW", "IAD", "EWR", "MIA", "ATL", "DEN",
             "STL", "BOS", "PHX", "MSP", "DTW", "CLT", "SLC", "PDX", "IAH", "MCI",
@@ -279,9 +285,12 @@ TARGETS: Dict[str, Dict[str, Any]] = {
         "code": "AU",
         "name": "澳大利亚 (Australia)",
         "keywords": ["australia"],
-        "timezones": ["Australia/Sydney", "Australia/Melbourne", "Australia/Brisbane", "Australia/Perth"],
-        "utc_offsets_sec": [36000, 39600, 34200, 28800],
-        "js_offset_mins": [-600, -660, -570, -480],
+        "timezones": [
+            "Australia/Sydney", "Australia/Melbourne", "Australia/Brisbane",
+            "Australia/Perth", "Australia/Adelaide", "Australia/Hobart", "Australia/Darwin",
+        ],
+        "utc_offsets_sec": [39600, 37800, 36000, 34200, 28800],
+        "js_offset_mins": [-660, -630, -600, -570, -480],
         "expected_colos": ["SYD", "MEL", "BNE", "PER"],
         "locales": ["en_AU", "en-AU", "en-US", "en_US"],
     },
@@ -289,9 +298,13 @@ TARGETS: Dict[str, Dict[str, Any]] = {
         "code": "CA",
         "name": "加拿大 (Canada)",
         "keywords": ["canada"],
-        "timezones": ["America/Toronto", "America/Vancouver", "America/Edmonton", "America/Montreal"],
-        "utc_offsets_sec": [-28800, -25200, -21600, -18000, -14400],
-        "js_offset_mins": [480, 420, 360, 300, 240],
+        "timezones": [
+            "America/Toronto", "America/Vancouver", "America/Edmonton",
+            "America/Montreal", "America/Winnipeg", "America/Halifax",
+            "America/Regina", "America/St_Johns",
+        ],
+        "utc_offsets_sec": [-28800, -25200, -21600, -18000, -14400, -12600, -10800, -9000],
+        "js_offset_mins": [480, 420, 360, 300, 240, 210, 180, 150],
         "expected_colos": ["YYZ", "YVR", "YUL", "YYC"],
         "locales": ["en_CA", "en-CA", "fr_CA", "fr-CA", "en-US"],
     },
@@ -435,11 +448,11 @@ def curl_json(url: str, timeout: int = 6, ipv4_only: bool = False) -> Tuple[bool
         return False, None, ms, f"json error: {exc}"
 
 
-def curl_trace_fetch(url: str, timeout: int = 6):
+def curl_trace_fetch(url: str, timeout: int = 6, ipv4_only: bool = False):
     """Use the existing public trace request to collect numeric curl phase times."""
     trailer = TIMING_MARKER + ('%{http_code}|%{time_namelookup}|%{time_connect}|'
                                '%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{num_redirects}')
-    cmd = _curl_base_cmd(timeout) + ['-L', '--write-out', trailer, url]
+    cmd = _curl_base_cmd(timeout) + (['-4'] if ipv4_only else []) + ['-L', '--write-out', trailer, url]
     started = time.monotonic()
     rc, out, err = run_cmd(cmd, timeout=timeout + 2, env=_network_env())
     milliseconds = round((time.monotonic() - started) * 1000.0, 1)
@@ -504,7 +517,9 @@ def _check_macos_ipv6_disabled() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 def _query_geoip_ipinfo(ip: str = "") -> Dict[str, Any]:
     url = f"https://ipinfo.io/{urllib.parse.quote(ip)}/json" if ip else "https://ipinfo.io/json"
-    ok, data, ms, err = curl_json(url, timeout=6)
+    ok, data, ms, err = curl_json(url, timeout=6, ipv4_only=not bool(ip)) if not ip else curl_json(url, timeout=6)
+    if not ok and not ip:
+        ok, data, ms, err = curl_json(url, timeout=6)
     if not ok or not isinstance(data, dict):
         return {"source": "IPinfo", "status": "ERR", "error": err, "latency_ms": ms}
     return {
@@ -923,7 +938,9 @@ def _query_dnsbl_doh(ip: str) -> Dict[str, Any]:
 
 
 def _query_mullvad() -> Dict[str, Any]:
-    ok, data, _, _ = curl_json("https://am.i.mullvad.net/json", timeout=6)
+    ok, data, _, _ = curl_json("https://am.i.mullvad.net/json", timeout=6, ipv4_only=True)
+    if not ok:
+        ok, data, _, _ = curl_json("https://am.i.mullvad.net/json", timeout=6)
     return data if ok and isinstance(data, dict) else {}
 
 
@@ -1157,8 +1174,12 @@ def _ntp_probe(host: str = "", port: int = 123) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Category 2: Domain Split-Routing, DNS/EDNS, IPv6, UDP/STUN, Clock, Routes
 # ---------------------------------------------------------------------------
-def _trace_domain(domain: str) -> Dict[str, Any]:
-    ok, body, ms, err, timing = curl_trace_fetch(f"https://{domain}/cdn-cgi/trace", timeout=6)
+def _trace_domain(domain: str, ipv4_only: bool = False) -> Dict[str, Any]:
+    ok, body, ms, err, timing = (
+        curl_trace_fetch(f"https://{domain}/cdn-cgi/trace", timeout=6, ipv4_only=True)
+        if ipv4_only
+        else curl_trace_fetch(f"https://{domain}/cdn-cgi/trace", timeout=6)
+    )
     if not ok:
         error_kind, error_label = 'unavailable', '请求未完成；出口未核验'
         if isinstance(err, str) and re.search(r'\bcurl:\s*\(60\)', err[:4096]):
@@ -1224,12 +1245,13 @@ def _trace_domain(domain: str) -> Dict[str, Any]:
 
 
 def _trace_neutral_cloudflare() -> Dict[str, Any]:
-    """Probe Cloudflare's neutral public root zone (zero Anthropic/Claude traffic)."""
-    res = _trace_domain("www.cloudflare.com")
+    """Probe Cloudflare's neutral public root zone over IPv4 first (zero Anthropic traffic & no v4/v6 flap)."""
+    res = _trace_domain("www.cloudflare.com", ipv4_only=True)
     if not res.get("ok"):
-        alt = _trace_domain("1.1.1.1")
-        if alt.get("ok"):
-            return alt
+        for fallback_dom, v4 in (("1.1.1.1", True), ("www.cloudflare.com", False)):
+            alt = _trace_domain(fallback_dom, ipv4_only=v4) if v4 else _trace_domain(fallback_dom)
+            if alt.get("ok"):
+                return alt
     return res
 
 
@@ -1356,8 +1378,10 @@ def _stun_probe(host: str, port: int) -> Dict[str, Any]:
 
 
 def _check_clock_drift() -> Dict[str, Any]:
-    local_utc = datetime.datetime.now(datetime.timezone.utc)
+    t_before = datetime.datetime.now(datetime.timezone.utc)
     ok, headers, ms, err = curl_fetch("https://www.cloudflare.com", timeout=5, head_only=True)
+    t_after = datetime.datetime.now(datetime.timezone.utc)
+    local_utc = t_before + (t_after - t_before) / 2
     if not ok:
         return {"ok": False, "error": err}
     for line in headers.splitlines():
