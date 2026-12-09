@@ -406,11 +406,14 @@ def curl_fetch(
     timeout: int = 6,
     ipv6_only: bool = False,
     head_only: bool = False,
+    ipv4_only: bool = False,
 ) -> Tuple[bool, str, float, str]:
     """Run system curl to match OS network & TLS trust stack (macOS SecureTransport / Windows Schannel)."""
     cmd = _curl_base_cmd(timeout) + ["-L"]
     if ipv6_only:
         cmd.append("-6")
+    elif ipv4_only:
+        cmd.append("-4")
     if head_only:
         cmd.append("-I")
     cmd.append(url)
@@ -422,8 +425,8 @@ def curl_fetch(
     return True, out, ms, ""
 
 
-def curl_json(url: str, timeout: int = 6) -> Tuple[bool, Any, float, str]:
-    ok, body, ms, err = curl_fetch(url, timeout=timeout)
+def curl_json(url: str, timeout: int = 6, ipv4_only: bool = False) -> Tuple[bool, Any, float, str]:
+    ok, body, ms, err = curl_fetch(url, timeout=timeout, ipv4_only=ipv4_only) if ipv4_only else curl_fetch(url, timeout=timeout)
     if not ok:
         return False, None, ms, err
     try:
@@ -544,7 +547,7 @@ def _query_geoip_ipapi(ip: str = "") -> Dict[str, Any]:
 
 
 def _query_geoip_ifconfig() -> Dict[str, Any]:
-    ok, data, ms, err = curl_json("https://ifconfig.co/json", timeout=6)
+    ok, data, ms, err = curl_json("https://ifconfig.co/json", timeout=6, ipv4_only=True)
     if not ok or not isinstance(data, dict):
         return {"source": "ifconfig.co", "status": "ERR", "error": err, "latency_ms": ms}
     return {
@@ -1998,6 +2001,8 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
     pc_or_is_type = proxycheck.get("type") or ipapi_is_res.get("company_type") or "未知"
     egress_summary = {
         "ip": egress_ip,
+        "ipv6": "",
+        "ipv6_loc": "",
         "loc": cf_loc,
         "colo": cf_colo,
         "asn": asn_str,
@@ -2049,6 +2054,33 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         leak_checks.append(domain_consistency_check(domain_rows, target_cfg["code"]))
 
     # Multi-Group Proxy Split-Exit Detection (AI Group IP vs Default Overseas Proxy Group IP!)
+    v6_ok_pre, v6_body_pre, _, _ = ipv6_res
+    verified_v6_canon = None
+    if v6_ok_pre:
+        v6_p = parse_cf_trace(v6_body_pre)
+        v6_pre_ip = v6_p.get("ip", "")
+        v6_pre_loc = v6_p.get("loc", "").upper()
+        if ":" in v6_pre_ip and v6_pre_loc == target_cfg["code"]:
+            try:
+                verified_v6_canon = ipaddress.ip_address(v6_pre_ip)
+            except ValueError:
+                verified_v6_canon = None
+
+    def _same_trusted_exit(candidate_ip: str) -> bool:
+        if not candidate_ip:
+            return True
+        if candidate_ip == claude_ip:
+            return True
+        try:
+            cand = ipaddress.ip_address(candidate_ip)
+            if claude_ip and cand == ipaddress.ip_address(claude_ip):
+                return True
+            if verified_v6_canon is not None and cand == verified_v6_canon:
+                return True
+        except ValueError:
+            pass
+        return False
+
     default_probes = [
         ("IPinfo", ipinfo_self.get("ip", ""), ipinfo_self.get("country", "")),
         ("ip-api", ipapi_self.get("ip", ""), ipapi_self.get("country", "")),
@@ -2058,7 +2090,7 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
     diff_default = [
         f"{src}={dip}({dcc or '?'})"
         for src, dip, dcc in default_probes
-        if dip and claude_ip and dip != claude_ip
+        if dip and claude_ip and not _same_trusted_exit(dip)
     ]
     if claude_ip and diff_default:
         leak_checks.append(
@@ -2249,6 +2281,9 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
                 )
             )
         elif v6_loc == target_cfg["code"]:
+            if is_actual_v6:
+                egress_summary["ipv6"] = v6_ip
+                egress_summary["ipv6_loc"] = v6_loc
             leak_checks.append(
                 make_check(
                     "ipv6_leak",

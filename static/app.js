@@ -407,11 +407,29 @@
     }
   }
 
+  function normalizeIpForCompare(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const s = raw.trim().replace(/^\[|\]$/g, "").toLowerCase();
+    if (!s) return "";
+    if (!s.includes(":")) return s;
+    const parts = s.split("::");
+    if (parts.length > 2) return s;
+    const left = parts[0] ? parts[0].split(":").filter(Boolean) : [];
+    const right = parts.length === 2 && parts[1] ? parts[1].split(":").filter(Boolean) : [];
+    const missing = parts.length === 2 ? (8 - left.length - right.length) : 0;
+    if (missing < 0 || (parts.length === 1 && left.length !== 8)) return s;
+    const groups = [...left, ...Array(missing).fill("0"), ...right];
+    if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return s;
+    return groups.map((g) => g.padStart(4, "0")).join(":");
+  }
+
   async function runBrowserLiveAudit(targetCode, backendReport) {
     const targetCfg = TARGET_PROFILES[targetCode] || TARGET_PROFILES.SG;
     const isWin = (backendReport && backendReport.platform) === "windows";
     const checks = [];
     const egressIp = (backendReport && backendReport.egress_summary && backendReport.egress_summary.ip) || "";
+    const egressIpv6 = (backendReport && backendReport.egress_summary && backendReport.egress_summary.ipv6) || "";
+    const egressIpv6Loc = String((backendReport && backendReport.egress_summary && backendReport.egress_summary.ipv6_loc) || "").toUpperCase();
     const egressTz = (backendReport && backendReport.egress_summary && backendReport.egress_summary.timezone) || "";
 
     // 0. Browser Direct Egress IP & IPv6-Only Probe vs Backend curl IP Cross-Check
@@ -424,17 +442,33 @@
     const browserIp = (geojsDirect && geojsDirect.ip) || (ipifyV4Direct && ipifyV4Direct.ip) || "";
     const browserIp64 = (ipify64Direct && ipify64Direct.ip) || "";
     const browserV6Only = (ipifyV6Only && ipifyV6Only.ip && ipifyV6Only.ip.includes(":")) ? ipifyV6Only.ip : "";
+    const osChecks = (backendReport && backendReport.categories && backendReport.categories.os_system && backendReport.categories.os_system.checks) || [];
+    const localV6Off = osChecks.some((c) => c.id === "mac_ipv6_disabled" && c.status === "PASS")
+      && osChecks.some((c) => c.id === "mac_physical_ipv6" && c.status === "PASS");
+    const trustedProxyIps = new Set();
+    if (egressIp) trustedProxyIps.add(normalizeIpForCompare(egressIp));
+    if (egressIpv6 && egressIpv6Loc === String(targetCode || "").toUpperCase()) {
+      trustedProxyIps.add(normalizeIpForCompare(egressIpv6));
+    }
+    if (localV6Off && browserV6Only) {
+      trustedProxyIps.add(normalizeIpForCompare(browserV6Only));
+    }
+    const isTrustedEgressIp = (ip) => {
+      const norm = normalizeIpForCompare(ip);
+      return Boolean(norm && trustedProxyIps.has(norm));
+    };
+
     const seenBrowserIps = Array.from(new Set([browserIp, browserIp64].filter(Boolean)));
     let ipMatchStatus = "PASS";
     let ipMatchSev = "low";
-    let ipMatchObs = `浏览器=${seenBrowserIps.join(" / ") || "超时"} | 后端=${egressIp || "-"}`;
+    let ipMatchObs = `浏览器=${seenBrowserIps.join(" / ") || "超时"} | 后端=${egressIp || "-"}${egressIpv6 ? ` / ${egressIpv6}` : ""}`;
     let ipMatchDetail = "浏览器直连公网出口 IP 与后端代理通道完全一致，未出现代理扩展、Private Relay 或 HTTP/3 分叉。";
     let ipMatchFix = "";
     if (!seenBrowserIps.length) {
       ipMatchStatus = "WARN";
       ipMatchSev = "low";
       ipMatchDetail = "浏览器直出 IP 探测超时，无法确认是否与后端代理分叉。";
-    } else if (egressIp && seenBrowserIps.some((ip) => ip !== egressIp)) {
+    } else if (egressIp && seenBrowserIps.some((ip) => !isTrustedEgressIp(ip))) {
       ipMatchStatus = "FAIL";
       ipMatchSev = "critical";
       ipMatchDetail = isWin
@@ -456,18 +490,22 @@
     });
 
     // 0b. Browser IPv6-Only Direct Leak Check (distinguish dual-stack proxy node via fake-ip vs real local IPv6 leak)
-    const osChecks = (backendReport && backendReport.categories && backendReport.categories.os_system && backendReport.categories.os_system.checks) || [];
-    const localV6Off = osChecks.some((c) => c.id === "mac_ipv6_disabled" && c.status === "PASS")
-      && osChecks.some((c) => c.id === "mac_physical_ipv6" && c.status === "PASS");
     if (browserV6Only) {
-      if (localV6Off) {
+      const proxyV6Verified = Boolean(
+        egressIpv6
+        && egressIpv6Loc === String(targetCode || "").toUpperCase()
+        && normalizeIpForCompare(browserV6Only) === normalizeIpForCompare(egressIpv6)
+      );
+      if (localV6Off || proxyV6Verified) {
         checks.push({
           id: "browser_ipv6_direct",
           title: "浏览器 IPv6 通道实测 (api6.ipify.org)",
           status: "INFO",
           severity: "low",
-          observed: `远端代理节点双栈出口 IPv6: ${browserV6Only}（本机物理网卡 IPv6 已关闭）`,
-          detail: "本机物理网卡已关闭 IPv6 且无公网 IPv6；浏览器是通过 Clash fake-ip 走代理隧道由远端节点连出 IPv6，不属于本机宽带 IPv6 直连泄漏。",
+          observed: `远端代理节点双栈出口 IPv6: ${browserV6Only}${localV6Off ? "（本机物理网卡 IPv6 已关闭）" : `（后端已核验归属 ${egressIpv6Loc}）`}`,
+          detail: localV6Off
+            ? "本机物理网卡已关闭 IPv6 且无公网 IPv6；浏览器是通过 Clash fake-ip 走代理隧道由远端节点连出 IPv6，不属于本机宽带 IPv6 直连泄漏。"
+            : `浏览器获取到的 IPv6 与后端代理隧道经 Cloudflare 核验的目标地区 (${egressIpv6Loc}) IPv6 出口一致，不属于本机宽带 IPv6 直连泄漏。`,
           fix_advice: "",
           fix_cmd: "",
         });
@@ -653,21 +691,24 @@
       rtcObs = "浏览器已禁用 RTCPeerConnection";
       rtcDetail = "WebRTC API 不可用，无法通过 WebRTC 泄漏 IP。";
     } else {
-      const publicLeaks = rtc.srflx.filter((ip) => ip !== egressIp);
+      const publicLeaks = rtc.srflx.filter((ip) => !isTrustedEgressIp(ip));
       const lanHosts = rtc.host.filter((ip) => isPrivateLanIp(ip));
       rtcObs = `srflx=[${rtc.srflx.join(", ") || "无"}] | host=[${rtc.host.join(", ") || "无"}] | mDNS=${rtc.mdns.length}`;
       if (publicLeaks.length > 0) {
         rtcStatus = "FAIL";
         rtcSev = "critical";
-        rtcDetail = `WebRTC 暴露了与 TCP 出口 (${egressIp}) 不同的公网 IP: ${publicLeaks.join(", ")}！说明 WebRTC UDP 正在绕过代理泄漏真实 IP。`;
+        rtcDetail = `WebRTC 暴露了与已核验代理出口 (${Array.from(trustedProxyIps).length ? [egressIp, egressIpv6].filter(Boolean).join(" / ") : egressIp}) 不同的公网 IP: ${publicLeaks.join(", ")}！说明 WebRTC UDP 正在绕过代理泄漏真实 IP。`;
         rtcFix = "在浏览器安装 WebRTC 防泄漏设置/扩展，或将 WebRTC ICE 策略限制为 disable_non_proxied_udp。";
       } else if (lanHosts.length > 0) {
         rtcStatus = "WARN";
         rtcDetail = `未见公网 IP 泄漏，但暴露了未混淆的局域网内网 IP (${lanHosts.join(", ")})。`;
         rtcFix = "建议开启浏览器的 mDNS 本地 IP 混淆或禁用非代理 UDP。";
-      } else if (rtc.srflx.length > 0 && egressIp && rtc.srflx.every((ip) => ip === egressIp)) {
+      } else if (rtc.srflx.length > 0 && trustedProxyIps.size > 0 && rtc.srflx.every((ip) => isTrustedEgressIp(ip))) {
         rtcStatus = "PASS";
-        rtcDetail = `WebRTC srflx 出口 (${rtc.srflx.join(", ")}) 与代理 TCP 出口完全一致。`;
+        const hasV6 = rtc.srflx.some((ip) => ip.includes(":"));
+        rtcDetail = hasV6
+          ? `WebRTC srflx 双栈出口 (${rtc.srflx.join(", ")}) 均与已核验的代理出口一致（无真实 IP 泄漏）。`
+          : `WebRTC srflx 出口 (${rtc.srflx.join(", ")}) 与代理 TCP 出口完全一致。`;
       } else {
         rtcStatus = "PASS";
         rtcDetail = "未发现公网 srflx 或明文内网 IP 泄漏（仅 mDNS 或 UDP 被阻断）。";

@@ -443,7 +443,7 @@ class ReverseReportGuardsTests(unittest.TestCase):
                 self.assertNotIn(bad, url.lower())
             return {"name": name, "url": url, "domain": "js.stripe.com", "category": cat, "http_code": 200, "latency_ms": 20.0, "ok": True, "status": "PASS", "error": ""}
 
-        def guard_curl_json(url, timeout=6):
+        def guard_curl_json(url, timeout=6, ipv4_only=False):
             seen_urls.append(url)
             for bad in forbidden_substrings:
                 self.assertNotIn(bad, url.lower())
