@@ -442,6 +442,8 @@ def current_scan_summary(categories):
             item = dict(id=check.get('id', ''), category=category.get('title', ''),
                         title=check.get('title', ''), status=status, severity=severity,
                         observed=check.get('observed', ''), points=0)
+            if check.get('evidence_scope') == 'summary':
+                continue  # display-only roll-up; sub-layer checks already carry the score
             historical = (check.get('id') in HISTORICAL_LOG_IDS
                           and check.get('evidence_scope') == 'historical')
             if historical:

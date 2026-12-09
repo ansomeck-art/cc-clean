@@ -2355,10 +2355,15 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
     # Consolidated End-to-End IPv6 Disabled Verification (Physical NICs + Proxy Client + Live IPv6 Channel)
     os_chks_v6 = (cat_os_sys.get("checks") or []) if isinstance(cat_os_sys, dict) else []
     mac_v6_chk = next((c for c in os_chks_v6 if c.get("id") == "mac_ipv6_disabled"), None)
+    # Windows: a TUN adapter's own ::/0 is not a physical IPv6 default; RA-learned physical gateways are link-local fe80::
+    win_phys_v6_routes = [
+        r for r in ((win_tun_details or {}).get("ipv6_default_routes") or [])
+        if re.search(r"->\s*fe80:", str(r), re.I)
+    ]
     nic_v6_not_off = bool(
         (mac_v6_chk and mac_v6_chk.get("status") == "FAIL")
         or global_v6
-        or (win_tun_details and win_tun_details.get("ipv6_default_routes"))
+        or win_phys_v6_routes
     )
     clash_chks_v6 = (cat_clash.get("checks") or []) if isinstance(cat_clash, dict) else []
     proxy_v6_chks = [c for c in clash_chks_v6 if str(c.get("id") or "").endswith("_ipv6") or c.get("id") == "clash_ipv6"]
@@ -2412,6 +2417,9 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
                 "系统物理网卡、代理配置与外网通道均已处于纯 IPv4 状态，无任何 IPv6 暴露。",
             )
         )
+    # Roll-up only: physical NIC / proxy client / live IPv6 layers are each scored by their own checks.
+    leak_checks[-1]["evidence_scope"] = "summary"
+    leak_checks[-1]["detail"] += "（汇总项，不重复扣分；扣分由各子层检测项承担）"
 
     # UDP / STUN & NTP leak check
     stun_results = [stun_cf, stun_gg]
@@ -2475,7 +2483,10 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
     if IS_WINDOWS and win_tun_details is not None:
         non_tun_defaults = win_tun_details["non_tun_defaults"]
         tun_lowest = win_tun_details["tun_has_lowest_metric"]
-        v6_def = win_tun_details["ipv6_default_routes"]
+        v6_all = win_tun_details["ipv6_default_routes"]
+        # TUN adapters install their own ::/0 (On-link / TUN address); only RA-learned fe80:: gateways are physical
+        v6_def = [r for r in v6_all if re.search(r"->\s*fe80:", str(r), re.I)]
+        non_tun_defaults = [r for r in non_tun_defaults if r not in v6_all or r in v6_def]
         phys_priv_dns = win_tun_details["physical_private_dns"]
         if not utun_up:
             leak_checks.append(
@@ -2623,6 +2634,13 @@ def build_preflight_gate(
         chk = by_id.get(cid)
         if chk and chk.get("status") == "FAIL":
             add_block(label)
+
+    # 2b. IPv6 not fully disabled (physical NIC FAIL is a hard block; proxy-only IPv6 is a caution)
+    if (by_id.get("mac_ipv6_disabled") or {}).get("status") == "FAIL":
+        add_block("系统物理网卡仍开启 IPv6（未彻底禁用）")
+    if any((cid.endswith("_ipv6") or cid == "clash_ipv6") and chk.get("status") == "WARN"
+           for cid, chk in by_id.items()):
+        add_caution("代理软件仍开启 IPv6 转发，建议设为 ipv6: false 实现纯 IPv4 单出口")
 
     # 3. Hard payment / edge region failures (explicitly ignore legacy statsig & bare-curl cf_challenge)
     stripe_failed = [

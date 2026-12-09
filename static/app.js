@@ -1198,6 +1198,7 @@
       for (const chk of cat.checks || []) {
         const st = chk.status;
         const sev = chk.severity || (st === "FAIL" ? "high" : "low");
+        if (chk.evidence_scope === "summary") continue; // display-only roll-up, avoid double deduction
         if (isHistoricalCheck(chk)) {
           if (Object.prototype.hasOwnProperty.call(historicalCounts, st)) historicalCounts[st] += 1;
           historyEntries.push({ status: st, critical: sev === "critical" && st === "FAIL", catTitle,

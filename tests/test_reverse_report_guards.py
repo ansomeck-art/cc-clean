@@ -487,6 +487,20 @@ class ReverseReportGuardsTests(unittest.TestCase):
         v6_off = next(c for c in rep_off["checks"] if c["id"].endswith("_ipv6"))
         self.assertEqual(v6_off["status"], "PASS")
 
+        # 2) Preflight: proxy-only IPv6 => CAUTION; physical NIC IPv6 not off => BLOCK
+        gate_proxy = server.build_preflight_gate({"p": {"checks": [v6_on]}}, {"loc": "US"}, [])
+        self.assertEqual(gate_proxy["status"], "CAUTION")
+        self.assertTrue(any("ipv6: false" in r for r in gate_proxy["caution_reasons"]))
+        nic_fail = {"id": "mac_ipv6_disabled", "status": "FAIL", "severity": "high"}
+        gate_nic = server.build_preflight_gate({"o": {"checks": [nic_fail]}}, {"loc": "US"}, [])
+        self.assertEqual(gate_nic["status"], "BLOCK")
+
+        # 3) Roll-up summary checks never double-deduct score
+        from scan_diagnostics import current_scan_summary
+        summary_chk = {"id": "ipv6_fully_disabled", "status": "WARN", "severity": "high", "evidence_scope": "summary"}
+        scored = current_scan_summary({"c": {"title": "t", "checks": [v6_on, summary_chk]}})
+        self.assertEqual(scored["total_penalty"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()
