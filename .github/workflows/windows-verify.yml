@@ -1,8 +1,6 @@
 name: Windows EXE verification
 on:
   workflow_dispatch:
-  push:
-    branches: ['release/regionguard-3.6.0']
 
 permissions:
   contents: read
@@ -24,8 +22,8 @@ jobs:
       - name: Windows and report tests
         shell: pwsh
         run: |
-          $env:REGIONGUARD_DATA_DIR = Join-Path $env:RUNNER_TEMP "RegionGuard-tests"
-          foreach ($suite in 'test_windows_compat', 'test_build_info', 'test_os_privacy', 'test_scan_report') {
+          $env:REGIONGUARD_DATA_DIR = Join-Path $env:RUNNER_TEMP "regionguard-test-windows"
+          foreach ($suite in 'test_windows_compat', 'test_build_info', 'test_os_privacy', 'test_scan_report', 'test_verification_tools') {
             python -B -m unittest discover -s tests -p "$suite.py"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
