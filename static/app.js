@@ -16,6 +16,7 @@
   let monitorPollTimer = null;
   let monitorRunning = false;
   let pulseEvents = [];
+  let historyCursor = null;
   let pulseAnomalyCount = 0;
   let pulseJumpCount = 0;
   let pulseWakeCount = 0;
@@ -32,15 +33,46 @@
   let monitorMutationVersion = 0;
   let monitorDisplayVersion = 0;
   let scanGeneration = 0;
+  let pendingSubmission = null;
+  let scanConfig = null;
+  let probePlans = null;
+  let expiryTimer = null;
+  const windowId = typeof crypto !== "undefined" && crypto.getRandomValues
+    ? Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join("") : "";
   let activeScanError = "";
   let activeMonitorAlert = "";
   const postHeaders = { "X-Region-Guard": "1", "Content-Type": "application/json" };
 
+  let historyReadIssue = false;
+  function renderPersistence(state) {
+    if (!state) return;
+    const notice = $("storageNotice");
+    historyReadIssue = ["read_error","recovery_pending"].includes(state.history);
+    if (!notice) return;
+    const labels = {
+      recovery_pending:"部分内容损坏或截断，仅加载可读部分。下次写入前会备份原文件。",
+      recovered:"已保留 .recovery-*.bak 恢复副本并重新保存。清空心跳记录不会删除副本。",
+      read_error:"读取失败，已阻止覆盖。请检查读取权限后重新启动。",
+      write_error:"写入失败，最近的更改可能没有保存。"
+    };
+    notice.textContent = [["preferences","偏好设置"],["history","心跳记录"]]
+      .filter(([key]) => labels[state[key]]).map(([key,name]) => name + " · " + labels[state[key]]).join(" ");
+    notice.hidden = !notice.textContent;
+  }
+
   function applyPreferences(prefs) {
     if (!prefs) return;
+    renderPersistence(prefs.persistence);
+    if (prefs.probe_plans) {
+      probePlans = prefs.probe_plans;
+      if (!lastReport) renderProbeNotice();
+    }
+    if (scanConfig && (prefs.target !== scanConfig.target || prefs.network_mode !== scanConfig.network_mode ||
+        prefs.scan_revision !== scanConfig.revision)) invalidateReport("配置已变更或系统已唤醒，请重新扫描");
     confirmedPreferences = { ...prefs };
     if (TARGET_PROFILES[prefs.target]) $("targetSelect").value = prefs.target;
     if ([15, 30, 60].includes(prefs.interval_sec)) $("pulseInterval").value = String(prefs.interval_sec);
+    if ($("autoStartMonitor") && typeof prefs.auto_start_monitor === "boolean") $("autoStartMonitor").checked = prefs.auto_start_monitor;
     const notify = $("notifyEnabled");
     if (notify && typeof prefs.notify_enabled === "boolean") notify.checked = prefs.notify_enabled;
     const protection = $("protectionEnabled");
@@ -68,9 +100,7 @@
     try {
       const prefs = await requestLocalJson("/api/prefs");
       if (version !== preferenceVersion || preferenceSaving) return;
-      const changed = prefs.target && prefs.target !== $("targetSelect").value;
       applyPreferences(prefs);
-      if (changed && lastReport) runFullScan();
     } catch (_) {}
   }
 
@@ -121,7 +151,7 @@
     const settings = { cache: "no-store", ...options };
     if (controller) settings.signal = controller.signal;
     const request = Promise.resolve().then(() => fetch(path, settings)).then((response) => {
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
       return response.json();
     });
     // The VM regression harness intentionally has no timers/AbortController.
@@ -172,14 +202,21 @@
     });
   }
 
-  async function fetchJsonWithTimeout(url, timeoutMs = 5000) {
+  async function fetchJsonWithTimeout(url, timeoutMs = 5000, entry) {
+    if (entry) entry.state = "pending";
     const ctrl = new AbortController();
     const tid = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const r = await fetch(url, { cache: "no-store", signal: ctrl.signal });
-      if (!r.ok) return null;
-      return await r.json();
+      if (!r.ok) {
+        if (entry) entry.state = "failed";
+        return null;
+      }
+      const data = await r.json();
+      if (entry) entry.state = data?.ip ? "completed" : "failed";
+      return data;
     } catch (_) {
+      if (entry) entry.state = ctrl.signal.aborted ? "timeout" : "failed";
       return null;
     } finally {
       clearTimeout(tid);
@@ -207,7 +244,7 @@
   function badgeHtml(status) {
     const st = String(status || "INFO").toUpperCase();
     const cls = st === "PASS" ? "pass" : st === "WARN" ? "warn" : st === "FAIL" ? "fail" : st === "ERR" ? "err" : "info";
-    return `<span class="badge ${cls}">${escapeHtml(st)}</span>`;
+    return `<span class="badge ${cls}">${st === "UNVERIFIED" ? "未核实" : escapeHtml(st)}</span>`;
   }
 
   function isPrivateLanIp(ip) {
@@ -237,14 +274,14 @@
       const relay = new Set();
       let pc = null;
 
-      const done = () => {
+      const done = (complete = false, finish = "failed") => {
         if (finished) return;
         finished = true;
         try {
           if (pc) pc.close();
         } catch (_) {}
         resolve({
-          supported: true,
+          supported: true, complete, finish,
           srflx: Array.from(srflx),
           host: Array.from(host),
           mdns: Array.from(mdns),
@@ -262,7 +299,7 @@
         pc.createDataChannel("rg-probe");
         pc.onicecandidate = (evt) => {
           if (!evt || !evt.candidate) {
-            done();
+            done(true);
             return;
           }
           const cand = evt.candidate.candidate || "";
@@ -284,7 +321,7 @@
         pc.createOffer()
           .then((offer) => pc.setLocalDescription(offer))
           .catch(() => done());
-        setTimeout(done, 3500);
+        setTimeout(() => done(false, "timeout"), 3500);
       } catch (_) {
         done();
       }
@@ -431,10 +468,9 @@
     return groups.map((g) => g.padStart(4, "0")).join(":");
   }
 
-  async function runBrowserLiveAudit(targetCode, backendReport) {
+  async function runBrowserLiveAudit(targetCode, backendReport, checks = [], tasks = []) {
     const targetCfg = TARGET_PROFILES[targetCode] || TARGET_PROFILES.SG;
     const isWin = (backendReport && backendReport.platform) === "windows";
-    const checks = [];
     const egressIp = (backendReport && backendReport.egress_summary && backendReport.egress_summary.ip) || "";
     const egressIpv6 = (backendReport && backendReport.egress_summary && backendReport.egress_summary.ipv6) || "";
     const egressIpv6Loc = String((backendReport && backendReport.egress_summary && backendReport.egress_summary.ipv6_loc) || "").toUpperCase();
@@ -442,10 +478,10 @@
 
     // 0. Browser Direct Egress IP & IPv6-Only Probe vs Backend curl IP Cross-Check
     const [geojsDirect, ipifyV4Direct, ipify64Direct, ipifyV6Only] = await Promise.all([
-      fetchJsonWithTimeout("https://get.geojs.io/v1/ip/geo.json", 5000),
-      fetchJsonWithTimeout("https://api.ipify.org?format=json", 5000),
-      fetchJsonWithTimeout("https://api64.ipify.org?format=json", 5000),
-      fetchJsonWithTimeout("https://api6.ipify.org?format=json", 3500),
+      fetchJsonWithTimeout("https://get.geojs.io/v1/ip/geo.json", 5000, tasks[0]),
+      fetchJsonWithTimeout("https://api.ipify.org?format=json", 5000, tasks[1]),
+      fetchJsonWithTimeout("https://api64.ipify.org?format=json", 5000, tasks[2]),
+      fetchJsonWithTimeout("https://api6.ipify.org?format=json", 3500, tasks[3]),
     ]);
     const browserIp = (geojsDirect && geojsDirect.ip) || (ipifyV4Direct && ipifyV4Direct.ip) || "";
     const browserIp64 = (ipify64Direct && ipify64Direct.ip) || "";
@@ -470,12 +506,12 @@
     let ipMatchStatus = "PASS";
     let ipMatchSev = "low";
     let ipMatchObs = `浏览器=${seenBrowserIps.join(" / ") || "超时"} | 后端=${egressIp || "-"}${egressIpv6 ? ` / ${egressIpv6}` : ""}`;
-    let ipMatchDetail = "浏览器直连公网出口 IP 与后端代理通道完全一致，未出现代理扩展、Private Relay 或 HTTP/3 分叉。";
+    let ipMatchDetail = "本次浏览器样本与后端出口对照一致。其他应用和连接未核实。";
     let ipMatchFix = "";
-    if (!seenBrowserIps.length) {
-      ipMatchStatus = "WARN";
+    if (!seenBrowserIps.length || !egressIp) {
+      ipMatchStatus = "UNVERIFIED";
       ipMatchSev = "low";
-      ipMatchDetail = "浏览器直出 IP 探测超时，无法确认是否与后端代理分叉。";
+      ipMatchDetail = "缺少浏览器或后端出口对照，无法判断是否一致。";
     } else if (egressIp && seenBrowserIps.some((ip) => !isTrustedEgressIp(ip))) {
       ipMatchStatus = "FAIL";
       ipMatchSev = "critical";
@@ -535,10 +571,10 @@
       checks.push({
         id: "browser_ipv6_direct",
         title: "浏览器 IPv6 直出泄漏实测 (api6.ipify.org)",
-        status: "PASS",
+        status: localV6Off ? "PASS" : "UNVERIFIED",
         severity: "low",
-        observed: "浏览器纯 IPv6 通道不可达 (无 IPv6 直连泄漏)",
-        detail: "浏览器无法通过纯 IPv6 绕过代理直出。",
+        observed: "本次浏览器 IPv6 端点未返回地址",
+        detail: localV6Off ? "本地检查同时确认 IPv6 已关闭。" : "仅凭端点无响应无法判断 IPv6 状态。",
         fix_advice: "",
         fix_cmd: "",
       });
@@ -568,7 +604,7 @@
     let alDetail = "HTTP Accept-Language 请求头不含简体中文特征，且与 JS navigator.language 主语言一致。";
     let alFix = "";
     if (!acceptLang) {
-      alStatus = "INFO";
+      alStatus = "UNVERIFIED";
       alDetail = "未收到 Accept-Language 请求头。";
     } else if (/^zh(?:[-_](?:cn|hans))?(?:$|[,;])/i.test(alLow) || alLow.includes("zh-cn") || alLow.includes("zh-hans")) {
       alStatus = targetCode === "TW" ? "INFO" : "FAIL";
@@ -616,7 +652,7 @@
     checks.push({
       id: "browser_nav_lang",
       title: "JS navigator.language / languages",
-      status: navStatus,
+      status: navLang ? navStatus : "UNVERIFIED",
       severity: navSev,
       observed: `${navLang} | [${navJoined}]`,
       detail: navDetail,
@@ -679,7 +715,7 @@
     checks.push({
       id: "browser_timezone",
       title: "浏览器 JS 时区、偏移防穿帮与出口 IP 时区对齐",
-      status: tzStatus,
+      status: jsTz ? tzStatus : "UNVERIFIED",
       severity: tzSev,
       observed: `JS=${jsTz} (offset=${jsOffset}) | IP=${egressTz || "未知"} | 时钟差=${browserClockDriftSec}s`,
       detail: tzDetail,
@@ -688,16 +724,18 @@
     });
 
     // 4. WebRTC ICE Candidate Leak Probe
+    if (tasks[4]) tasks[4].state = "pending";
     const rtc = await runWebRtcProbe();
+    if (tasks[4]) tasks[4].state = !rtc.supported ? "skipped" : rtc.complete ? "completed" : rtc.finish || "failed";
     let rtcStatus = "PASS";
     let rtcSev = "low";
     let rtcObs = "无公网 srflx 泄漏";
-    let rtcDetail = "WebRTC 未暴露真实公网 IP。";
+    let rtcDetail = "本次 WebRTC 样本未见不同地址。";
     let rtcFix = "";
     if (!rtc.supported) {
-      rtcStatus = "INFO";
+      rtcStatus = "UNVERIFIED";
       rtcObs = "浏览器已禁用 RTCPeerConnection";
-      rtcDetail = "WebRTC API 不可用，无法通过 WebRTC 泄漏 IP。";
+      rtcDetail = "本地页无法使用 WebRTC API，未核实。";
     } else {
       const publicLeaks = rtc.srflx.filter((ip) => !isTrustedEgressIp(ip));
       const lanHosts = rtc.host.filter((ip) => isPrivateLanIp(ip));
@@ -705,7 +743,7 @@
       if (publicLeaks.length > 0) {
         rtcStatus = "FAIL";
         rtcSev = "critical";
-        rtcDetail = `WebRTC 暴露了与已核验代理出口 (${Array.from(trustedProxyIps).length ? [egressIp, egressIpv6].filter(Boolean).join(" / ") : egressIp}) 不同的公网 IP: ${publicLeaks.join(", ")}！说明 WebRTC UDP 正在绕过代理泄漏真实 IP。`;
+        rtcDetail = `WebRTC 暴露了与已核验代理出口 (${Array.from(trustedProxyIps).length ? [egressIp, egressIpv6].filter(Boolean).join(" / ") : egressIp}) 不同的公网 IP: ${publicLeaks.join(", ")}。这表明本次地址不一致，无法据此确认哪个是原始公网 IP。`;
         rtcFix = "在浏览器安装 WebRTC 防泄漏设置/扩展，或将 WebRTC ICE 策略限制为 disable_non_proxied_udp。";
       } else if (lanHosts.length > 0) {
         rtcStatus = "WARN";
@@ -715,13 +753,14 @@
         rtcStatus = "PASS";
         const hasV6 = rtc.srflx.some((ip) => ip.includes(":"));
         rtcDetail = hasV6
-          ? `WebRTC srflx 双栈出口 (${rtc.srflx.join(", ")}) 均与已核验的代理出口一致（无真实 IP 泄漏）。`
+          ? `WebRTC srflx 双栈出口 (${rtc.srflx.join(", ")}) 均与本次出口对照一致。`
           : `WebRTC srflx 出口 (${rtc.srflx.join(", ")}) 与代理 TCP 出口完全一致。`;
       } else {
         rtcStatus = "PASS";
-        rtcDetail = "未发现公网 srflx 或明文内网 IP 泄漏（仅 mDNS 或 UDP 被阻断）。";
+        rtcDetail = "本次采样未观察到公网反射候选地址，无法推断其他连接。";
       }
     }
+    if (!rtc.complete && rtcStatus !== "FAIL") rtcStatus = "UNVERIFIED";
     checks.push({
       id: "browser_webrtc",
       title: "浏览器 WebRTC ICE 实测防泄漏",
@@ -741,25 +780,25 @@
         if (perm && perm.state) geoState = perm.state;
       } catch (_) {}
     }
-    let geoStatus = "INFO";
+    let geoStatus = "UNVERIFIED";
     let geoSev = "low";
     let geoDetail = "无法查询浏览器地理位置权限状态。";
     let geoFix = "";
     if (geoState === "denied") {
       geoStatus = "PASS";
-      geoDetail = "当前网页地理位置权限为 denied（已拒绝），网站无法请求 GPS/Wi-Fi 坐标。";
+      geoDetail = "本地体检页的定位权限已拒绝。此结果仅限当前页面来源。";
     } else if (geoState === "prompt") {
       geoStatus = "INFO";
       geoDetail = "地理位置权限为 prompt（默认询问），当前网站尚未获授权；此状态不表示正在泄漏物理位置。";
     } else if (geoState === "granted") {
       geoStatus = "FAIL";
       geoSev = "critical";
-      geoDetail = "地理位置权限为 granted，网页可直接读取物理位置坐标！";
+      geoDetail = "本地体检页已获定位授权。本次未请求坐标，无法据此判断其他站点或桌面应用权限。";
       geoFix = "立即在浏览器网站权限中撤销定位授权。";
     }
     checks.push({
       id: "browser_geolocation",
-      title: "浏览器 Geolocation 定位权限状态",
+      title: "本地体检页 Geolocation 定位权限",
       status: geoStatus,
       severity: geoSev,
       observed: geoState,
@@ -879,6 +918,7 @@
     const permStates = [];
     if (navigator.permissions && navigator.permissions.query) {
       for (const pname of permNames) {
+        if (pname === "geolocation") { permStates.push(`geolocation=${geoState}`); continue; }
         try {
           const p = await withDeadline(navigator.permissions.query({ name: pname }), 1200);
           permStates.push(`${pname}=${p && p.state ? p.state : "timeout"}`);
@@ -891,10 +931,10 @@
     const hasGrantedSensitive = permStates.some((s) => s.startsWith("geolocation=granted") || s.startsWith("notifications=granted"));
     checks.push({
       id: "browser_permissions_matrix",
-      title: "hCaptcha 同款多权限面板探测",
+      title: "本地体检页权限列表",
       status: hasGrantedSensitive ? "WARN" : "INFO",
       observed: permObs,
-      detail: "hCaptcha（newassets.hcaptcha.com）会批量查询以上浏览器权限状态作为设备信任评分维度，全部保持 prompt/denied 更安全。",
+      detail: "仅查询当前来源的权限状态，不能说明其他站点的权限或服务端用途。",
       fix_advice: hasGrantedSensitive ? "建议收回非必要的定位或通知授权。" : "",
       fix_cmd: "",
     });
@@ -1116,66 +1156,77 @@
     return { title: "浏览器实时指纹实测 (当前浏览器直采)", checks };
   }
 
-  function renderPreflightGate(report, browserCat) {
-    const box = $("preflightGate");
-    const badge = $("preflightBadge");
-    const title = $("preflightTitle");
-    const reasonsEl = $("preflightReasons");
-    const noteEl = $("preflightNote");
-    if (!box || !report) return;
-    const base = report.preflight_gate || { status: "GO", block_reasons: [], caution_reasons: [], note: "" };
-    const blockReasons = Array.isArray(base.block_reasons) ? [...base.block_reasons] : [];
-    const cautionReasons = Array.isArray(base.caution_reasons) ? [...base.caution_reasons] : [];
-
-    if (browserCat && Array.isArray(browserCat.checks)) {
-      for (const chk of browserCat.checks) {
-        if (chk.id === "browser_ip_match" && chk.status === "FAIL") {
-          blockReasons.push(`浏览器直出 IP 与后端代理出口分叉（${chk.observed || "不一致"}）`);
-        } else if (chk.id === "browser_ipv6_direct" && chk.status === "FAIL") {
-          blockReasons.push(`浏览器存在未关闭物理网卡的 IPv6 直出泄漏（${chk.observed || ""}）`);
-        } else if (chk.id === "browser_webrtc" && chk.status === "FAIL") {
-          blockReasons.push(`浏览器 WebRTC 暴露与代理不同的公网 IP（${chk.observed || ""}）`);
-        } else if ((chk.id === "browser_accept_lang" || chk.id === "browser_nav_lang") && chk.status === "FAIL") {
-          blockReasons.push(`浏览器语言请求头/JS 语言异常（${chk.observed || ""}）`);
-        } else if (chk.id === "browser_timezone" && chk.status === "FAIL" && chk.severity === "critical") {
-          blockReasons.push(`浏览器 JS 时区暴露受限地区（${chk.observed || ""}）`);
-        } else if (chk.id === "browser_geolocation" && chk.status === "FAIL") {
-          blockReasons.push("浏览器 Geolocation 定位权限已授权 (granted)");
-        } else if (chk.id === "browser_timezone" && chk.status === "FAIL") {
-          cautionReasons.push(`浏览器 JS 时区与目标地区不一致（${chk.observed || ""}）`);
-        }
+  // Finite observations only. Keep raw addresses and diagnostics on this page.
+  function browserSamples(checks) {
+    const samples = {};
+    for (const c of checks) {
+      const values = {
+        browser_ip_match: { PASS: "same", FAIL: "different" },
+        browser_ipv6_direct: { PASS: "unavailable_local", INFO: "consistent", FAIL: "different" },
+        browser_accept_lang: { PASS: "consistent", WARN: "secondary", INFO: "observed", FAIL: "conflict" },
+        browser_nav_lang: { PASS: "consistent", WARN: "secondary", FAIL: "conflict" },
+        browser_timezone: { PASS: "consistent", WARN: c.severity === "high" ? "clock" : "difference",
+          FAIL: c.severity === "critical" ? "offset" : "region" },
+        browser_webrtc: { PASS: "consistent", WARN: "lan", FAIL: "different" },
+        browser_intl_format: { PASS: "consistent", WARN: "difference" },
+        browser_us_preferences: { PASS: "consistent", WARN: "difference" },
+        browser_speech_voices: { PASS: "consistent", INFO: "unavailable", WARN: "difference" },
+        browser_cjk_fonts: { INFO: "observed" },
+        browser_permissions_matrix: { INFO: "observed", WARN: "allowed" },
+        browser_webgl_automation: { INFO: "observed", FAIL: c.severity === "critical" ? "automation" : "platform",
+          WARN: c.severity === "high" ? "inconsistent" : "software" },
+        browser_canvas_audio_fp: { INFO: "observed" },
+        browser_webgpu_storage: { INFO: "observed", FAIL: "difference" }
+      };
+      if (c.id === "browser_geolocation") {
+        samples[c.id] = ["granted", "prompt", "denied"].includes(c.observed) ? c.observed : "unknown";
+      } else if (Object.hasOwnProperty.call(values, c.id)) {
+        samples[c.id] = values[c.id][c.status] || "unknown";
       }
     }
+    return samples;
+  }
 
-    const status = blockReasons.length ? "BLOCK" : (cautionReasons.length ? "CAUTION" : "GO");
-    box.classList.remove("hidden", "gate-go", "gate-caution", "gate-block");
-    if (status === "BLOCK") {
-      box.classList.add("gate-block");
-      if (badge) { badge.className = "badge fail"; badge.textContent = "红灯 · 暂不建议打开"; }
-      if (title) title.textContent = `命中 ${blockReasons.length} 项硬事实异常，请先处理后再打开或登录 Claude`;
-    } else if (status === "CAUTION") {
-      box.classList.add("gate-caution");
-      if (badge) { badge.className = "badge warn"; badge.textContent = "黄灯 · 建议复核"; }
-      if (title) title.textContent = `硬条件已通过，但有 ${cautionReasons.length} 项参考提醒`;
-    } else {
-      box.classList.add("gate-go");
-      if (badge) { badge.className = "badge pass"; badge.textContent = "绿灯 · 硬条件通过"; }
-      if (title) title.textContent = "网络、路由、核心支付接口、系统设置与浏览器实测均未发现硬异常";
-    }
+  function renderPrivacy(report) {
+    const el = $("privacyEvidence");
+    if (!el) return;
+    const { states, risks, source } = report.privacy;
+    const names = { permission: "目标定位授权", read: "位置读取", transfer: "位置传输", original_ip: "原始公网 IP 对照" };
+    const labels = { unknown: "当前无法核实", conflict: "证据冲突，待复核", allowed: "目标已获授权",
+      record_allowed: "发现允许记录，生效状态未知", record_denied: "发现拒绝记录，生效状态未知",
+      denied: "本次核实为拒绝", prompt: "访问时需询问", observed: "有本次读取证据",
+      sent: "观察到发送，接收未核实", received: "有接收证据", match: "本次目标所见地址与原始公网地址一致",
+      different: "本次观测不一致", no_reference: "有目标侧地址，缺少可靠对照" };
+    const order = (k) => risks.includes(k) ? 0 : ["unknown", "conflict"].includes(states[k]) ? 1 : 2;
+    el.innerHTML = Object.keys(names).sort((a,b) => order(a)-order(b)).map((key) =>
+      `<div><span>${names[key]}</span><strong class="${risks.includes(key) ? "privacy-risk" : ""}">${labels[states[key]] || labels.unknown}</strong></div>`).join("");
+    const local = report.target_permissions;
+    const scope = {observed:"发现站点定位决定，当前是否生效未知", missing:"未找到偏好文件",
+      no_record:"未见匹配的站点定位决定", changed:"读取期间记录有变动", unsupported:"当前系统不支持读取",
+      unavailable:"偏好文件读取或解析失败", partial:"部分定位决定无法识别"};
+    const detail = local ? `桌面端默认配置 · claude.ai · ${scope[local.status] || "未核实"}`
+      : source === "none" ? "缺少可归属的目标证据" : "本次目标证据";
+    $("privacySource").textContent = `Claude Desktop · ${local?.observed_at || report.timestamp || ""} · ${detail}。静态记录不能证明位置访问或传输。本地页权限和测试服务所见地址仅限自身。`;
+  }
 
-    if (reasonsEl) {
-      const blocksHtml = blockReasons.length
-        ? `<div><strong>硬事实阻断项：</strong><ul>${blockReasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul></div>`
-        : "";
-      const cautionsHtml = cautionReasons.length
-        ? `<div><strong>黄灯参考项：</strong><ul>${cautionReasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul></div>`
-        : "";
-      reasonsEl.innerHTML = blocksHtml + cautionsHtml;
-    }
-    if (noteEl) {
-      const suffix = browserCat ? "（已合并浏览器直出 IP / WebRTC / JS 时区实测）" : "（正在等待浏览器实时采样完成后合并）";
-      noteEl.textContent = `${base.note || ""}${suffix}`;
-    }
+  function renderPreflightGate(report) {
+    const box = $("preflightGate");
+    const base = report.preflight_gate;
+    const [tone, label] = { BLOCK: ["fail", "预检阻断"], CAUTION: ["warn", "需要复核"],
+      INCOMPLETE: ["info", "待核实"], GO: ["pass", "本次环境通过"] }[base.status];
+    box.classList.remove("hidden", "gate-go", "gate-caution", "gate-block", "gate-incomplete");
+    box.classList.add("gate-" + base.status.toLowerCase());
+    $("preflightBadge").className = "badge " + tone;
+    $("preflightBadge").textContent = label;
+    const {verified, required, gaps} = report.coverage;
+    const progress = {pending:"正在采样", timeout:"采样超时", failed:"采样中断"}[report.sample_state];
+    const summary = required ? `已核验 ${verified}/${required} 项 · ${gaps.length} 项未核实` : "缺少必检范围";
+    $("preflightTitle").textContent = progress ? `${summary} · ${progress}` : summary;
+    const list = (title, rows) => rows.length ? `<strong>${title}</strong><ul>${rows.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>` : "";
+    $("preflightReasons").innerHTML = list("阻断原因", base.block_reasons) + list("提醒", base.caution_reasons) +
+      list("未核实", gaps.map((g) => `${g.title} · ${g.description}`));
+    $("preflightNote").textContent = base.note;
+    renderPrivacy(report);
   }
 
   function isHistoricalCheck(check) {
@@ -1184,100 +1235,28 @@
        "claude_startup_proxy", "claude_oauth_ban_signature"].includes(check.id));
   }
 
-  function renderSummary(report, browserCat) {
-    const allCats = Object.values(report.categories || {});
-    if (browserCat) allCats.push(browserCat);
-
-    const counts = { PASS: 0, WARN: 0, FAIL: 0, INFO: 0 };
-    const historicalCounts = { PASS: 0, WARN: 0, FAIL: 0, INFO: 0 };
-    const historyEntries = [];
-    let criticalFail = 0;
-    let highFail = 0;
-    let highWarn = 0;
-    let lowWarn = 0;
-    const deductions = [];
-
-    for (const cat of allCats) {
-      const catTitle = cat.title || "检测模块";
-      for (const chk of cat.checks || []) {
-        const st = chk.status;
-        const sev = chk.severity || (st === "FAIL" ? "high" : "low");
-        if (chk.evidence_scope === "summary") continue; // display-only roll-up, avoid double deduction
-        if (isHistoricalCheck(chk)) {
-          if (Object.prototype.hasOwnProperty.call(historicalCounts, st)) historicalCounts[st] += 1;
-          historyEntries.push({ status: st, critical: sev === "critical" && st === "FAIL", catTitle,
-            title: chk.title || chk.id, observed: chk.observed || chk.detail || "" });
-          continue;
-        }
-        if (counts[st] !== undefined) counts[st] += 1;
-        if (st === "FAIL") {
-          const pts = sev === "critical" ? 30 : 15;
-          if (sev === "critical") criticalFail += 1;
-          else highFail += 1;
-          deductions.push({
-            pts,
-            level: sev === "critical" ? "致命红线" : "高危 FAIL",
-            status: "FAIL",
-            critical: sev === "critical",
-            catTitle,
-            title: chk.title || chk.id,
-            observed: chk.observed || chk.detail || "",
-          });
-        } else if (st === "WARN") {
-          const pts = sev === "high" ? 6 : 2;
-          if (sev === "high") highWarn += 1;
-          else lowWarn += 1;
-          deductions.push({
-            pts,
-            level: sev === "high" ? "高风险 WARN" : "轻度 WARN",
-            status: "WARN",
-            critical: false,
-            catTitle,
-            title: chk.title || chk.id,
-            observed: chk.observed || chk.detail || "",
-          });
-        }
-      }
-    }
-
-    const penalty = criticalFail * 30 + highFail * 15 + highWarn * 6 + lowWarn * 2;
-    const score = Math.max(0, Math.min(100, 100 - penalty));
+  function renderSummary(report) {
+    const {counts, redline_count: criticalFail, historical_counts: historicalCounts,
+      overall_score: score, total_penalty: penalty, grade, provisional, verdict} = report;
+    const viewRow = (d) => ({...d, pts: d.points, catTitle: d.category, critical: d.severity === "critical" && d.status === "FAIL"});
+    const deductions = report.deductions.map(viewRow);
+    const historyEntries = report.historical_findings.map(viewRow);
     const historyNote = historyEntries.length
-      ? `历史提示 ${historyEntries.length} 项（原 FAIL ${historicalCounts.FAIL} · WARN ${historicalCounts.WARN}），这些历史项扣分 0；原状态与计数保留，不能据此判断当前仍在失败。`
-      : "";
-    $("scoreValue").textContent = String(score);
-
-    // Render Grade & Score Deduction Breakdown Table (Read-Only)
+      ? `历史提示 ${historyEntries.length} 项（原 FAIL ${historicalCounts.FAIL} · WARN ${historicalCounts.WARN}），这些历史项扣分 0，不能据此判断当前仍在失败。` : "";
+    const tone = counts.FAIL || report.preflight_gate.status === "BLOCK" ? "fail" :
+      provisional || report.preflight_gate.status !== "GO" || grade === "B" ? "warn" : "pass";
+    $("scoreValue").textContent = score == null ? "暂无" : String(score);
     const gradeBadge = $("gradeBadge");
     if (gradeBadge) {
-      let gradeTxt = "S 级 · 极佳";
-      let gradeCls = "badge pass";
-      if (criticalFail > 0 || score < 50) {
-        gradeTxt = "D 级 · 高危拦截风险";
-        gradeCls = "badge fail";
-      } else if (score < 70 || counts.FAIL > 0) {
-        gradeTxt = "C 级 · 存在明显冲突";
-        gradeCls = "badge fail";
-      } else if (score < 85 || highWarn > 0) {
-        gradeTxt = "B 级 · 需优化风险项";
-        gradeCls = "badge warn";
-      } else if (score < 95) {
-        gradeTxt = "A 级 · 较安全";
-        gradeCls = "badge pass";
-      }
-      gradeBadge.className = gradeCls;
-      gradeBadge.textContent = `当前 ${gradeTxt} (${score}分)`;
+      gradeBadge.className = "badge " + tone;
+      gradeBadge.textContent = grade ? `${provisional ? "暂定" : "当前"} ${grade} 级 (${score}分)` : "暂无有效评分";
     }
-
     const formulaEl = $("scoreFormulaText");
-    if (formulaEl) {
-      formulaEl.textContent =
-        `当前环境扣分公式：100 - 致命红线(${criticalFail}×30) - 高危FAIL(${highFail}×15) - 高风险WARN(${highWarn}×6) - 轻度WARN(${lowWarn}×2) = ${score} 分（总扣 ${penalty} 分，最低 0 分）${historyNote ? `。${historyNote}` : ""}`;
-    }
+    if (formulaEl) formulaEl.textContent = `本次总扣 ${penalty} 分。${provisional ? "核验未完成，分数与等级暂定。" : ""}${historyNote}`;
 
     const dedBadge = $("deductionCountBadge");
     if (dedBadge) {
-      dedBadge.className = deductions.length ? (criticalFail || highFail ? "badge fail" : "badge warn") : historyEntries.length ? "badge info" : "badge pass";
+      dedBadge.className = deductions.length ? (counts.FAIL ? "badge fail" : "badge warn") : historyEntries.length || provisional ? "badge info" : "badge pass";
       dedBadge.textContent = deductions.length ? `当前 ${deductions.length} 项扣分 (-${penalty} 分)` : "当前环境 0 扣分";
     }
 
@@ -1320,34 +1299,12 @@
 
     const redlineEl = $("redlinePill");
     if (redlineEl) {
-      if (criticalFail > 0) {
-        redlineEl.className = "redline-banner fail";
-        redlineEl.textContent = `🚨 当前致命红线: ${criticalFail} 项（存在真实泄漏/受限地区暴露）`;
-      } else {
-        redlineEl.className = "redline-banner pass";
-        redlineEl.textContent = "✅ 当前致命红线: 0 项";
-      }
+      redlineEl.className = "redline-banner " + tone;
+      redlineEl.textContent = `当前致命红线: ${criticalFail} 项${provisional ? "（暂定）" : ""}`;
     }
-
-    if (criticalFail > 0) {
-      ring.style.stroke = "var(--fail)";
-      $("verdictTitle").textContent = "触及致命暴露红线";
-      $("verdictDesc").textContent = `命中 ${criticalFail} 项致命红线（真实 IP 泄漏、黑名单或受限地区），需立即处理！`;
-    } else if (counts.FAIL > 0) {
-      ring.style.stroke = "var(--fail)";
-      $("verdictTitle").textContent = "存在地区一致性或连通故障";
-      $("verdictDesc").textContent = `无真实 IP 泄漏红线，但有 ${counts.FAIL} 项 FAIL 与 ${counts.WARN} 项 WARN（如目标国家不匹配或接口不通）。`;
-    } else if (score < 85 || highWarn > 0) {
-      ring.style.stroke = "var(--warn)";
-      $("verdictTitle").textContent = "存在待复核的警告";
-      $("verdictDesc").textContent = `有 ${counts.WARN} 项警告，请查看各项证据，区分性能问题、历史记录和未验证的保护能力。`;
-    } else {
-      ring.style.stroke = "var(--pass)";
-      $("verdictTitle").textContent = "环境一致性良好";
-      $("verdictDesc").textContent = "未发现致命红线或高危冲突项，可留意少量低风险提示。";
-    }
-    if (historyNote) $("verdictDesc").textContent += ` ${historyNote}`;
-
+    ring.style.stroke = `var(--${tone})`;
+    $("verdictTitle").textContent = verdict.title;
+    $("verdictDesc").textContent = `${verdict.description} ${historyNote}`;
     $("cntPass").textContent = String(counts.PASS);
     $("cntWarn").textContent = String(counts.WARN);
     $("cntFail").textContent = String(counts.FAIL);
@@ -1512,7 +1469,7 @@
     const html = allCats
       .map(([, cat]) => {
         const checks = (cat.checks || []).filter((c) => {
-          if (currentFilter === "issues") return c.status === "FAIL" || c.status === "WARN";
+          if (currentFilter === "issues") return c.status === "FAIL" || c.status === "WARN" || c.status === "UNVERIFIED";
           if (currentFilter === "fail") return c.status === "FAIL";
           return true;
         });
@@ -1582,54 +1539,172 @@
     });
   }
 
+  function clearReport(message) {
+    if (expiryTimer !== null) clearTimeout(expiryTimer);
+    expiryTimer = null;
+    pendingSubmission = lastReport = browserCategory = scanConfig = null;
+    renderProbeNotice();
+    $("exportBtn").disabled = true;
+    if ($("probeResults")) $("probeResults").hidden = true;
+    $("preflightGate").className = "preflight-gate gate-incomplete";
+    $("preflightBadge").className = "badge info";
+    $("preflightBadge").textContent = "待核实";
+    $("preflightTitle").textContent = message;
+    $("preflightReasons").innerHTML = "";
+    $("preflightNote").textContent = "";
+    if ($("retryScanSubmit")) $("retryScanSubmit").hidden = true;
+    for (const id of ["categoriesContainer", "privacyEvidence", "privacySource", "geoipBody", "domainBody", "deductionBody", "inventoryBody", "whoisSummaryBar",
+      "verdictDesc", "scoreFormulaText", "egressMeta", "scanTimestamp", "scanDuration", "cntPass", "cntFail", "cntWarn", "cntInfo"]) {
+      if ($(id)) $(id).textContent = "";
+    }
+    for (const id of ["gradeBadge", "deductionCountBadge", "egressBadge", "redlinePill", "inventoryBadge"]) {
+      if ($(id)) { $(id).className = "badge info"; $(id).textContent = "待核实"; }
+    }
+    $("verdictTitle").textContent = message;
+    $("scoreValue").textContent = $("egressIp").textContent = "--";
+    const ring = $("scoreRingFill");
+    if (ring && ring.style) ring.style.strokeDashoffset = "326.7";
+  }
+
+  function invalidateReport(message) {
+    scanGeneration++;
+    clearReport(message);
+    $("scanBtn").disabled = false;
+    $("scanBtn").textContent = "重新全面扫描";
+    activeScanError = message;
+    renderAlerts();
+  }
+
+  function scanIdentity(report) {
+    const { scan_id, window_id, schema_version, rules_version } = report;
+    return { scan_id, window_id, schema_version, rules_version };
+  }
+
+  function checkSnapshot(report, phase) {
+    const c = report.config;
+    const coverage = report.coverage;
+    const gate = report.preflight_gate;
+    if (report.schema_version !== 1 || report.rules_version !== "4.0" || report.phase !== phase ||
+        !report.scan_id || !report.window_id || (windowId && report.window_id !== windowId) ||
+        !c || !scanConfig || c.revision !== scanConfig.revision || c.network_mode !== scanConfig.network_mode ||
+        c.target !== scanConfig.target || c.probe_anthropic !== scanConfig.probe_anthropic ||
+        !coverage || !Array.isArray(coverage.gaps) || !Number.isInteger(coverage.required) ||
+        !Number.isInteger(coverage.verified) || coverage.verified < 0 || coverage.required !== coverage.gaps.length + coverage.verified ||
+        !(phase === "PENDING" ? report.sample_state === "pending" : ["complete", "timeout", "failed"].includes(report.sample_state)) ||
+        (!coverage.verified && (report.overall_score !== null || report.grade !== null)) ||
+        !gate || !["BLOCK", "CAUTION", "INCOMPLETE", "GO"].includes(gate.status) ||
+        !Array.isArray(gate.block_reasons) || !Array.isArray(gate.caution_reasons) ||
+        (gate.status === "GO" && (phase !== "FINAL" || report.provisional || coverage.gaps.length || !coverage.verified)) ||
+        typeof report.provisional !== "boolean" || !report.privacy?.states || !Array.isArray(report.privacy.risks) ||
+        !report.verdict || !report.counts || !report.historical_counts || !Array.isArray(report.deductions) ||
+        !Array.isArray(report.historical_findings) || !Array.isArray(report.browser_live?.checks) ||
+        !Object.hasOwnProperty.call(report, "overall_score") || !Object.hasOwnProperty.call(report, "grade") ||
+        !Number.isFinite(report.expires_at) || Date.now() >= report.expires_at * 1000 ||
+        (lastReport && lastReport.scan_id !== report.scan_id)) {
+      throw Object.assign(new Error("报告版本不兼容或已失效"), {status: 409});
+    }
+  }
+
+  function displayReport(report, localChecks = []) {
+    lastReport = report;
+    renderProbeNotice(report);
+    renderProbeResults(report);
+    const local = new Map(localChecks.map((row) => [row.id, row]));
+    browserCategory = { title: report.browser_live.title, checks: report.browser_live.checks.map((row) => {
+      const detail = local.get(row.id);
+      if (!detail || row.status === "UNVERIFIED") return row;
+      return {...row, observed: detail.observed, detail: detail.detail, fix_advice: detail.fix_advice};
+    }) };
+    applyPlatformUi(report);
+    renderPreflightGate(report);
+    renderSummary(report);
+    renderGeoipMatrix(report);
+    renderDomainMatrix(report);
+    renderClaudeInventory(report);
+    renderCategories();
+  }
+
+  async function submitSamples() {
+    const job = pendingSubmission;
+    if (!job || job.busy || job.generation !== scanGeneration) return;
+    job.busy = true;
+    if ($("retryScanSubmit")) $("retryScanSubmit").hidden = true;
+    try {
+      const report = await requestLocalJson("/api/scan/evaluate",
+        {method: "POST", headers: postHeaders, body: job.body}, 8000);
+      if (job.generation !== scanGeneration) return;
+      checkSnapshot(report, "FINAL");
+      displayReport(report, job.checks);
+      renderProbeResults(report, job.browserLog);
+      pendingSubmission = null;
+      activeScanError = "";
+      $("exportBtn").disabled = false;
+    } catch (error) {
+      if (job.generation !== scanGeneration) return;
+      if (error.status === 409 || error.status === 400) {
+        invalidateReport("报告过期、版本不符或提交冲突，请重新扫描");
+        return;
+      }
+      lastReport.phase = "SUBMIT_UNKNOWN";
+      activeScanError = "浏览器采样提交结果未知，当前只显示暂定结果。可重试原提交。";
+      $("preflightTitle").textContent = $("preflightTitle").textContent.replace("正在采样", "合成结果未确认");
+      if ($("retryScanSubmit")) $("retryScanSubmit").hidden = false;
+    } finally {
+      job.busy = false;
+      renderAlerts();
+    }
+  }
+
+  function collectWithDeadline(collect, now = () => performance.now()) {
+    const until = now() + 40000;
+    return withDeadline(Promise.resolve().then(collect).then(
+      () => now() < until ? "complete" : "timeout",
+      () => now() < until ? "failed" : "timeout"), 40000, "timeout");
+  }
+
   async function runFullScan() {
     await prefsReady;
     await networkModeGate;
+    await preferenceQueue;
     const generation = ++scanGeneration;
+    clearReport("正在核验本次环境");
     const btn = $("scanBtn");
     const target = $("targetSelect").value;
+    const active = Boolean($("probeAnthropicToggle") && $("probeAnthropicToggle").checked);
+    const prefs = confirmedPreferences || {};
+    scanConfig = {target, network_mode: prefs.network_mode, revision: prefs.scan_revision, probe_anthropic: active};
     btn.disabled = true;
     btn.textContent = "正在全面扫描...";
     activeScanError = "";
     renderAlerts();
-
     try {
-      const probeAnth = $("probeAnthropicToggle") && $("probeAnthropicToggle").checked ? "&probe_anthropic=1" : "";
-      const resp = await fetch(`/api/scan?target=${encodeURIComponent(target)}${probeAnth}`, { cache: "no-store" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const report = await resp.json();
-      if (report.error) throw new Error(report.error);
-
-      if (generation !== scanGeneration || target !== $("targetSelect").value) return;
-      lastReport = report;
-      browserCategory = null;
-      applyPlatformUi(report);
-      renderPreflightGate(report, null);
-      renderSummary(report, null);
-      renderGeoipMatrix(report);
-      renderDomainMatrix(report);
-      renderClaudeInventory(report);
-      renderCategories();
-      refreshCleanupPreview();
+      const headers = {"X-Scan-Schema": "1", "X-Scan-Rules": "4.0"};
+      if (windowId) headers["X-Scan-Window"] = windowId;
+      if (prefs.scan_revision != null) headers["X-Scan-Revision"] = String(prefs.scan_revision);
+      const report = await requestLocalJson(`/api/scan?target=${encodeURIComponent(target)}${active ? "&probe_anthropic=1" : ""}`,
+        {headers}, 120000);
+      if (generation !== scanGeneration) return;
+      checkSnapshot(report, "PENDING");
+      displayReport(report);
+      expiryTimer = setTimeout(() => {
+        if (generation === scanGeneration) invalidateReport("报告已满 30 分钟，请重新扫描");
+      }, Math.max(0, report.expires_at * 1000 - Date.now()));
       btn.textContent = "浏览器实时检测...";
-      const browserResult = await withDeadline(runBrowserLiveAudit(target, report), 40000, {
-        title: "浏览器实时检测", checks: [{ id: "browser_timeout", title: "浏览器采样未完成", status: "INFO", severity: "low",
-          observed: "部分 API 未在时限内返回", detail: "请保持页面前台后复测；未完成不算通过。", fix_advice: "", fix_cmd: "" }]
-      });
-      if (generation !== scanGeneration || target !== $("targetSelect").value) return;
-      lastReport = report;
-      applyPlatformUi(report);
-      browserCategory = browserResult;
-      renderPreflightGate(report, browserCategory);
-      renderSummary(report, browserCategory);
-      renderGeoipMatrix(report);
-      renderDomainMatrix(report);
-      renderClaudeInventory(report);
-      renderCategories();
-      $("exportBtn").disabled = false;
+      const checks = [];
+      const tasks = ["GeoJS", "ipify v4", "ipify 双栈", "ipify v6", "WebRTC 候选采集"]
+        .map(name => ({name:"网页 · " + name, state:"skipped"}));
+      const sampleState = await collectWithDeadline(() => runBrowserLiveAudit(target, report, checks, tasks));
+      if (generation !== scanGeneration) return;
+      const captured = checks.slice();
+      const browserLog = tasks.map(({name,state}) => ({name,
+        state: state === "pending" ? (sampleState === "timeout" ? "timeout" : "failed") : state}));
+      pendingSubmission = {generation, checks: captured, browserLog, body: JSON.stringify({
+        ...scanIdentity(report), sample_state: sampleState, samples: browserSamples(captured)})};
+      await submitSamples();
     } catch (err) {
       if (generation !== scanGeneration) return;
-      activeScanError = `扫描失败: ${err.message || err}`;
+      clearReport("本次扫描未完成");
+      activeScanError = err.status === 409 ? "配置已变更或报告不兼容，请重新扫描" : `扫描失败: ${err.message || err}`;
       renderAlerts();
     } finally {
       if (generation === scanGeneration) {
@@ -1640,7 +1715,7 @@
   }
 
   function renderPulseTable() {
-    $("kpiTotal").textContent = String(pulseEvents.length);
+    $("kpiTotal").textContent = historyReadIssue ? "待核实" : String(pulseEvents.length);
     $("kpiAnomaly").textContent = String(pulseAnomalyCount);
     $("kpiJump").textContent = String(pulseJumpCount);
     if ($("kpiWake")) $("kpiWake").textContent = String(pulseWakeCount);
@@ -1648,7 +1723,7 @@
     if (!pulseEvents.length) {
       $("kpiLatency").textContent = "--";
       $("kpiLatest").textContent = "--";
-      $("pulseBody").innerHTML = `<tr><td colspan="7" class="empty-cell">暂无监控记录，点击「开启后台持续监控」后即使关闭本网页也会持续探测</td></tr>`;
+      $("pulseBody").innerHTML = `<tr><td colspan="7" class="empty-cell">${historyReadIssue ? "历史记录未完整读取，数量待核实" : "暂无监控记录，开启后台持续监控后将显示心跳结果"}</td></tr>`;
       return;
     }
 
@@ -1982,11 +2057,11 @@
       status.textContent = guard.running ? "进程保护发生错误，自动退出效果待核对" : "保护失效：线程已停止，自动退出不可用";
       status.className = "badge fail";
     } else if (!monitorRunning || !guard.running || !guard.enabled) {
-      status.textContent = "自动终止已暂停";
+      status.textContent = !monitorRunning ? "本次后台监控已暂停" : guard.enabled ? "本地守护未运行" : "本地守护已关闭";
       status.className = "badge info";
     } else {
       const blocked = guard.status === "blocked";
-      const policyTag = guard.kill_policy === "alert" ? "仅告警" : guard.kill_policy === "hard_leak" ? "硬泄漏强退" : "严格强退";
+      const policyTag = guard.kill_policy === "alert" ? "仅告警" : guard.kill_policy === "hard_leak" ? "明确泄漏时强退" : guard.kill_policy === "fail_closed" ? "严格退出策略" : "生效策略待核实";
       const processUnconfirmed = blocked && (guard.reason_codes || []).some((code) =>
         code === "process_unknown" || code === "termination_denied");
       const condition = processUnconfirmed ? "进程处理未确认，请手动退出 Claude"
@@ -2001,11 +2076,13 @@
 
   function applyMonitorStatus(data) {
     if (!data) return;
+    renderPersistence(data.prefs?.persistence);
     monitorDisplayVersion += 1;
     monitorRunning = Boolean(data.running);
     renderProtection(data.protection);
     renderTrafficObservation(data.traffic);
     pulseEvents = Array.isArray(data.items) ? data.items : [];
+    historyCursor = typeof data.history_cursor === "string" ? data.history_cursor : null;
     pulseAnomalyCount = data.anomaly_count != null ? data.anomaly_count : pulseEvents.filter((e) => e.anomaly).length;
     pulseJumpCount = data.jump_count != null ? data.jump_count : pulseEvents.filter((e) => e.changed_ip).length;
     pulseWakeCount = data.wake_count != null ? data.wake_count : pulseEvents.filter((e) => e.wake_detected).length;
@@ -2096,32 +2173,74 @@
   }
 
   async function clearHistory() {
+    const btn = $("clearHistoryBtn");
+    const feedback = $("historyFeedback");
+    if (btn.disabled) return;
+    const cursor = historyCursor;
+    const count = pulseEvents.length;
+    if (historyReadIssue && !count) {
+      if (feedback) feedback.textContent = "历史记录读取不完整，无法确认清空范围";
+      return;
+    }
+    if (!cursor || !count) {
+      if (feedback) feedback.textContent = cursor ? "暂无可清空的心跳记录" : "记录范围尚未核实，请先刷新";
+      return;
+    }
+    if (!confirm(`清空当前这 ${count} 条心跳记录？新增记录、守护事件和偏好将保留。`)) return;
+    btn.disabled = true;
+    monitorMutationVersion++;
+    let confirmed = false;
     try {
-      await fetch("/api/history/clear", { method: "POST", headers: postHeaders });
-    } catch (_) {}
-    pulseEvents = [];
-    pulseAnomalyCount = 0;
-    pulseJumpCount = 0;
-    pulseWakeCount = 0;
-    activeMonitorAlert = "";
-    renderAlerts();
-    renderPulseTable();
+      const result = await requestLocalJson("/api/history/clear", {
+        method: "POST", headers: postHeaders, body: JSON.stringify({history_cursor: cursor})
+      });
+      confirmed = result.ok === true;
+    } catch (_) { /* A lost reply does not prove anything was cleared. */ }
+    const version = ++monitorMutationVersion;
+    try {
+      const status = await requestLocalJson("/api/monitor/status");
+      if (version !== monitorMutationVersion || !Array.isArray(status.items)) throw new Error("unconfirmed");
+      applyMonitorStatus(status);
+      if (feedback) feedback.textContent = confirmed
+        ? `已清空此前的心跳记录，当前 ${status.items.length} 条`
+        : `未确认清空成功，重新读取到 ${status.items.length} 条记录`;
+    } catch (_) {
+      if (feedback) feedback.textContent = "未能复核当前记录，请稍后刷新";
+    } finally {
+      btn.disabled = false;
+    }
   }
 
-  function exportReport() {
-    if (!lastReport) return;
-    const combined = {
-      ...lastReport,
-      browser_live: browserCategory,
-      pulse_recent: pulseEvents.slice(-50),
-    };
-    const blob = new Blob([JSON.stringify(combined, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `region-guard-${(lastReport.target && lastReport.target.code) || "SG"}-${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  async function exportReport() {
+    const report = lastReport;
+    if (!report || report.phase !== "FINAL") return;
+    $("exportBtn").disabled = true;
+    try {
+      const data = await requestLocalJson("/api/scan/export", {
+        method: "POST", headers: postHeaders, body: JSON.stringify(scanIdentity(report))
+      }, 8000);
+      if (lastReport !== report) return;
+      checkSnapshot(report, "FINAL");
+      if (data.phase !== "FINAL" || data.schema_version !== report.schema_version || data.rules_version !== report.rules_version ||
+          data.overall_score !== report.overall_score || data.grade !== report.grade || data.preflight_gate.status !== report.preflight_gate.status) {
+        throw new Error("分享摘要不匹配");
+      }
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "region-guard-summary.json";
+        a.click();
+      } finally { URL.revokeObjectURL(url); }
+      activeScanError = "";
+    } catch (error) {
+      if (lastReport !== report) return;
+      if (error.status === 409) return invalidateReport("报告已失效，请重新扫描后导出");
+      activeScanError = "脱敏摘要生成失败，未导出任何数据。";
+    } finally {
+      if (lastReport === report) $("exportBtn").disabled = false;
+      renderAlerts();
+    }
   }
 
   let telemetryPoll = null;
@@ -2283,205 +2402,300 @@
   $("scanBtn").addEventListener("click", runFullScan);
   $("exportBtn").addEventListener("click", exportReport);
   $("monitorToggleBtn").addEventListener("click", toggleMonitor);
-  let lastCleanupPreview = null;
-  let cleanupBusy = false;
+  // A preview belongs to one exact set of choices. Submitted operations are
+  // tracked separately so an interrupted request can only be queried or stopped.
+  let cleanupGeneration = 0;
+  let cleanupPreview = null;
+  let cleanupOperation = null;
+  let cleanupConfirming = false;
+  const cleanupScopes = ["cleanupIncludeCli", "cleanupIncludeKeychain", "cleanupIncludeBrowsers"];
+  const cleanupChecks = () => Array.from(document.querySelectorAll("#cleanupCategories input[data-category]"));
+  const cleanupUnitLabels = { files: "个文件", directories: "个目录", records: "条记录", system: "个系统项" };
 
-  function renderCleanupPreview(data) {
-    lastCleanupPreview = data;
-    const badge = $("cleanupBadge");
-    const triggerBtn = $("cleanupTriggerBtn");
-    const topBtn = $("topCleanupBtn");
-    const listEl = $("cleanupPreviewList");
-    const boundEl = $("cleanupBoundaries");
-    const kcWrap = $("cleanupKeychainWrap");
-    if (kcWrap && data && data.platform && data.platform !== "macos") {
-      kcWrap.classList.add("hidden");
+  function cleanupRequest(action, body) {
+    const request = fetch(`/api/cleanup/${action}`, {
+      method: "POST", cache: "no-store", headers: postHeaders, body: JSON.stringify(body)
+    }).then(async (response) => {
+      const data = await response.json();
+      if (response.ok) return data;
+      if (response.status >= 500) return null;
+      return { error: data.error || "请求未获接受，请重新预览" };
+    });
+    // On timeout, the server may still be finishing a write. Never resend it.
+    return withDeadline(request, action === "execute" ? 120000 : 30000);
+  }
+
+  function cleanupOptions() {
+    return {
+      include_cli: $("cleanupIncludeCli").checked,
+      include_keychain: $("cleanupIncludeKeychain").checked,
+      include_browsers: $("cleanupIncludeBrowsers").checked,
+      authorized: cleanupChecks().filter(i => i.checked).map(i => i.dataset.category).sort(),
+      allow_quit: $("cleanupAllowQuit").checked,
+    };
+  }
+
+  function cleanupBadge(text, style = "info") {
+    $("cleanupBadge").className = "badge " + style;
+    $("cleanupBadge").textContent = text;
+  }
+
+  function cleanupMessage(text, style = "warn") {
+    $("cleanupResultBox").className = text ? "cleanup-result " + style : "cleanup-result hidden";
+    $("cleanupResultBox").textContent = text;
+  }
+
+  function clearCleanupChoices() {
+    $("cleanupPermissions").classList.add("hidden");
+    $("cleanupCategories").innerHTML = "";
+    $("cleanupAllowQuit").checked = false;
+  }
+
+  function revokePreview(data) {
+    if (data?.confirm_token) cleanupRequest("cancel", { confirm: data.confirm_token });
+  }
+
+  function invalidateCleanupPreview(consumed = false) {
+    cleanupGeneration++;
+    if (cleanupPreview?.expiryTimer != null) clearTimeout(cleanupPreview.expiryTimer);
+    $("cleanupRefreshBtn").disabled = false;
+    if (!consumed) revokePreview(cleanupPreview?.data);
+    cleanupPreview = null;
+    cleanupConfirming = false;
+    $("cleanupConfirmBar").classList.add("hidden");
+    $("cleanupConfirmText").textContent = "";
+    $("cleanupTriggerBtn").disabled = true;
+    $("cleanupConfirmBtn").disabled = true;
+    $("cleanupPreviewList").innerHTML = "";
+    $("cleanupBoundaries").classList.add("hidden");
+    $("cleanupBoundaries").textContent = "";
+  }
+
+  function cleanupOverview(data) {
+    return `已选 ${data.selected_count} 项，保留 ${data.retained_count} 项，未核实范围 ${data.unverified_count} 个`;
+  }
+
+  function renderCleanupPreview(data, options) {
+    $("cleanupKeychainWrap").classList.toggle("hidden", data.platform !== "macos");
+    const partial = data.browser_tcc_denied || data.unverified_count > 0 || data.process_state === "unknown";
+    cleanupBadge(data.summary, partial ? "warn" : "info");
+    const disposition = { selected: "已选", retained: "保留", unverified: "未核实" };
+    $("cleanupPreviewList").innerHTML = data.groups.filter(g => g.items.length).map(group => {
+      const rows = group.items.map(item => {
+        const unit = cleanupUnitLabels[item.unit] || "项";
+        const amount = Number.isInteger(item.count) && item.count >= 0 ? item.count + unit : "数量未知";
+        const state = disposition[item.disposition] || "未核实";
+        return `<li><strong>${state}</strong> · ${escapeHtml(item.label)} · ${amount}</li>`;
+      }).join("");
+      return `<div class="cleanup-group"><div class="cleanup-group-head">${escapeHtml(group.title)}</div><ul>${rows}</ul></div>`;
+    }).join("");
+    const notes = [cleanupOverview(data)];
+    if (data.browser_tcc_denied && !data.manual_boundaries?.some(note => note.includes("Safari"))) {
+      notes.push("Safari 读取权限不足，相关数据未核实。");
     }
-    if (!data || !data.supported) {
-      if (badge) {
-        badge.textContent = "当前平台暂不支持";
-        badge.className = "badge info";
-      }
-      if (triggerBtn) triggerBtn.disabled = true;
-      if (topBtn) topBtn.disabled = true;
-      if (listEl) listEl.innerHTML = `<div class="empty-cell">当前平台暂不支持一键清理。</div>`;
+    notes.push(...(data.manual_boundaries || []));
+    $("cleanupBoundaries").textContent = notes.join("\n");
+    $("cleanupBoundaries").classList.remove("hidden");
+
+    $("cleanupCategories").innerHTML = data.categories.map(category =>
+      `<label class="notify-toggle"><input type="checkbox" autocomplete="off" data-category="${escapeHtml(category.id)}"${options.authorized.includes(category.id) ? " checked" : ""}>
+      <span>${escapeHtml(category.title)}（${escapeHtml(category.count)} 项）<small>${escapeHtml(category.impact)}</small></span></label>`
+    ).join("");
+    const running = data.process_state === "running" && data.running_process_names.length > 0;
+    $("cleanupProcesses").textContent = running
+      ? "正在运行的关联应用有 " + data.running_process_names.join("、") + "。未获退出授权或仍被占用时，将跳过相关操作。"
+      : data.process_state === "stopped" ? "未检测到正在运行的关联应用。" : "无法确认应用是否退出，将跳过相关操作。";
+    $("cleanupQuitWrap").classList.toggle("hidden", !running);
+    $("cleanupPermissions").classList.remove("hidden");
+    $("cleanupTriggerBtn").disabled = !data.confirm_token || !(data.selected_count > 0);
+    $("cleanupRefreshBtn").textContent = "刷新清单";
+  }
+
+  async function refreshCleanupPreview(reset = false) {
+    if (cleanupOperation || $("cleanupCard").classList.contains("hidden")) return;
+    const previous = cleanupPreview?.data;
+    invalidateCleanupPreview();
+    if (reset) clearCleanupChoices();
+    cleanupMessage("");
+    cleanupBadge("正在读取清单…");
+    $("cleanupRefreshBtn").disabled = true;
+    const generation = cleanupGeneration;
+    const options = cleanupOptions();
+    const data = await cleanupRequest("preview", options);
+    if (generation !== cleanupGeneration) {
+      revokePreview(data);
       return;
     }
-    const items = Number(data.total_items || 0);
-    const files = Number(data.total_files || 0);
-    const human = data.total_human || "0 B";
-    if (badge) {
-      if (items === 0) {
-        badge.textContent = "已还原干净（0 项残留）";
-        badge.className = "badge pass";
-      } else {
-        const procTxt = data.running_process_count > 0 ? ` · ${data.running_process_count} 个进程运行中` : "";
-        badge.textContent = `待清理 ${items} 项 / ${files} 文件 (${human})${procTxt}`;
-        badge.className = "badge warn";
-      }
+    $("cleanupRefreshBtn").disabled = false;
+    const fail = (message) => {
+      revokePreview(data);
+      clearCleanupChoices();
+      cleanupBadge(message, "warn");
+    };
+    if (!data || data.error) return fail(data?.error || "无法读取清单，请重新预览");
+    if (!data.supported) return fail("当前平台不支持本机数据清理");
+    if (!Array.isArray(data.categories) || !Array.isArray(data.groups) || !Array.isArray(data.running_process_names) ||
+        ![data.selected_count, data.retained_count, data.unverified_count].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        (data.selected_count > 0 && (typeof data.confirm_token !== "string" || !data.confirm_token ||
+          !Number.isFinite(data.expires_in_sec) || data.expires_in_sec <= 0))) {
+      return fail("清单不完整，请刷新页面后重新预览");
     }
-    if (triggerBtn) {
-      triggerBtn.disabled = cleanupBusy || items === 0;
-      triggerBtn.textContent = cleanupBusy ? "正在彻底清理..." : (items === 0 ? "环境已干净" : "一键清理环境");
+    if (options.authorized.some(id => !data.categories.some(c => c.id === id)) ||
+        (options.allow_quit && (data.process_state !== "running" || !data.running_process_names.length ||
+        JSON.stringify(previous?.running_process_names) !== JSON.stringify(data.running_process_names)))) {
+      return fail("授权范围已变化，请重新预览");
     }
-    if (topBtn) {
-      topBtn.disabled = cleanupBusy;
-      topBtn.textContent = cleanupBusy
-        ? "正在彻底清理..."
-        : (items === 0 ? "Claude 环境已干净" : `一键清理 Claude 环境 (${items}项)`);
-    }
-    if (listEl) {
-      const groups = Array.isArray(data.groups) ? data.groups : [];
-      listEl.innerHTML = groups.map((grp) => {
-        const gItems = Array.isArray(grp.items) ? grp.items : [];
-        const gBadge = gItems.length
-          ? `<span class="badge warn">${gItems.length} 项 · ${escapeHtml(grp.total_human || "0 B")}</span>`
-          : `<span class="badge pass">0 残留</span>`;
-        const bodyHtml = gItems.length
-          ? `<ul>${gItems.map((it) => `<li><code class="mono">${escapeHtml(it.label)}</code> <span class="muted">(${escapeHtml(String(it.file_count))} 项 · ${escapeHtml(it.size_human || "")})</span></li>`).join("")}</ul>`
-          : `<div class="clean-zero">未发现残留文件</div>`;
-        return `<div class="cleanup-group"><div class="cleanup-group-head"><span>${escapeHtml(grp.title)}</span>${gBadge}</div>${bodyHtml}</div>`;
-      }).join("") || `<div class="empty-cell">未发现 Claude 残留文件。</div>`;
-    }
-    if (boundEl) {
-      const notes = Array.isArray(data.manual_boundaries) ? data.manual_boundaries : [];
-      if (notes.length) {
-        boundEl.innerHTML = `<strong>边界说明（清理后仍需同步核对）：</strong><ul>${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>`;
-        boundEl.classList.remove("hidden");
-      } else {
-        boundEl.classList.add("hidden");
-      }
+    renderCleanupPreview(data, options);
+    cleanupPreview = { data, options };
+    if (data.confirm_token) {
+      const delay = data.expires_in_sec * 1000;
+      cleanupPreview.expiresAt = Date.now() + delay;
+      cleanupPreview.expiryTimer = setTimeout(() => {
+        if (generation === cleanupGeneration) discardCleanupPreview();
+      }, delay);
     }
   }
 
-  async function refreshCleanupPreview() {
-    const listEl = $("cleanupPreviewList");
-    if (!listEl) return;
-    const incCli = $("cleanupIncludeCli") ? ($("cleanupIncludeCli").checked ? "1" : "0") : "1";
-    const incKc = $("cleanupIncludeKeychain") ? ($("cleanupIncludeKeychain").checked ? "1" : "0") : "1";
-    const incBr = $("cleanupIncludeBrowsers") ? ($("cleanupIncludeBrowsers").checked ? "1" : "0") : "1";
-    try {
-      const resp = await fetch(`/api/cleanup/preview?include_cli=${incCli}&include_keychain=${incKc}&include_browsers=${incBr}`, { cache: "no-store" });
-      if (!resp.ok) return;
-      const data = await resp.json();
-      renderCleanupPreview(data);
-    } catch (_) {}
+  function canConfirmCleanup() {
+    if (!cleanupPreview?.data.confirm_token || !cleanupPreview.data.selected_count || cleanupOperation) return false;
+    if (Date.now() >= cleanupPreview.expiresAt || JSON.stringify(cleanupOptions()) !== JSON.stringify(cleanupPreview.options)) {
+      discardCleanupPreview();
+      return false;
+    }
+    return true;
   }
 
   function showCleanupConfirm() {
-    const bar = $("cleanupConfirmBar");
-    const txt = $("cleanupConfirmText");
-    if (!bar || !lastCleanupPreview || lastCleanupPreview.total_items <= 0) return;
-    const names = Array.isArray(lastCleanupPreview.running_process_names) ? lastCleanupPreview.running_process_names : [];
-    const procWarn = lastCleanupPreview.running_process_count > 0
-      ? `将先自动关闭正在运行的关联进程（${names.join("、") || `${lastCleanupPreview.running_process_count} 个`}；若当前页面正由该浏览器打开，退出后后台仍会自动完成清理，重新打开面板即可），`
-      : "";
-    if (txt) {
-      txt.textContent = `${procWarn}彻底清理 ${lastCleanupPreview.total_items} 类 / ${lastCleanupPreview.total_files} 项本地与浏览器关联残留（共 ${lastCleanupPreview.total_human}），保留其他网站密码与登录态。此操作不可撤销，请确认！`;
+    if (!canConfirmCleanup()) return;
+    const { data, options } = cleanupPreview;
+    const lines = [cleanupOverview(data)];
+    for (const c of data.categories) {
+      if (options.authorized.includes(c.id)) lines.push(`${c.title} · ${c.impact}`);
     }
-    bar.classList.remove("hidden");
+    lines.push(options.allow_quit ? "允许请求正常退出 " + data.running_process_names.join("、") : "不请求退出应用，占用的项目将跳过。");
+    lines.push("仅处理清单中的已选项。删除后可能无法恢复，请核对后确认。");
+    $("cleanupConfirmText").textContent = lines.join("\n");
+    $("cleanupConfirmBar").classList.remove("hidden");
+    $("cleanupConfirmBtn").disabled = false;
+    cleanupConfirming = true;
+    $("cleanupCancelBtn").focus();
   }
 
-  function hideCleanupConfirm() {
-    const bar = $("cleanupConfirmBar");
-    if (bar) bar.classList.add("hidden");
+  function discardCleanupPreview() {
+    invalidateCleanupPreview();
+    clearCleanupChoices();
+    cleanupBadge("清单已失效，请重新预览");
   }
 
-  async function executeClaudeCleanup() {
-    if (cleanupBusy) return;
-    const triggerBtn = $("cleanupTriggerBtn");
-    const confirmBtn = $("cleanupConfirmBtn");
-    const cancelBtn = $("cleanupCancelBtn");
-    const resultBox = $("cleanupResultBox");
-    cleanupBusy = true;
-    if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = "正在彻底清理..."; }
-    if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = "清理执行中..."; }
-    if (cancelBtn) cancelBtn.disabled = true;
-    try {
-      const incCli = $("cleanupIncludeCli") ? Boolean($("cleanupIncludeCli").checked) : true;
-      const incKc = $("cleanupIncludeKeychain") ? Boolean($("cleanupIncludeKeychain").checked) : true;
-      const incBr = $("cleanupIncludeBrowsers") ? Boolean($("cleanupIncludeBrowsers").checked) : true;
-      const token = (lastCleanupPreview && lastCleanupPreview.confirm_token) || "RESET_CLAUDE_ENV";
-      const resp = await fetch("/api/cleanup/execute", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Region-Guard": "1" },
-        body: JSON.stringify({ confirm: token, include_cli: incCli, include_keychain: incKc, include_browsers: incBr }),
-      });
-      const res = await resp.json().catch(() => ({}));
-      if (!resp.ok || res.error) {
-        throw new Error(res.error || `HTTP ${resp.status}`);
-      }
-      hideCleanupConfirm();
-      if (res.post_verify) renderCleanupPreview(res.post_verify);
-      if (resultBox) {
-        const failed = Array.isArray(res.failed_items) ? res.failed_items : [];
-        const kcCnt = Array.isArray(res.keychain_removed) ? res.keychain_removed.length : 0;
-        const prefCnt = Array.isArray(res.defaults_flushed) ? res.defaults_flushed.length : 0;
-        const remain = res.post_verify ? Number(res.post_verify.total_items || 0) : 0;
-        if (res.clean) {
-          resultBox.className = "cleanup-result pass";
-          resultBox.textContent = `清理完成并复检通过：关闭进程 ${res.stopped_processes || 0} 个，清除 ${res.removed_items || 0} 类（${res.removed_files || 0} 文件 / ${res.removed_human || "0 B"}），清空偏好域 ${prefCnt} 个、钥匙串 ${kcCnt} 项；复检剩余 0 项残留。正在自动复扫验证...`;
-        } else {
-          resultBox.className = "cleanup-result warn";
-          const failNote = failed.length ? ` 失败项：${failed.map((f) => `${f.label}(${f.reason})`).join("、")}。` : "";
-          resultBox.textContent = `已完成部分清理（已清 ${res.removed_items || 0} 类 / ${res.removed_human || "0 B"}），复检剩余 ${remain} 项。${failNote}`;
-        }
-        resultBox.classList.remove("hidden");
-      }
-      runFullScan();
-    } catch (err) {
-      if (resultBox) {
-        resultBox.className = "cleanup-result fail";
-        resultBox.textContent = `一键清理失败：${err.message || err}`;
-        resultBox.classList.remove("hidden");
-      }
-    } finally {
-      cleanupBusy = false;
-      if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = "确认彻底清理并还原"; }
-      if (cancelBtn) cancelBtn.disabled = false;
-      if (lastCleanupPreview) renderCleanupPreview(lastCleanupPreview);
+  function setCleanupOperation(operation) {
+    cleanupOperation = operation;
+    for (const id of [...cleanupScopes, "cleanupRefreshBtn"]) $(id).disabled = !!operation;
+    $("cleanupProgress").classList.toggle("hidden", !operation);
+    $("cleanupStopBtn").disabled = false;
+    $("cleanupStatusBtn").disabled = false;
+  }
+
+  function renderCleanupResult(data) {
+    const c = data.counts;
+    const lines = [data.summary || data.error || "无法核实本次结果"];
+    if (data.exited_apps?.length) lines.push("已退出的应用有 " + data.exited_apps.join("、"));
+    if (c && !["RECONFIRM", "CANCELLED"].includes(data.status)) {
+      lines.push(`已选 ${c.selected} 项，复核完成 ${c.verified_done} 项，失败 ${c.failed} 项，跳过 ${c.skipped} 项，未核实 ${c.unverified} 项。`);
+      lines.push(`另有保留项 ${c.retained} 项，无法读取的范围 ${c.unreadable_scopes} 个。`);
     }
+    if (data.units && c?.verified_done > 0) {
+      const units = Object.entries(cleanupUnitLabels).filter(([k]) => data.units[k] > 0)
+        .map(([k, unit]) => data.units[k] + unit);
+      if (units.length) lines.push("已复核完成 " + units.join("、"));
+    }
+    for (const item of data.failed_items || []) lines.push(item.label + " · " + item.reason);
+    lines.push(...(data.manual_notes || []));
+    const success = ["DONE", "DONE_RETAINED"].includes(data.status) &&
+      c?.selected > 0 && c.verified_done === c.selected && !c.unreadable_scopes && !c.unverified && !c.skipped && !c.failed;
+    const style = c?.failed || data.error ? "fail" : success ? "pass" : "warn";
+    cleanupMessage(lines.join("\n"), style);
+    cleanupBadge("新操作需重新预览");
+  }
+
+  async function trackCleanup(action) {
+    const operation = cleanupOperation;
+    if (!operation) return;
+    const body = action === "execute" ? operation : { confirm: operation.confirm };
+    const btn = action === "status" ? $("cleanupStatusBtn") : $("cleanupStopBtn");
+    if (action !== "execute") btn.disabled = true;
+    const data = await cleanupRequest(action, body);
+    // If an earlier query already received a terminal result, ignore late replies.
+    if (operation !== cleanupOperation) return;
+    btn.disabled = false;
+    if (!data || (!data.status && !data.error)) {
+      cleanupBadge("结果待核实", "warn");
+      cleanupMessage("无法确认本次操作结果，请查询本次结果。请勿重复提交。");
+      return;
+    }
+    if (data.status === "RUNNING" || data.status === "READY") {
+      cleanupBadge("等待确认本次结果");
+      cleanupMessage(action === "cancel" ? "已请求停止后续操作，请稍后查询本次结果。" :
+        data.summary || "操作尚未结束，请稍后查询本次结果。");
+      return;
+    }
+    setCleanupOperation(null);
+    renderCleanupResult(data);
+  }
+
+  function executeClaudeCleanup() {
+    if (!cleanupConfirming || !canConfirmCleanup()) return;
+    const operation = { ...cleanupPreview.options, confirm: cleanupPreview.data.confirm_token };
+    invalidateCleanupPreview(true); // The operation now owns this confirmation.
+    clearCleanupChoices();
+    setCleanupOperation(operation);
+    cleanupBadge("正在执行…");
+    cleanupMessage("本次操作已提交。停止后续操作不会撤销已执行的变更。");
+    return trackCleanup("execute");
   }
 
   function closeCleanupPanel() {
-    hideCleanupConfirm();
-    const card = $("cleanupCard");
-    if (card) card.classList.add("hidden");
+    if (!cleanupOperation) discardCleanupPreview();
+    $("cleanupCard").classList.add("hidden");
+    $("topCleanupBtn").setAttribute("aria-expanded", "false");
   }
 
-  async function toggleTopCleanupPanel() {
+  function openCleanupPanel() {
     const card = $("cleanupCard");
-    if (!card) return;
-    const isHidden = card.classList.contains("hidden");
-    if (!isHidden) {
-      closeCleanupPanel();
-      return;
-    }
     card.classList.remove("hidden");
-    if (typeof card.scrollIntoView === "function") {
-      card.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-    await refreshCleanupPreview();
-    if (lastCleanupPreview && lastCleanupPreview.total_items > 0) {
-      showCleanupConfirm();
-    }
+    $("topCleanupBtn").setAttribute("aria-expanded", "true");
+    card.scrollIntoView?.({ behavior: "smooth", block: "start" });
   }
 
-  if ($("topCleanupBtn")) $("topCleanupBtn").addEventListener("click", toggleTopCleanupPanel);
+  if ($("topCleanupBtn")) $("topCleanupBtn").addEventListener("click", () => {
+    if (!$("cleanupCard").classList.contains("hidden")) return closeCleanupPanel();
+    openCleanupPanel();
+    if (!cleanupOperation && !$("cleanupResultBox").textContent) refreshCleanupPreview(true);
+  });
   if ($("cleanupCloseBtn")) $("cleanupCloseBtn").addEventListener("click", closeCleanupPanel);
-  if ($("cleanupRefreshBtn")) $("cleanupRefreshBtn").addEventListener("click", refreshCleanupPreview);
+  if ($("cleanupRefreshBtn")) $("cleanupRefreshBtn").addEventListener("click", () => refreshCleanupPreview(true));
   if ($("cleanupTriggerBtn")) $("cleanupTriggerBtn").addEventListener("click", showCleanupConfirm);
-  if ($("cleanupCancelBtn")) $("cleanupCancelBtn").addEventListener("click", hideCleanupConfirm);
+  if ($("cleanupCancelBtn")) $("cleanupCancelBtn").addEventListener("click", discardCleanupPreview);
   if ($("cleanupConfirmBtn")) $("cleanupConfirmBtn").addEventListener("click", executeClaudeCleanup);
-  if ($("cleanupIncludeBrowsers")) $("cleanupIncludeBrowsers").addEventListener("change", () => { hideCleanupConfirm(); refreshCleanupPreview(); });
-  if ($("cleanupIncludeCli")) $("cleanupIncludeCli").addEventListener("change", () => { hideCleanupConfirm(); refreshCleanupPreview(); });
-  if ($("cleanupIncludeKeychain")) $("cleanupIncludeKeychain").addEventListener("change", () => { hideCleanupConfirm(); refreshCleanupPreview(); });
+  if ($("cleanupStatusBtn")) $("cleanupStatusBtn").addEventListener("click", () => trackCleanup("status"));
+  if ($("cleanupStopBtn")) $("cleanupStopBtn").addEventListener("click", () => trackCleanup("cancel"));
+  for (const id of cleanupScopes) {
+    if ($(id)) $(id).addEventListener("change", () => refreshCleanupPreview(true));
+  }
+  for (const id of ["cleanupCategories", "cleanupAllowQuit"]) {
+    if ($(id)) $(id).addEventListener("change", () => refreshCleanupPreview());
+  }
 
   $("clearHistoryBtn").addEventListener("click", clearHistory);
   $("pulseInterval").addEventListener("change", () => {
     savePreferences({ interval_sec: Number($("pulseInterval").value) });
   });
+  if ($("retryScanSubmit")) $("retryScanSubmit").addEventListener("click", submitSamples);
+  if ($("probeAnthropicToggle")) $("probeAnthropicToggle").addEventListener("change", () => {
+    renderProbeNotice();
+    if (scanConfig) invalidateReport("采样选项已改变，请重新扫描");
+  });
   $("targetSelect").addEventListener("change", async () => {
+    if (scanConfig) invalidateReport("目标已改变，请重新扫描");
     if (await savePreferences({ target: $("targetSelect").value })) runFullScan();
   });
   if ($("protectionEnabled")) $("protectionEnabled").addEventListener("change", () => {
@@ -2494,6 +2708,7 @@
     savePreferences({ protection_mode: $("protectionMode").value });
   });
   if ($("networkMode")) $("networkMode").addEventListener("change", async () => {
+    if (scanConfig) invalidateReport("网络模式已改变，请重新扫描");
     const chosen = $("networkMode").value;
     if (await savePreferences({ network_mode: chosen })) {
       try { if (localStorage.getItem(NM_REMEMBER_KEY)) localStorage.setItem(NM_REMEMBER_KEY, chosen); } catch (_) {}
@@ -2512,6 +2727,8 @@
       modal.classList.remove("hidden");
       const radios = Array.from(modal.querySelectorAll('input[name="nmMode"]'));
       const confirmBtn = $("nmConfirm");
+      let manual = false;
+      let saving = false;
       const select = (value) => {
         radios.forEach((r) => {
           r.checked = r.value === value;
@@ -2520,33 +2737,52 @@
         });
         if (confirmBtn) confirmBtn.disabled = !value;
       };
-      radios.forEach((r) => r.addEventListener("change", () => select(r.value)));
+      radios.forEach((r) => r.addEventListener("change", () => {
+        if (saving) return;
+        manual = true;
+        select(r.value);
+      }));
       prefsReady.then(() => {
         const cur = confirmedPreferences && confirmedPreferences.network_mode;
-        if (cur && !radios.some((r) => r.checked)) select(cur);
+        if (!manual && !saving && cur && !radios.some((r) => r.checked)) select(cur);
       });
       requestLocalJson("/api/network/detect", {}, 8000).then((d) => {
+        if (!["local_tun", "gateway"].includes(d.recommended) || d.verified === false) {
+          if ($("nmDetect")) $("nmDetect").textContent = "未能确认网络模式。" + (d.reason || "请手动核实。");
+          return;
+        }
         const recName = d.recommended === "gateway" ? "路由器 / 旁路由翻墙" : "本机代理";
         if ($("nmDetect")) $("nmDetect").textContent = `自动识别：${d.reason || "未知"} → 推荐「${recName}」（可手动修改）`;
         if ($("nmRecLocal")) $("nmRecLocal").classList.toggle("hidden", d.recommended !== "local_tun");
         if ($("nmRecGateway")) $("nmRecGateway").classList.toggle("hidden", d.recommended !== "gateway");
-        if (["local_tun", "gateway"].includes(d.recommended)) select(d.recommended);
+        if (!manual && !saving) select(d.recommended);
       }).catch(() => {
         if ($("nmDetect")) $("nmDetect").textContent = "自动识别失败，请根据实际情况手动选择。";
       });
       if (confirmBtn) confirmBtn.addEventListener("click", async () => {
         const picked = radios.find((r) => r.checked);
-        if (!picked) return;
+        if (!picked || saving) return;
+        const choice = picked.value;
+        saving = true;
+        manual = true;
+        radios.forEach((r) => { r.disabled = true; });
         confirmBtn.disabled = true;
         confirmBtn.textContent = "正在保存...";
-        const saved = await savePreferences({ network_mode: picked.value });
-        if (!saved) {
+        const saved = await savePreferences({ network_mode: choice });
+        let latest = null;
+        if (saved) {
+          try { latest = await requestLocalJson("/api/prefs"); } catch (_) {}
+        }
+        if (!latest || latest.network_mode !== choice) {
+          saving = false;
+          radios.forEach((r) => { r.disabled = false; });
           confirmBtn.disabled = false;
           confirmBtn.textContent = "保存失败，点击重试";
           return;
         }
+        applyPreferences(latest);
         try {
-          if ($("nmRemember") && $("nmRemember").checked) localStorage.setItem(NM_REMEMBER_KEY, picked.value);
+          if ($("nmRemember") && $("nmRemember").checked) localStorage.setItem(NM_REMEMBER_KEY, choice);
           else localStorage.removeItem(NM_REMEMBER_KEY);
         } catch (_) {}
         modal.classList.add("hidden");
@@ -2558,6 +2794,9 @@
   if ($("nmReopenBtn")) $("nmReopenBtn").addEventListener("click", () => {
     try { localStorage.removeItem(NM_REMEMBER_KEY); } catch (_) {}
     if (typeof location !== "undefined" && location && typeof location.reload === "function") location.reload();
+  });
+  if ($("autoStartMonitor")) $("autoStartMonitor").addEventListener("change", () => {
+    savePreferences({ auto_start_monitor: $("autoStartMonitor").checked });
   });
   if ($("notifyEnabled")) $("notifyEnabled").addEventListener("change", () => {
     savePreferences({ notify_enabled: $("notifyEnabled").checked });
@@ -2614,6 +2853,40 @@
   }
   if ($("localGuardInterval")) $("localGuardInterval").disabled = true;
   if ($("protectionMode")) $("protectionMode").disabled = true;
+  function renderProbeResults(report, browserLog = []) {
+    const panel = $("probeResults");
+    if (!panel) return;
+    const items = [...(report.probe_scope?.results || []), ...browserLog];
+    panel.hidden = items.length === 0;
+    if (panel.hidden) return;
+    const names = {completed:"已完成", failed:"失败", timeout:"超时", partial:"部分完成", skipped:"未执行"};
+    const labels = Object.entries(names).map(([state,name]) => {
+      const count = items.filter(item => item.state === state).length;
+      return count ? `${name} ${count}` : "";
+    }).filter(Boolean);
+    $("probeResultsTitle").textContent = "本次联网记录 · " + labels.join(" · ");
+    $("probeRows").innerHTML = items.map(item => {
+      const steps = item.attempts?.map(code => names[code] || "未知").join("、");
+      return `<div><span>${escapeHtml(item.name)}</span><b>${names[item.state] || "未知"}${steps ? "（" + steps + "）" : ""}</b></div>`;
+    }).join("");
+  }
+
+  function renderProbeNotice(report = null) {
+    const notice = $("probeSourceNotice");
+    if (!notice) return;
+    const active = Boolean($("probeAnthropicToggle") && $("probeAnthropicToggle").checked);
+    const plan = report?.probe_scope || probePlans?.[Number(active)];
+    if (!plan) {
+      notice.textContent = "全面体检会访问第三方网络服务，对端可见请求来源。正在载入探测范围。";
+      return;
+    }
+    const scope = plan.active ? "含额外请求 " + plan.optional : "默认不主动请求 Claude / Anthropic 域名或国内回显站";
+    const attempted = report ? `本轮已调度 ${plan.component_attempts} 个组件探测。${plan.conditional_started ?
+      "已调度附加查询。" : "未调度附加查询。"}请求是否成功请看明细。` : "";
+    const browser = report?.phase === "FINAL" ? {complete:"网页采样已结束",timeout:"网页采样超时",failed:"网页采样中断"}[report.sample_state] : "";
+    notice.textContent = `后端范围含 ${plan.backend} 和 ${plan.components.join("、")}。${scope}。${plan.conditional}。网页使用 ${plan.browser}。后台心跳单独请求 ${plan.pulse}。外部服务可见请求来源。${attempted}${browser ? browser + "。" : ""}`;
+  }
+  renderProbeNotice();
   prefsReady = refreshPreferences();
   networkModeGate = initNetworkModeGate();
   monitorPollTimer = setInterval(() => {
@@ -2623,13 +2896,8 @@
     if (telemetryPollRound === 0) refreshTelemetry();
   }, 1000);
   refreshTelemetry();
-  refreshCleanupPreview().then(() => {
-    if (typeof location !== "undefined" && location && location.hash === "#cleanupCard") {
-      const card = $("cleanupCard");
-      if (card) card.classList.remove("hidden");
-      showCleanupConfirm();
-    }
-  });
+  // The tray deep link only reveals the panel. A preview is always user-initiated.
+  if (typeof location !== "undefined" && location?.hash === "#cleanupCard" && $("cleanupCard")) openCleanupPanel();
 
   // Boot
   initManualChecklist();

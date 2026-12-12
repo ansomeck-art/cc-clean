@@ -97,12 +97,12 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertNotIn(key, run.call_args.kwargs['env'])
 
     def test_cloudflare_html_without_trace_does_not_verify_egress(self):
-        with patch.object(server, 'curl_fetch', return_value=(True, '<html>not a trace</html>', 10, '')):
+        with patch.object(server, 'curl_trace_fetch', return_value=(True, '<html>not a trace</html>', 10, '', None)):
             result = server._trace_domain('downloads.claude.ai')
         self.assertFalse(result['ok'])
         self.assertFalse(result['trace_available'])
         self.assertTrue(result['reachable'])
-        with patch.object(server, 'curl_fetch', return_value=(True, 'ip=8.8.8.8\nloc=US\ncolo=IAD', 10, '')):
+        with patch.object(server, 'curl_trace_fetch', return_value=(True, 'ip=8.8.8.8\nloc=US\ncolo=IAD', 10, '', None)):
             self.assertTrue(server._trace_domain('claude.ai')['ok'])
 
     def test_native_packet_tunnel_does_not_require_mihomo_yaml_flags(self):

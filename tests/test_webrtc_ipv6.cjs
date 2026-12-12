@@ -19,8 +19,8 @@ assert(
   "browser_webrtc must filter srflx against isTrustedEgressIp"
 );
 assert(
-  appSrc.includes('chk.id === "browser_ipv6_direct" && chk.status === "FAIL"'),
-  "renderPreflightGate must block on browser_ipv6_direct FAIL"
+  !appSrc.includes('blockReasons.push(') && appSrc.includes('browser_ipv6_direct: { PASS: "unavailable_local", INFO: "consistent", FAIL: "different" }'),
+  "IPv6 measurement must reach Python without a second local gate (see test_scan_report)"
 );
 assert(
   appSrc.includes("America/Detroit") && appSrc.includes("America/Anchorage"),

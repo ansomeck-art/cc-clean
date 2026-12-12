@@ -1,9 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 """Native AppKit accessory app. Runtime files always live outside this bundle."""
 import os
+import runpy
+
+release = runpy.run_path('build_info.py')
+metadata = release['capture']('macos')
 analysis = Analysis(
     ['tray_app.py'], pathex=['.'], binaries=[('build/native_connections/_native_connections.dylib', '.')],
-    datas=[('static', 'static')],
+    datas=[('static', 'static'), (metadata, '.')],
     hiddenimports=['server', 'mac_platform', 'win_platform', 'audit_common', 'protection', 'mac_guard',
                    'proxy_runtime', 'readonly_telemetry', 'telemetry_watch', 'service_diagnostics',
                    'client_version', 'traffic_evidence', 'traffic_watch', 'native_connections', 'connection_routes',
@@ -27,7 +31,7 @@ app = BUNDLE(
     collection, name='RegionGuard.app', bundle_identifier='com.regionguard.menubar',
     info_plist={
         'CFBundleName': 'RegionGuard', 'CFBundleDisplayName': 'Region Guard',
-        'CFBundleShortVersionString': '3.5.4', 'CFBundleVersion': '16',
+        'CFBundleShortVersionString': release['VERSION'], 'CFBundleVersion': release['BUILD'],
         'LSUIElement': True, 'NSHighResolutionCapable': True,
         'NSPrincipalClass': 'NSApplication',
         'NSUserNotificationAlertStyle': 'alert',

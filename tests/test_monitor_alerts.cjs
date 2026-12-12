@@ -27,6 +27,7 @@ function element(id) {
   return elements.get(id);
 }
 const app = {
+  confirm: () => true,
   document: { getElementById: element, querySelectorAll: () => [] },
   localStorage: { getItem: () => null },
   setInterval: () => 1, clearInterval() {},
@@ -41,7 +42,7 @@ const success = { ...failure, timestamp: "2026-11-25T10:24:13-05:00",
   anomaly: false, anomaly_reasons: [] };
 const banner = element("alertBanner");
 const apply = (latest, running = true) => app.handlers.applyMonitorStatus({
-  running, target: "US", interval_sec: 30, latest,
+  running, target: "US", interval_sec: 30, latest, history_cursor: "snapshot",
   items: latest ? [failure, latest] : [],
 });
 const hidden = () => banner.classList.contains("hidden");
@@ -69,6 +70,11 @@ const hidden = () => banner.classList.contains("hidden");
   assert.equal(hidden(), false, "monitor recovery must preserve a scan error");
   assert.equal(banner.textContent, "扫描失败: HTTP 503");
   apply(failure);
+  await app.handlers.clearHistory();
+  assert.match(banner.textContent, /后台守护告警.*连接失败/, "failed clear must preserve the alert and history");
+  assert.match(element("pulseBody").innerHTML, /连接失败/);
+  app.fetch = async path => ({ok:true, json:async () => path.endsWith("/clear") ? {ok:true} :
+    {running:true,target:"US",interval_sec:30,latest:null,items:[]}});
   await app.handlers.clearHistory();
   assert.equal(banner.textContent, "扫描失败: HTTP 503", "clearing monitor history must preserve scan errors");
   assert.equal(hidden(), false);

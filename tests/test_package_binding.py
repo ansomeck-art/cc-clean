@@ -134,7 +134,8 @@ class PackageBindingTests(unittest.TestCase):
                     and node.func.attr == 'update'):
                 observed.update(keyword.arg for keyword in node.keywords
                                 if isinstance(keyword.value, ast.Constant) and keyword.value.value is True)
-        self.assertEqual(observed, expected)
+        self.assertEqual(len(expected), 19)
+        self.assertEqual(observed, expected | {'privacy_switches_match_source'})
 
 
 if __name__ == '__main__':

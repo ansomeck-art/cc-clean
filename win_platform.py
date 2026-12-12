@@ -680,8 +680,8 @@ def _parse_route_print_v6(text: str) -> List[Dict[str, Any]]:
 
 def win_check_tun_details() -> Dict[str, Any]:
     """Structured Windows TUN, route metric priority, IPv6 default route, and per-adapter DNS audit."""
-    _, ipcfg, _ = _run_win_cmd(["ipconfig", "/all"], timeout=5)
-    _, rt4_out, _ = _run_win_cmd(["route", "print", "-4"], timeout=5)
+    config_rc, ipcfg, _ = _run_win_cmd(["ipconfig", "/all"], timeout=5)
+    route_rc, rt4_out, _ = _run_win_cmd(["route", "print", "-4"], timeout=5)
     _, rt6_out, _ = _run_win_cmd(["route", "print", "-6"], timeout=5)
 
     parsed = _parse_ipconfig_all(ipcfg)
@@ -714,6 +714,7 @@ def win_check_tun_details() -> Dict[str, Any]:
 
     return {
         "tun_up": tun_up,
+        "tun_readable": bool(config_rc == route_rc == 0 and ipcfg.strip() and rt4_out.strip() and (tun_up or v4_routes)),
         "tun_ips": tun_ips,
         "tun_ip_set": tun_ip_set,
         "default_routes": default_routes,
@@ -1123,6 +1124,71 @@ def win_audit_clash_proxy(
     return {"title": "代理与 Windows 客户端配置 (脱敏)", "checks": checks}
 
 
+def _win_privacy_checks(read_reg: Callable[..., Any]) -> List[Dict[str, str]]:
+    """Classify configuration evidence only. Never infer app access or coordinates."""
+    machine, user = "HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER"
+
+    def read(root, path, name):
+        try:
+            return read_reg(root, path, name, None)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+
+    def startup(value):
+        if type(value) is not int:
+            return None
+        return {2: "on", 3: "on", 4: "off"}.get(value)
+
+    def consent(value):
+        if not isinstance(value, str):
+            return None
+        return {"allow": "on", "deny": "off"}.get(value.strip().lower())
+
+    def make_switch(cid, title, source, state, reason, detail):
+        if state == "unknown":
+            item = _make_check(cid, title, "UNVERIFIED", "未核实", detail)
+        else:
+            enabled = state == "on"
+            item = _make_check(cid, title, "WARN" if enabled else "PASS",
+                               title + ("已开启" if enabled else "已关闭"), detail,
+                               severity="high" if enabled else "low")
+        item.update(switch_state=state, source=source, reason_code=reason)
+        return item
+
+    start = read(machine, r"SYSTEM\CurrentControlSet\Services\tzautoupdate", "Start")
+    zone = startup(start)
+    zone_check = make_switch(
+        "auto_timezone", "自动设置时区", "windows_tzautoupdate", zone or "unknown",
+        "" if zone else ("unavailable" if start is None else "invalid"),
+        {"on": "自动时区服务配置为可用，未满足关闭要求。此项未核实服务当前是否正在运行。",
+         "off": "本次确认自动时区服务配置为禁用。定位服务与当前时区单独判断。",
+         None: "自动时区服务配置缺失、无法读取或值异常，请在日期和时间设置中核对。"}[zone],
+    )
+
+    consent_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location"
+    machine_value = read(machine, consent_key, "Value")
+    user_value = read(user, consent_key, "Value")
+    service = read(machine, r"SYSTEM\CurrentControlSet\Services\lfsvc", "Start")
+    sensor = read(machine, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides"
+                  r"\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}", "SensorPermissionState")
+    # A single user denial or a disabled provider cannot prove the system
+    # switch is off. Keep contradictory/incomplete evidence out of PASS.
+    signals = [consent(machine_value), consent(user_value), startup(service),
+               {0: "off", 1: "on"}.get(sensor) if type(sensor) is int else None]
+    if "off" in signals and "on" in signals:
+        reason = "conflict"
+        detail = "设备、用户或服务的定位设置不一致，请在位置隐私设置中核对系统开关。"
+    elif None in signals:
+        reason = "unavailable" if None in (machine_value, user_value, service, sensor) else "invalid"
+        detail = "定位配置缺失、无法读取或值异常，无法确认系统开关状态。"
+    else:
+        reason = ""
+        detail = "仅核对设备、用户、服务及传感器的配置，不能判断具体应用的授权、位置读取或传输。"
+    location_check = make_switch("location_services", "Windows 定位服务", "windows_location_settings",
+                                 "unknown" if reason else signals[0], reason, detail)
+    return [zone_check, location_check]
+
+
 def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Windows comprehensive OS fingerprint & anti-risk audit."""
     checks: List[Dict[str, str]] = []
@@ -1278,68 +1344,8 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
             )
         )
 
-    # 4. Auto Timezone (tzautoupdate service)
-    tz_auto_start = _read_reg("HKEY_LOCAL_MACHINE", r"SYSTEM\CurrentControlSet\Services\tzautoupdate", "Start", None)
-    if tz_auto_start == 4:
-        checks.append(_make_check("auto_timezone", "自动设置时区 (tzautoupdate)", "PASS", "已关闭 (Start=4)", "已锁定手动时区，不会被位置服务自动覆盖。"))
-    elif tz_auto_start in (2, 3):
-        checks.append(
-            _make_check(
-                "auto_timezone",
-                "自动设置时区 (tzautoupdate)",
-                "WARN",
-                f"已启用 (Start={tz_auto_start})",
-                "开启自动设置时区后，Windows 联网或唤醒时可能按物理 Wi-Fi 定位切回真实时区。",
-                "在 设置 -> 时间和语言 -> 日期和时间 关闭「自动设置时区」。",
-                'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\tzautoupdate" /v Start /t REG_DWORD /d 4 /f',
-                severity="high",
-            )
-        )
-    else:
-        checks.append(_make_check("auto_timezone", "自动设置时区 (tzautoupdate)", "INFO", f"Start={tz_auto_start}", "无法确认自动时区服务状态，请在系统日期和时间设置中手动核对。"))
-
-    # 5. Windows Location Services (ConsentStore + lfsvc + SensorOverrides)
-    loc_lm = str(
-        _read_reg(
-            "HKEY_LOCAL_MACHINE",
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
-            "Value",
-            "",
-        )
-        or ""
-    ).strip()
-    loc_cu = str(
-        _read_reg(
-            "HKEY_CURRENT_USER",
-            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
-            "Value",
-            "",
-        )
-        or ""
-    ).strip()
-    lfsvc_start = _read_reg("HKEY_LOCAL_MACHINE", r"SYSTEM\CurrentControlSet\Services\lfsvc", "Start", None)
-    sensor_perm = _read_reg(
-        "HKEY_LOCAL_MACHINE",
-        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}",
-        "SensorPermissionState",
-        None,
-    )
-    loc_denied = (loc_lm.lower() == "deny") or (loc_cu.lower() == "deny") or (lfsvc_start == 4) or (sensor_perm == 0)
-    loc_obs_str = f"HKLM={loc_lm or '-'} | HKCU={loc_cu or '-'} | lfsvc.Start={lfsvc_start if lfsvc_start is not None else '-'}"
-    if loc_denied:
-        checks.append(_make_check("location_services", "Windows 定位服务 (Wi-Fi 物理定位)", "PASS", loc_obs_str, "Windows 定位服务或地理位置服务已关闭。"))
-    else:
-        checks.append(
-            _make_check(
-                "location_services",
-                "Windows 定位服务 (Wi-Fi 物理定位)",
-                "WARN",
-                loc_obs_str,
-                "Windows 定位依靠周边 Wi-Fi 物理信号（BSSID）测算位置，完全绕过代理隧道。",
-                "在 设置 -> 隐私和安全性 -> 位置 中关闭「位置服务」。",
-                severity="high",
-            )
-        )
+    # 4–5. Auto time zone and location are independent observations.
+    checks.extend(_win_privacy_checks(_read_reg))
 
     # 6. Computer Name & User Profile Path CJK Check
     comp_name = os.environ.get("COMPUTERNAME") or socket.gethostname() or ""
@@ -2319,22 +2325,22 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
     win_tainted = bool(oauth_tainted or win_log_tainted)
     if win_tainted and win_anchors:
         checks.append(_make_check(
-            "claude_tainted_device_binding", "跨账号硬设备绑定与封禁连坐风险", "FAIL",
-            f"存在历史封禁/OAuth 403 污点，且残留 {len(win_anchors)} 项硬设备绑定：{'、'.join(win_anchors)}",
-            "历史日志已检出封禁/地区拒绝或 OAuth /authorize 403(len=123) 特征，同时本机保留跨账号硬设备绑定锚点；直接登新号极易连坐。",
-            "切勿直接登录新号，先退出 Claude 并完整清理桌面端及 MSIX 容器下的设备指纹目录，再更换干净静态住宅出口 IP。",
+            "claude_tainted_device_binding", "历史响应与当前硬设备绑定记录", "FAIL",
+            f"存在历史拒绝响应特征，当前有 {len(win_anchors)} 项硬设备绑定：{'、'.join(win_anchors)}",
+            "历史来源为本地日志，事件时间未核实。当前扫描另发现硬设备绑定相关记录。本地记录不能证明服务端已关联不同账号。",
+            "请分别核对历史记录时间和当前数据。无法据此判断当前账号状态。",
             severity="critical",
         ))
     elif win_anchors:
         checks.append(_make_check(
-            "claude_tainted_device_binding", "跨账号硬设备绑定与封禁连坐风险", "INFO",
-            f"未检出封禁污点；单账号正常设备绑定 {len(win_anchors)} 项：{'、'.join(win_anchors)}",
-            "存在单账号正常的跨会话设备绑定文件（不读取私钥/UUID/Cookie 值）；单账号使用无需清理，换号前需整体重置。",
+            "claude_tainted_device_binding", "历史响应与当前硬设备绑定记录", "INFO",
+            f"未命中受检历史特征，当前本地记录 {len(win_anchors)} 项：{'、'.join(win_anchors)}",
+            "存在单账号正常的跨会话设备绑定文件（不读取私钥/UUID/Cookie 值）；无法凭本地文件数量判断使用账号或服务端关联。",
             severity="low",
         ))
     elif claude_data_roots:
         checks.append(_make_check(
-            "claude_tainted_device_binding", "跨账号硬设备绑定与封禁连坐风险", "PASS",
+            "claude_tainted_device_binding", "历史响应与当前硬设备绑定记录", "PASS",
             "未发现跨账号硬设备绑定残留",
             "IndexedDB ECDSA 密钥、ant-did、追踪 Cookie 与设备注册表均未发现残留。",
             severity="low",

@@ -98,7 +98,7 @@ class FoundationTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         barrier = threading.Barrier(8)
         result = {"fixture": True}
-        def scan(target):
+        def scan(target, probe_anthropic=False, *, network_mode=None):
             entered.set()
             self.assertTrue(release.wait(2))
             return result
@@ -114,7 +114,7 @@ class FoundationTests(unittest.TestCase):
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
                     with server._SCAN_LOCK:
-                        flight = server._SCAN_FLIGHTS.get("US")
+                        flight = server._SCAN_FLIGHTS.get(("US", False, server.get_prefs()["network_mode"], None))
                     if flight and len(flight._condition._waiters) == 7:
                         break
                     time.sleep(.005)

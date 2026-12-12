@@ -71,7 +71,7 @@ def main():
     pref_path.write_text(json.dumps({**server.PREFS_DEFAULTS, 'auto_start_monitor': False,
                                     'protection_enabled': False, 'notify_enabled': False}))
     environment = {**os.environ, 'REGIONGUARD_DATA_DIR': isolated.name}
-    mount = ROOT / 'build/verify-readonly-dmg'
+    mount = Path(isolated.name) / 'verify-readonly-dmg'
     mount.mkdir(parents=True, exist_ok=True)
     mounted = False
     process = None
@@ -112,6 +112,12 @@ def main():
         assert request(port, '/api/headers')['native_connections_available'] is True
         result['frozen_native_socket_library_loaded'] = True
         assert request(port, '/api/prefs')['run_mode'] == 'menubar'
+        check = request(port, '/api/privacy/status')
+        assert set(check["switches"]) == {"auto_timezone", "location_services"}
+        assert all(v in ("on", "off") for v in check["switches"].values())
+        assert check["switches"] == server.privacy_status()["switches"]
+        assert set(check["target_permissions"]) == {"source", "observed_at", "status", "records"}
+        result["privacy_switches_match_source"] = True
         html = request(port, '/').decode()
         assert 'runModeBadge' in html and 'fingerprint-checks.js' in html and 'locale-checks.js' in html
         assert 'protectionEnabled' in html and 'localGuardInterval' in html

@@ -1,31 +1,30 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for building a portable single-file RegionGuard.exe on Windows.
 
-block_cipher = None
+import runpy
+
+release = runpy.run_path('build_info.py')
+metadata = release['capture']('windows')
 
 a = Analysis(
     ['server.py'],
     pathex=['.'],
     binaries=[],
-    datas=[('static', 'static')],
+    datas=[('static', 'static'), (metadata, '.')],
     hiddenimports=['win_platform'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
 )
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
     a.binaries,
-    a.zipfiles,
     a.datas,
     [],
     name='RegionGuard',

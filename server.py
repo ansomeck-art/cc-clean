@@ -35,6 +35,7 @@ import urllib.parse
 import zlib
 import mac_platform
 import claude_cleaner
+from cleanup_policy import OPTION_KEYS, PreviewConflict
 from proxy_runtime import BEACON_HOSTS, PAYMENT_HOSTS, PaymentRouteObserver, beacon_route_check, payment_route_check
 from readonly_telemetry import ReadonlyTelemetryService, telemetry_filter_check
 from service_diagnostics import DIAGNOSTIC_KEYS, DIAGNOSTIC_LABELS, classify_http
@@ -42,9 +43,13 @@ from client_version import ClaudeVersionObserver
 from traffic_watch import ClaudeTrafficWatch
 from native_connections import native_backend_available
 from protection import FastProtector
+import scan_report
+import privacy_evidence
+import probe_results
+import secrets
 from scan_diagnostics import (DOMAIN_CONSISTENCY_DOMAINS, domain_consistency_check, edns_check,
                               mac_killswitch_check, proxy_latency_check,
-                              geoip_consistency_check, current_scan_summary)
+                              geoip_consistency_check)
 from reputation_diagnostics import build_reputation_diagnostics
 from probe_timing import TIMING_MARKER, parse_curl_timing
 from audit_common import count_log_tail, safe_parse_clash_yaml, safe_parse_surge_conf, inspect_telemetry
@@ -330,6 +335,9 @@ _COMMAND_LOCK = threading.Lock()
 _ACTIVE_COMMANDS = set()
 HISTORY_LOCK = threading.Lock()
 PULSE_HISTORY: Deque[Dict[str, Any]] = collections.deque(maxlen=500)
+# Cursor counts appends, even when a bounded deque evicts its oldest record.
+_HISTORY_EPOCH = secrets.token_hex(12)
+_HISTORY_SEQ = 0
 BASELINE_IP: Optional[str] = None
 
 
@@ -390,9 +398,12 @@ def run_cmd(cmd: List[str], timeout: int = 8, env=None) -> Tuple[int, str, str]:
         except subprocess.TimeoutExpired:
             command.kill()
             command.communicate()
+            probe_results.note_transport(124)
             return 124, "", "timeout"
+        probe_results.note_transport(command.returncode)
         return command.returncode, _decode_cmd_bytes(stdout), _decode_cmd_bytes(stderr)
     except Exception:
+        probe_results.note_transport(1)
         return 1, "", "command unavailable"
     finally:
         if command is not None:
@@ -1554,12 +1565,14 @@ def _audit_linux_residue_basic() -> Dict[str, Any]:
 # Full Scan Orchestrator
 # ---------------------------------------------------------------------------
 _SCAN_LOCK = threading.Lock()
-_SCAN_FLIGHTS: Dict[str, concurrent.futures.Future] = {}
+_SCAN_FLIGHTS: Dict[tuple, concurrent.futures.Future] = {}
+_SNAPSHOTS = scan_report.Snapshots()
 
 
-def run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str, Any]:
+def run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_mode=None, scan_revision=None) -> Dict[str, Any]:
     target_code = target_code.upper() if target_code.upper() in TARGETS else "US"
-    flight_key = f"{target_code}:active" if probe_anthropic else target_code
+    mode = network_mode or get_prefs()["network_mode"]
+    flight_key = (target_code, bool(probe_anthropic), mode, scan_revision)
     with _SCAN_LOCK:
         flight = _SCAN_FLIGHTS.get(flight_key)
         owner = flight is None
@@ -1569,7 +1582,7 @@ def run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str, 
     if not owner:
         return flight.result()
     try:
-        result = _run_full_scan(target_code, True) if probe_anthropic else _run_full_scan(target_code)
+        result = _run_full_scan(target_code, probe_anthropic, network_mode=mode)
         flight.set_result(result)
         return result
     except BaseException as exc:
@@ -1580,60 +1593,95 @@ def run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str, 
             _SCAN_FLIGHTS.pop(flight_key, None)
 
 
-def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str, Any]:
+DEFAULT_COMPONENTS = [
+    ("Stripe JS", "https://js.stripe.com/v3/", "critical"),
+    ("Stripe API", "https://api.stripe.com/", "critical"),
+    ("hCaptcha JS", "https://js.hcaptcha.com/1/api.js", "critical"),
+    ("hCaptcha Assets", "https://newassets.hcaptcha.com/", "critical"),
+    ("Google OAuth", "https://accounts.google.com/Generate204", "critical"),
+    ("Apple OAuth", "https://appleid.apple.com/", "critical"),
+    ("Datadog RUM", "https://browser-intake-us5-datadoghq.com/", "telemetry"),
+    ("Intercom", "https://widget.intercom.io/", "telemetry"),
+]
+OPTIONAL_COMPONENTS = [
+    ("Stripe Radar", "https://m.stripe.network/", "critical"),
+    ("hCaptcha API", "https://api.hcaptcha.com/", "critical"),
+    ("CF Turnstile", "https://challenges.cloudflare.com/turnstile/v0/api.js", "critical"),
+    ("Sift Beacon", "https://s-cdn.anthropic.com/", "critical"),
+    ("Anthropic Event API", "https://a-api.anthropic.com/", "telemetry"),
+    ("Claude Assets Proxy", "https://assets-proxy.anthropic.com/", "critical"),
+    ("Anthropic Statsig (旧版)", "https://statsig.anthropic.com/", "legacy"),
+    ("Claude Model Catalog", "https://downloads.claude.ai/model-catalog/v1/catalog.json", "telemetry"),
+    ("Claude Portal", "https://claude.com/", "critical"),
+    ("Claude Artifact Sandbox", "https://www.claudeusercontent.com/", "telemetry"),
+    ("Claude MCP Proxy", "https://mcp-proxy.anthropic.com/", "telemetry"),
+    ("Sentry (Anthropic)", "https://o1158394.ingest.us.sentry.io/", "telemetry"),
+]
+
+
+def component_probes(active):
+    return DEFAULT_COMPONENTS + (OPTIONAL_COMPONENTS if active else [])
+
+
+def privacy_status():
+    """Local-only diagnostics. Never run account, network or coordinate probes."""
+    checks = []
+    if IS_MACOS:
+        checks = mac_platform._mac_privacy_checks(run_cmd)
+    elif IS_WINDOWS and win_platform is not None:
+        checks = win_platform._win_privacy_checks(win_platform._read_reg)
+    return {"switches": {r["id"]: r["switch_state"] for r in checks},
+            "target_permissions": privacy_evidence.desktop_permissions()}
+
+
+def probe_plan(active):
+    return {
+        "active": bool(active),
+        "components": [label for label, _, _ in component_probes(active)],
+        "backend": "Cloudflare、GeoIP、DNS、Mullvad、IPLeak、STUN、NTP",
+        "optional": "Claude、Anthropic 相关站点及国内 IP 回显站" if active else "",
+        "conditional": "取得出口后可能追加归属、信誉、WHOIS、RDAP、反向 DNS 及 DNSBL 查询",
+        "browser": "GeoJS、ipify 和可用时的 Google / Cloudflare STUN",
+        "pulse": "Cloudflare，失败时可回退至 1.1.1.1 或重试",
+    }
+
+
+def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_mode=None) -> Dict[str, Any]:
     t0 = time.monotonic()
     target_code = target_code.upper()
     if target_code not in TARGETS:
         target_code = "SG"
     target_cfg = TARGETS[target_code]
     stealth_mode = not bool(probe_anthropic)
-    gateway_mode = get_prefs().get("network_mode") == "gateway"
+    gateway_mode = (network_mode or get_prefs()["network_mode"]) == "gateway"
 
     cf_domains = ["one.one.one.one"] if stealth_mode else list(DOMAIN_CONSISTENCY_DOMAINS)
 
     payment_observer = PaymentRouteObserver().start() if IS_MACOS else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=44) as pool:
         # Phase A: immediate parallel launch
-        f_primary = pool.submit(_trace_neutral_cloudflare) if stealth_mode else pool.submit(_trace_domain, "claude.ai")
-        f_ipinfo = pool.submit(_query_geoip_ipinfo)
-        f_ipapi = pool.submit(_query_geoip_ipapi)
-        f_ifconfig = pool.submit(_query_geoip_ifconfig)
-        f_edns = pool.submit(_query_edns_reliable)
-        f_mullvad = pool.submit(_query_mullvad)
-        f_ipleak = pool.submit(_query_ipleak)
-        f_ipv6 = pool.submit(curl_fetch, "https://www.cloudflare.com/cdn-cgi/trace", 5, True)
-        f_clock = pool.submit(_check_clock_drift)
-        f_stun_cf = pool.submit(_stun_probe, "stun.cloudflare.com", 3478)
-        f_stun_gg = pool.submit(_stun_probe, "stun.l.google.com", 19302)
-        f_ntp = pool.submit(_ntp_probe)
-        f_edge = None if stealth_mode else pool.submit(_probe_claude_edge_redirect)
-        f_split_dns = pool.submit(_check_split_dns_resolution, bool(probe_anthropic))
-        neutral_tp_specs = [
-            ("Stripe JS", "https://js.stripe.com/v3/", "critical"),
-            ("Stripe API", "https://api.stripe.com/", "critical"),
-            ("hCaptcha JS", "https://js.hcaptcha.com/1/api.js", "critical"),
-            ("hCaptcha Assets", "https://newassets.hcaptcha.com/", "critical"),
-            ("Google OAuth", "https://accounts.google.com/Generate204", "critical"),
-            ("Apple OAuth", "https://appleid.apple.com/", "critical"),
-            ("Datadog RUM", "https://browser-intake-us5-datadoghq.com/", "telemetry"),
-            ("Intercom", "https://widget.intercom.io/", "telemetry"),
-        ]
-        anthropic_tp_specs = [
-            ("Stripe Radar", "https://m.stripe.network/", "critical"),
-            ("hCaptcha API", "https://api.hcaptcha.com/", "critical"),
-            ("CF Turnstile", "https://challenges.cloudflare.com/turnstile/v0/api.js", "critical"),
-            ("Sift Beacon", "https://s-cdn.anthropic.com/", "critical"),
-            ("Anthropic Event API", "https://a-api.anthropic.com/", "telemetry"),
-            ("Claude Assets Proxy", "https://assets-proxy.anthropic.com/", "critical"),
-            ("Anthropic Statsig (旧版)", "https://statsig.anthropic.com/", "legacy"),
-            ("Claude Model Catalog", "https://downloads.claude.ai/model-catalog/v1/catalog.json", "telemetry"),
-            ("Claude Portal", "https://claude.com/", "critical"),
-            ("Claude Artifact Sandbox", "https://www.claudeusercontent.com/", "telemetry"),
-            ("Claude MCP Proxy", "https://mcp-proxy.anthropic.com/", "telemetry"),
-            ("Sentry (Anthropic)", "https://o1158394.ingest.us.sentry.io/", "telemetry"),
-        ]
-        tp_specs = neutral_tp_specs if stealth_mode else (neutral_tp_specs + anthropic_tp_specs)
-        f_tp = [(name, pool.submit(_probe_third_party, name, url, cat)) for name, url, cat in tp_specs]
+        ledger = probe_results.Ledger(pool)
+        f_primary = (ledger.submit("Cloudflare · 出口", _trace_neutral_cloudflare) if stealth_mode
+                     else ledger.submit("Claude · 出口", _trace_domain, "claude.ai"))
+        f_ipinfo = ledger.submit("IPinfo", _query_geoip_ipinfo)
+        f_ipapi = ledger.submit("IP-API", _query_geoip_ipapi)
+        f_ifconfig = ledger.submit("ifconfig", _query_geoip_ifconfig)
+        f_edns = ledger.submit("EDNS", _query_edns_reliable)
+        f_mullvad = ledger.submit("Mullvad", _query_mullvad)
+        f_ipleak = ledger.submit("IPLeak", _query_ipleak)
+        f_ipv6 = ledger.submit("Cloudflare IPv6", curl_fetch, "https://www.cloudflare.com/cdn-cgi/trace", 5, True)
+        f_clock = ledger.submit("HTTP 时钟", _check_clock_drift)
+        f_stun_cf = ledger.submit("Cloudflare STUN", _stun_probe, "stun.cloudflare.com", 3478)
+        f_stun_gg = ledger.submit("Google STUN", _stun_probe, "stun.l.google.com", 19302)
+        f_ntp = ledger.submit("NTP", _ntp_probe)
+        f_edge = ledger.submit("Claude Login Edge", None if stealth_mode else _probe_claude_edge_redirect)
+        f_split_dns = ledger.submit("DNS 解析", _check_split_dns_resolution, bool(probe_anthropic))
+        tp_specs = component_probes(probe_anthropic)
+        f_tp = [(name, ledger.submit(name, _probe_third_party, name, url, cat)) for name, url, cat in tp_specs]
+
+        if stealth_mode:
+            for label, _, _ in OPTIONAL_COMPONENTS:
+                ledger.submit(label, None)
 
         # Platform-specific system, TUN, proxy & residue audits
         if IS_WINDOWS and win_platform is not None:
@@ -1659,9 +1707,9 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
             f_residue = pool.submit(_audit_linux_residue_basic)
 
         extra_cf = cf_domains if stealth_mode else cf_domains[1:]
-        f_domains = {d: pool.submit(_trace_domain, d) for d in extra_cf}
-        f_cn1 = None if stealth_mode else pool.submit(_check_cn_ip_url, "myip.ipip.net", "https://myip.ipip.net")
-        f_cn2 = None if stealth_mode else pool.submit(_check_cn_ip_url, "ip.3322.net", "http://ip.3322.net")
+        f_domains = {d: ledger.submit("HTTP · " + d, _trace_domain, d) for d in extra_cf}
+        f_cn1 = ledger.submit("myip.ipip.net", None if stealth_mode else _check_cn_ip_url, "myip.ipip.net", "https://myip.ipip.net")
+        f_cn2 = ledger.submit("ip.3322.net", None if stealth_mode else _check_cn_ip_url, "ip.3322.net", "http://ip.3322.net")
 
         primary_trace = f_primary.result()
         ipinfo_self = f_ipinfo.result()
@@ -1679,26 +1727,48 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
 
         # Phase B: IP-dependent GeoIP/WHOIS/DNSBL/reputation queries in parallel
         # If default overseas proxy group returned a DIFFERENT IP than claude.ai, also query IPinfo/ip-api for claude.ai's TRUE IP!
+        conditional = {
+            "ipinfo_true": "IPinfo 补查",
+            "ipapi_true": "IP-API 补查",
+            "ipwhois": "IPWhois",
+            "ip2loc": "IP2Location",
+            "ipsb": "IP.SB",
+            "dbip": "DB-IP",
+            "geojs": "GeoJS",
+            "ripe_mm": "RIPE MaxMind",
+            "ipapi_is": "ipapi.is",
+            "ripe_pfx": "RIPE Prefix",
+            "blackbox": "BlackBox",
+            "proxycheck": "ProxyCheck",
+            "whois": "WHOIS",
+            "rdap": "RDAP",
+            "rdns": "反向 DNS",
+            "dnsbl": "DNSBL",
+        }
         ip_futures: Dict[str, concurrent.futures.Future] = {}
         if egress_ip:
             if claude_ip and ipinfo_self.get("ip") and ipinfo_self.get("ip") != claude_ip:
-                ip_futures["ipinfo_true"] = pool.submit(_query_geoip_ipinfo, claude_ip)
+                ip_futures["ipinfo_true"] = ledger.submit(conditional["ipinfo_true"], _query_geoip_ipinfo, claude_ip)
             if claude_ip and ipapi_self.get("ip") and ipapi_self.get("ip") != claude_ip:
-                ip_futures["ipapi_true"] = pool.submit(_query_geoip_ipapi, claude_ip)
-            ip_futures["ipwhois"] = pool.submit(_query_geoip_ipwhois, egress_ip)
-            ip_futures["ip2loc"] = pool.submit(_query_geoip_ip2location, egress_ip)
-            ip_futures["ipsb"] = pool.submit(_query_geoip_ipsb, egress_ip)
-            ip_futures["dbip"] = pool.submit(_query_geoip_dbip, egress_ip)
-            ip_futures["geojs"] = pool.submit(_query_geoip_geojs, egress_ip)
-            ip_futures["ripe_mm"] = pool.submit(_query_geoip_ripe_maxmind, egress_ip)
-            ip_futures["ipapi_is"] = pool.submit(_query_geoip_ipapi_is, egress_ip)
-            ip_futures["ripe_pfx"] = pool.submit(_query_ripe_prefix, egress_ip)
-            ip_futures["blackbox"] = pool.submit(_query_blackbox, egress_ip)
-            ip_futures["proxycheck"] = pool.submit(_query_proxycheck, egress_ip)
-            ip_futures["whois"] = pool.submit(_query_whois, egress_ip)
-            ip_futures["rdap"] = pool.submit(_query_rdap, egress_ip)
-            ip_futures["rdns"] = pool.submit(_query_rdns, egress_ip)
-            ip_futures["dnsbl"] = pool.submit(_query_dnsbl_doh, egress_ip)
+                ip_futures["ipapi_true"] = ledger.submit(conditional["ipapi_true"], _query_geoip_ipapi, claude_ip)
+            ip_futures["ipwhois"] = ledger.submit(conditional["ipwhois"], _query_geoip_ipwhois, egress_ip)
+            ip_futures["ip2loc"] = ledger.submit(conditional["ip2loc"], _query_geoip_ip2location, egress_ip)
+            ip_futures["ipsb"] = ledger.submit(conditional["ipsb"], _query_geoip_ipsb, egress_ip)
+            ip_futures["dbip"] = ledger.submit(conditional["dbip"], _query_geoip_dbip, egress_ip)
+            ip_futures["geojs"] = ledger.submit(conditional["geojs"], _query_geoip_geojs, egress_ip)
+            ip_futures["ripe_mm"] = ledger.submit(conditional["ripe_mm"], _query_geoip_ripe_maxmind, egress_ip)
+            ip_futures["ipapi_is"] = ledger.submit(conditional["ipapi_is"], _query_geoip_ipapi_is, egress_ip)
+            ip_futures["ripe_pfx"] = ledger.submit(conditional["ripe_pfx"], _query_ripe_prefix, egress_ip)
+            ip_futures["blackbox"] = ledger.submit(conditional["blackbox"], _query_blackbox, egress_ip)
+            ip_futures["proxycheck"] = ledger.submit(conditional["proxycheck"], _query_proxycheck, egress_ip)
+            ip_futures["whois"] = ledger.submit(conditional["whois"], _query_whois, egress_ip)
+            ip_futures["rdap"] = ledger.submit(conditional["rdap"], _query_rdap, egress_ip)
+            ip_futures["rdns"] = ledger.submit(conditional["rdns"], _query_rdns, egress_ip)
+            ip_futures["dnsbl"] = ledger.submit(conditional["dnsbl"], _query_dnsbl_doh, egress_ip)
+
+        for key, label in conditional.items():
+            if key not in ip_futures:
+                ledger.submit(label, None)
 
         edns_res = f_edns.result()
         mullvad_res = f_mullvad.result()
@@ -1722,7 +1792,7 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
                 "ok": True,
                 "skipped_stealth": True,
                 "status": "INFO",
-                "note": "零触碰静默保护（默认不请求 claude.ai/login，防暴露 curl TLS 指纹）",
+                "note": "默认模式已跳过该登录入口，未主动请求",
                 "error": "",
             }
             if f_edge is None
@@ -2597,16 +2667,17 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         categories["routing_leaks"]["checks"].insert(
             0, network_mode_consistency_check("gateway" if gateway_mode else "local_tun", _detection))
     except Exception:
-        pass
+        categories["routing_leaks"]["checks"].insert(0, network_mode_consistency_check("", {}))
 
-    summary = current_scan_summary(categories)
     duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
-    preflight_gate = build_preflight_gate(categories, egress_summary, tp_results)
 
     return {
         "timestamp": now_iso(),
         "duration_ms": duration_ms,
         "stealth_mode": stealth_mode,
+        "target_permissions": privacy_evidence.desktop_permissions(),
+        "probe_scope": {**probe_plan(probe_anthropic), "conditional_started": bool(ip_futures),
+                        "component_attempts": len(f_tp), "results": ledger.rows},
         "probe_anthropic": bool(probe_anthropic),
         "platform": PLATFORM_KEY,
         "platform_label": PLATFORM_LABEL,
@@ -2618,8 +2689,6 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False) -> Dict[str,
         "third_party_matrix": tp_results,
         "claude_file_inventory": claude_file_inventory,
         "categories": categories,
-        **summary,
-        "preflight_gate": preflight_gate,
     }
 
 
@@ -2642,12 +2711,15 @@ def detect_network_mode() -> Dict[str, Any]:
     crashed local tunnel must stay a visible leak rather than be reinterpreted as gateway mode.
     """
     clients: List[str] = []
-    if IS_WINDOWS:
-        rc, out, _ = run_cmd(["tasklist", "/FO", "CSV", "/NH"], timeout=5)
-        names = [line.split('","')[0].strip('"') for line in (out or "").splitlines() if line.strip()] if rc == 0 else []
-    else:
-        rc, out, _ = run_cmd(["/bin/ps", "-axo", "comm="], timeout=4)
-        names = [os.path.basename(line.strip()) for line in (out or "").splitlines() if line.strip()] if rc == 0 else []
+    try:
+        args = ["tasklist", "/FO", "CSV", "/NH"] if IS_WINDOWS else ["/bin/ps", "-axo", "comm="]
+        rc, out, _ = run_cmd(args, timeout=5 if IS_WINDOWS else 4)
+        lines = [line.strip() for line in (out or "").splitlines() if line.strip()] if rc == 0 else []
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        rc, lines = 1, []
+    process_state = "failed" if rc != 0 else "read" if lines else "empty"
+    names = ([line.split('","')[0].strip('"') for line in lines] if IS_WINDOWS
+             else [os.path.basename(line) for line in lines])
     for name in names:
         low = name.lower()
         if "regionguard" in low:
@@ -2655,37 +2727,44 @@ def detect_network_mode() -> Dict[str, Any]:
         for key, label in _LOCAL_PROXY_KEYWORDS:
             if key in low and label not in clients:
                 clients.append(label)
-    tun_up = False
+    tun_up = None
     try:
         if IS_WINDOWS and win_platform is not None:
-            tun_up = bool(win_platform.win_check_tun_details().get("tun_up"))
+            data = win_platform.win_check_tun_details()
         elif IS_MACOS:
-            tun_up = bool(mac_platform.mac_check_tun_details(run_cmd).get("tun_up"))
+            data = mac_platform.mac_check_tun_details(run_cmd)
         else:
-            tun_up = bool(_check_tun_cross_platform()[0])
+            # The basic Linux adapter cannot distinguish empty output from command failure.
+            data = {"tun_up": True} if _check_tun_cross_platform()[0] else {}
+        if data.get("tun_readable") is not False and type(data.get("tun_up")) is bool:
+            tun_up = data["tun_up"]
     except Exception:
-        tun_up = False
-    local_running = bool(clients or tun_up)
-    if clients and tun_up:
-        reason = f"检测到本机正在运行 {'/'.join(clients[:3])}，且 TUN 虚拟网卡已接管路由"
+        pass
+    complete = process_state == "read" and tun_up is not None
+    conflict = complete and bool(clients) != tun_up
+    if not complete:
+        reason, recommendation = "进程或网卡结果缺失，无法核实当前模式", None
+    elif conflict:
+        reason, recommendation = "进程与网卡信号不一致，需手动核实", None
     elif clients:
-        reason = f"检测到本机正在运行 {'/'.join(clients[:3])}（未确认 TUN 接管）"
-    elif tun_up:
-        reason = "检测到本机 TUN 虚拟网卡已接管路由"
+        reason, recommendation = "本机进程及网卡均有本地模式证据", "local_tun"
     else:
-        reason = "本机未发现代理/VPN 程序或 TUN 虚拟网卡，可能由路由器/旁路由翻墙"
+        reason, recommendation = "本次未见本机代理进程或 TUN，未核实路由器实际转发情况", "gateway"
     return {
-        "recommended": "local_tun" if local_running else "gateway",
-        "local_proxy_running": local_running,
-        "proxy_clients": clients[:6],
-        "tun_up": tun_up,
-        "reason": reason,
+        "recommended": recommendation, "verified": bool(complete and not conflict),
+        "process_state": process_state, "interface_state": "read" if tun_up is not None else "unavailable",
+        "local_proxy_running": bool(clients or tun_up) if complete else None,
+        "proxy_clients": clients[:6], "tun_up": tun_up, "reason": reason,
         "current": get_prefs().get("network_mode", "local_tun"),
     }
 
 
 def network_mode_consistency_check(mode: str, detection: Dict[str, Any]) -> Dict[str, Any]:
-    running = bool(detection.get("local_proxy_running"))
+    running = detection.get("local_proxy_running")
+    if detection.get("verified") is False or type(running) is not bool:
+        return make_check("network_mode_consistency", "网络模式一致性", "UNVERIFIED",
+                          detection.get("reason", "本机进程或网卡未核实"),
+                          "无法确认所选模式与当前状态一致，保留用户设置。")
     obs = f"当前={'路由器/网关代理' if mode == 'gateway' else '本机代理'} | 识别：{detection.get('reason', '未知')}"
     if mode == "gateway" and running:
         return make_check(
@@ -2879,11 +2958,11 @@ def build_preflight_gate(
 
     cfg_locale_chk = by_id.get("claude_config_locale")
     if cfg_locale_chk and cfg_locale_chk.get("status") == "FAIL":
-        add_block(f"Claude config.json 语言为受限简体中文（{cfg_locale_chk.get('observed', 'zh-Hans')}），将通过 x-app-locale 请求头直出")
+        add_block(f"Claude config.json 语言为受限简体中文（{cfg_locale_chk.get('observed', 'zh-Hans')}），可用于生成 x-app-locale 请求头，本次发送未核实")
 
     tainted_bind_chk = by_id.get("claude_tainted_device_binding")
     if tainted_bind_chk and tainted_bind_chk.get("status") == "FAIL":
-        add_block("本机历史日志存在封禁/OAuth 403 特征，且跨账号硬设备绑定（IndexedDB ECDSA / ant-did / Cookies）未重置，直接登新号极易连坐")
+        add_block("历史日志命中拒绝响应特征，当前仍有硬设备绑定相关本地记录。无法据此判断账号状态或服务端关联")
 
     # 5. Known MITM or retired RegionGuard SSL root certificates
     for cid in ("custom_root_trust", "mitm_trust_certs"):
@@ -2906,7 +2985,9 @@ def build_preflight_gate(
         ("proxy_latency", "代理链路延迟偏高，易造成支付/验证码加载超时"),
         ("claude_startup_proxy", "Claude 启动日志显示经过本地代理转发（请确认非 HTTPS 解密代理）"),
         ("timezone_reboot", "修改系统时区后尚未重启，常驻进程可能缓存旧时区"),
-        ("auto_timezone", "自动设置时区仍开启"),
+        ("network_mode_consistency", "网络模式与当前本机状态不一致"),
+        ("auto_timezone", "根据当前位置自动设置时区仍开启"),
+        ("location_services", "系统定位服务已开启，目标应用授权需单独核实"),
         ("power_wake", "休眠后台唤醒设置可能造成代理瞬断"),
         ("mac_nc_vpn_cowork", "检测到系统 VPN 与 Cowork VM 冲突日志，请保持 TUN 开启并避免启用本地 Cowork VM"),
         ("mac_claude_managed_policy", "消费级 1p 模式下托管策略中的遥测禁用键会被自动剥离（不生效）"),
@@ -2915,6 +2996,8 @@ def build_preflight_gate(
         ("geoip_consistency", "多 GeoIP 库对出口归属存在分歧"),
     ):
         chk = by_id.get(cid)
+        if cid == "claude_startup_proxy" and chk and chk.get("evidence_scope") == "historical":
+            continue
         if chk and chk.get("status") in ("WARN", "FAIL"):
             add_caution(label)
 
@@ -2923,7 +3006,7 @@ def build_preflight_gate(
         "status": status,
         "block_reasons": block_reasons,
         "caution_reasons": caution_reasons,
-        "note": "红灯仅依据受限出口、路由/DNS/IPv6/UDP 绕过、Stripe/Sift/hCaptcha 不可达或与 Claude 出口分裂、Claude Local Storage/config.json 简体中文、封禁污点叠加未重置跨账号硬设备绑定、受限系统设置或已知调试/遗留 SSL 根证书等硬事实；无 Cookie 弹盾、旧版 Statsig 与伪住宅/商业段分类仅作黄灯参考。浏览器直出 IP 与 WebRTC 检查将在前端采样完成后合并。",
+        "note": "本次环境预检与后台守护独立。预检阻断仅表示命中规则，不代表应用已被停止或目标已接收数据。",
     }
 
 
@@ -2939,6 +3022,7 @@ PROTECTION_MODES = ("alert", "hard_leak")
 NETWORK_MODES = ("local_tun", "gateway")
 _PREFS_LOCK = threading.RLock()
 _PREFS = dict(PREFS_DEFAULTS)
+_SCAN_REVISION = time.time_ns() // 1_000_000
 PULSE_LOCK = threading.Lock()
 PROTECTION_HISTORY = collections.deque(maxlen=100)
 PROTECTION_HISTORY_LOCK = threading.Lock()
@@ -2983,35 +3067,144 @@ def _validate_prefs(changes):
     return result
 
 
+class _RuntimeFile:
+    """Per-file recovery state. Call under the owning preferences/history lock."""
+
+    def __init__(self):
+        self.status = "ok"
+        self.backup_needed = False
+        self.backed_up = False
+
+    def damaged(self):
+        self.backup_needed = True
+        self.status = "recovery_pending"
+
+    def read(self, path, limit, *, tail=False):
+        self.status = "ok"
+        self.backup_needed = self.backed_up = False
+        try:
+            if os.path.islink(path):
+                raise OSError("linked runtime file")
+            with open(path, "rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                if size > limit:
+                    self.damaged()
+                    if not tail:
+                        return b""
+                    # Keep the latest complete lines, not the oldest prefix.
+                    handle.seek(size - limit - 1)
+                    partial = handle.read(1) != b"\n"
+                    data = handle.read(limit)
+                    return data.partition(b"\n")[2] if partial else data
+                return handle.read(limit)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            self.status = "read_error"
+            return None
+
+    def save(self, path, text, limit):
+        if self.status == "read_error":
+            raise OSError("runtime data could not be read")
+        try:
+            if len(text.encode("utf-8")) > limit or os.path.islink(path):
+                raise OSError("unsafe runtime file")
+            if self.backup_needed and not self.backed_up:
+                # Preserve exact bytes once, including malformed/truncated lines.
+                # Never mutate or create a backup on startup or a read-only call.
+                with open(path, "rb") as source:
+                    fd, backup = tempfile.mkstemp(prefix=os.path.basename(path) + ".recovery-",
+                                                  suffix=".bak", dir=os.path.dirname(path))
+                    try:
+                        with os.fdopen(fd, "wb") as out:
+                            shutil.copyfileobj(source, out, 65536)
+                            out.flush()
+                            os.fsync(out.fileno())
+                    except BaseException:
+                        os.unlink(backup)
+                        raise
+                self.backed_up = True
+            _atomic_write(path, text)
+        except OSError:
+            self.status = "write_error"
+            raise
+        self.status = "recovered" if self.backed_up else "ok"
+
+
+_PREF_FILE = _RuntimeFile()
+_HISTORY_FILE = _RuntimeFile()
+_PREF_EXTRAS = {}
+_PREF_BYTES = 65536
+_HISTORY_BYTES = 2 * 1024 * 1024
+
+
+def _runtime_json(raw):
+    # Duplicate keys are ambiguous, especially for user choices. Retain the
+    # source bytes rather than silently applying whichever one appears last.
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate runtime field")
+        return result
+
+    item = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
+    if not isinstance(item, dict):
+        raise ValueError("expected JSON object")
+    json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return item
+
+
 def _load_prefs():
-    global _PREFS
-    values = dict(PREFS_DEFAULTS)
-    try:
-        from audit_common import read_json
-        loaded = read_json(PREFS_PATH, 65536)
-        for key in PREFS_DEFAULTS:
-            if key in loaded:
-                try:
-                    values.update(_validate_prefs({key: loaded[key]}))
-                except ValueError:
-                    pass
-    except (OSError, ValueError, TypeError):
-        pass
+    global _PREFS, _PREF_EXTRAS
     with _PREFS_LOCK:
+        values = dict(PREFS_DEFAULTS)
+        _PREF_EXTRAS = {}
+        raw = _PREF_FILE.read(PREFS_PATH, _PREF_BYTES)
+        if raw is not None or _PREF_FILE.status == "read_error":
+            # Existing settings must not gain new permissions through missing
+            # or invalid fields. An entirely new installation keeps its defaults.
+            values.update(auto_start_monitor=False, protection_enabled=False, notify_enabled=False)
+        if raw is not None:
+            try:
+                loaded = _runtime_json(raw)
+            except (ValueError, RecursionError):
+                _PREF_FILE.damaged()
+                loaded = {}
+            for key, value in loaded.items():
+                if key not in PREFS_DEFAULTS:
+                    # Keep future fields on disk only, never expose or apply them.
+                    _PREF_EXTRAS[key] = value
+                    continue
+                try:
+                    values.update(_validate_prefs({key: value}))
+                except (ValueError, TypeError):
+                    _PREF_FILE.damaged()
         _PREFS = values
     return get_prefs()
 
 
 def get_prefs():
     with _PREFS_LOCK:
-        return {**_PREFS, "run_mode": RUN_MODE}
+        return {**_PREFS, "run_mode": RUN_MODE, "scan_revision": _SCAN_REVISION,
+                "persistence": {"preferences": _PREF_FILE.status, "history": _HISTORY_FILE.status},
+                "probe_plans": [probe_plan(False), probe_plan(True)]}
+
+
+def invalidate_scans():
+    global _SCAN_REVISION
+    with _PREFS_LOCK:
+        _SCAN_REVISION += 1
+        _SNAPSHOTS.invalidate()
 
 
 def update_prefs(changes):
     changes = _validate_prefs(changes)
     with _PREFS_LOCK:
         values = {**_PREFS, **changes}
-        _atomic_write(PREFS_PATH, json.dumps(values, ensure_ascii=False))
+        stored = json.dumps({**_PREF_EXTRAS, **values}, ensure_ascii=False, separators=(",", ":"))
+        _PREF_FILE.save(PREFS_PATH, stored, _PREF_BYTES)
+        if any(values[k] != _PREFS[k] for k in ("target", "network_mode")):
+            invalidate_scans()
         _PREFS.update(values)
         MONITOR.configure(values["target"], values["interval_sec"], emit=False)
     MONITOR._emit()
@@ -3019,39 +3212,73 @@ def update_prefs(changes):
 
 
 def _load_pulse_history() -> None:
-    global BASELINE_IP
-    try:
-        with open(PULSE_LOG_PATH, "r", encoding="utf-8", errors="replace") as handle:
-            lines = handle.read(2 * 1024 * 1024).splitlines()
-        with HISTORY_LOCK:
-            PULSE_HISTORY.clear()
-            BASELINE_IP = None
-            for line in lines[-500:]:
-                try:
-                    event = json.loads(line)
-                    if isinstance(event, dict) and isinstance(event.get("timestamp"), str):
-                        PULSE_HISTORY.append(event)
-                        if BASELINE_IP is None and event.get("ok"):
-                            BASELINE_IP = event.get("ip")
-                except (ValueError, TypeError):
-                    pass
-    except OSError:
-        pass
+    global BASELINE_IP, _HISTORY_EPOCH, _HISTORY_SEQ
+    with HISTORY_LOCK:
+        raw = _HISTORY_FILE.read(PULSE_LOG_PATH, _HISTORY_BYTES, tail=True)
+        if _HISTORY_FILE.status == "read_error":
+            return
+        PULSE_HISTORY.clear()
+        _HISTORY_EPOCH, _HISTORY_SEQ = secrets.token_hex(12), 0
+        for line in (raw or b"").splitlines():
+            try:
+                event = _runtime_json(line)
+                if not isinstance(event.get("timestamp"), str) or not event["timestamp"]:
+                    raise ValueError("missing timestamp")
+                reasons = event.get("anomaly_reasons", [])
+                if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+                    raise ValueError("invalid history reasons")
+                if any(not isinstance(event[k], str) for k in ("target", "ip", "colo", "loc") if k in event):
+                    raise ValueError("invalid history label")
+                if any(type(event[k]) is not bool for k in
+                       ("anomaly", "ok", "changed_ip", "changed_loc", "wake_detected") if k in event):
+                    raise ValueError("invalid history flag")
+            except (ValueError, RecursionError):
+                _HISTORY_FILE.damaged()
+                continue
+            if len(PULSE_HISTORY) == PULSE_HISTORY.maxlen:
+                _HISTORY_FILE.damaged()
+            PULSE_HISTORY.append(event)
+            _HISTORY_SEQ += 1
+        BASELINE_IP = next((row["ip"] for row in PULSE_HISTORY if row.get("ok") and row.get("ip")), None)
+
+
+def _save_pulse_rows(rows):
+    text = "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows)
+    _HISTORY_FILE.save(PULSE_LOG_PATH, text, _HISTORY_BYTES)
 
 
 def _append_pulse_log(event: Dict[str, Any]) -> None:
-    # Called under HISTORY_LOCK after appending; never reload an unbounded log.
+    # Called under HISTORY_LOCK after appending. A failed save stays visible in
+    # get_prefs(), and the next append retries the whole in-memory window.
+    global _HISTORY_SEQ
+    _HISTORY_SEQ += 1
     try:
-        _atomic_write(PULSE_LOG_PATH, "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in PULSE_HISTORY))
+        _save_pulse_rows(PULSE_HISTORY)
     except OSError:
-        pass
+        return
 
 
-def _clear_pulse_log() -> None:
-    try:
-        _atomic_write(PULSE_LOG_PATH, "")
-    except OSError:
-        pass
+def _history_cursor() -> str:
+    # Read under HISTORY_LOCK along with the displayed records. Not persisted.
+    return f"{_HISTORY_EPOCH}.{_HISTORY_SEQ}"
+
+
+def _clear_pulse_log(cursor: str) -> int:
+    """Clear at most the confirmed prefix, preserving any later arrivals."""
+    global BASELINE_IP
+    with HISTORY_LOCK:
+        epoch, _, value = cursor.partition(".") if isinstance(cursor, str) else ("", "", "")
+        if epoch != _HISTORY_EPOCH or not re.fullmatch(r"[0-9]{1,20}", value) or int(value) > _HISTORY_SEQ:
+            raise ValueError("invalid history cursor")
+        count = max(0, len(PULSE_HISTORY) - (_HISTORY_SEQ - int(value)))
+        if not count:
+            return 0
+        remaining = list(PULSE_HISTORY)[count:]
+        _save_pulse_rows(remaining)
+        for _ in range(count):
+            PULSE_HISTORY.popleft()
+        BASELINE_IP = next((item.get("ip") for item in remaining if item.get("ok") and item.get("ip")), None)
+        return count
 
 
 def run_pulse(target_code: str, wake_detected: bool = False) -> Dict[str, Any]:
@@ -3169,6 +3396,7 @@ class MonitorController:
             self.protection.observe_pulse(event, started_at)
 
     def on_wake(self):
+        invalidate_scans()
         with self._lock:
             if not self._running:
                 return
@@ -3327,6 +3555,8 @@ class MonitorController:
                 self._reconfigure.clear()
             wall, mono = time.time(), time.monotonic()
             wake = wake_requested or (not first and _wake_gap(wall - last_wall, mono - last_mono, interval))
+            if wake and not wake_requested:
+                invalidate_scans()
             if wake and not wake_requested and self.protection is not None:
                 self.protection.on_wake()
             first = False
@@ -3353,7 +3583,7 @@ class MonitorController:
             running = self._running
             target, interval, error = self._target, self._interval_sec, self._error
         with HISTORY_LOCK:
-            items, baseline = list(PULSE_HISTORY), BASELINE_IP
+            items, baseline, cursor = list(PULSE_HISTORY), BASELINE_IP, _history_cursor()
         # A previous target's result cannot paint the newly selected target green.
         latest = next((event for event in reversed(items) if event.get("target") == target), None)
         traffic = None
@@ -3363,7 +3593,7 @@ class MonitorController:
             except Exception:
                 traffic = dict(running=False, state='unknown', reason_codes=['traffic_observer_unavailable'])
         return dict(running=running, target=target, interval_sec=interval, baseline_ip=baseline,
-                    total_count=len(items), anomaly_count=sum(bool(e.get("anomaly")) for e in items),
+                    history_cursor=cursor, total_count=len(items), anomaly_count=sum(bool(e.get("anomaly")) for e in items),
                     jump_count=sum(bool(e.get("changed_ip")) for e in items),
                     wake_count=sum(bool(e.get("wake_detected")) for e in items),
                     latest=latest, items=items, monitor_error=error, prefs=get_prefs(),
@@ -3384,7 +3614,6 @@ _load_pulse_history()
 # ---------------------------------------------------------------------------
 # HTTP Server (Strictly Read-Only Detection & Scoring)
 # ---------------------------------------------------------------------------
-_CLEANUP_LOCK = threading.Lock()
 
 
 class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
@@ -3496,6 +3725,8 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/static/"):
             rel = path[len("/static/") :]
             self._send_static(rel)
+        elif path == "/api/privacy/status":
+            self._send_json(200, privacy_status())
         elif path == "/api/headers":
             self._send_json(
                 200,
@@ -3519,11 +3750,31 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
         elif path == "/api/scan":
+            sid = None
             try:
-                probe_anth = (qs.get("probe_anthropic") or ["0"])[0].lower() in {"1", "true", "yes"}
-                report = run_full_scan(target, probe_anthropic=True) if probe_anth else run_full_scan(target)
+                if (self.headers.get("X-Scan-Schema") != str(scan_report.SCHEMA)
+                        or self.headers.get("X-Scan-Rules") != scan_report.RULES):
+                    raise scan_report.Conflict()
+                active = (qs.get("probe_anthropic") or ["0"])[0].lower() in {"1", "true", "yes"}
+                window = self.headers.get("X-Scan-Window") or secrets.token_hex(16)
+                with _PREFS_LOCK:
+                    prefs = get_prefs()
+                    if target != prefs["target"] or self.headers.get("X-Scan-Revision", str(_SCAN_REVISION)) != str(_SCAN_REVISION):
+                        raise scan_report.Conflict()
+                    config = dict(target=target, probe_anthropic=active, network_mode=prefs["network_mode"],
+                                  revision=_SCAN_REVISION)
+                    sid = _SNAPSHOTS.reserve(window, config)
+                raw = run_full_scan(target, active, network_mode=config["network_mode"], scan_revision=config["revision"])
+                with _PREFS_LOCK:
+                    report = _SNAPSHOTS.attach(sid, raw, _SCAN_REVISION, build_preflight_gate)
                 self._send_json(200, report)
-            except Exception as exc:
+            except scan_report.Conflict:
+                self._send_json(409, {"error": "扫描已过期或配置已变更，请重新扫描"})
+            except scan_report.Busy:
+                self._send_json(503, {"error": "扫描窗口已满，请稍后重试"})
+            except Exception:
+                if sid:
+                    _SNAPSHOTS.discard(sid)
                 self._send_json(500, {"error": "检测未能完成，请重试"})
         elif path == "/api/pulse":
             try:
@@ -3535,7 +3786,8 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
             with HISTORY_LOCK:
                 items = list(PULSE_HISTORY)
                 baseline = BASELINE_IP
-            self._send_json(200, {"items": items, "baseline_ip": baseline})
+                cursor = _history_cursor()
+            self._send_json(200, {"items": items, "baseline_ip": baseline, "history_cursor": cursor})
         elif path == "/api/network/detect":
             try:
                 self._send_json(200, detect_network_mode())
@@ -3553,20 +3805,7 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
         elif path == '/api/traffic/status':
             self._send_json(200, CLAUDE_TRAFFIC.status())
         elif path == "/api/cleanup/preview":
-            try:
-                inc_cli = (qs.get("include_cli") or ["1"])[0].lower() not in {"0", "false", "no"}
-                inc_kc = (qs.get("include_keychain") or ["1"])[0].lower() not in {"0", "false", "no"}
-                inc_br = (qs.get("include_browsers") or ["1"])[0].lower() not in {"0", "false", "no"}
-                self._send_json(
-                    200,
-                    claude_cleaner.preview_cleanup(
-                        include_cli=inc_cli,
-                        include_keychain=inc_kc,
-                        include_browsers=inc_br,
-                    ),
-                )
-            except Exception:
-                self._send_json(500, {"error": "清理清单读取失败，请重试"})
+            self._send_json(405, {"error": "请刷新页面，选择完整范围后再预览"})
         else:
             self.send_error(404, "Not found")
 
@@ -3593,13 +3832,27 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, CLIENT_VERSION.mark_reviewed(body.get('expected_versions')))
                 except RuntimeError as exc:
                     self._send_json(409, {'error': str(exc)})
+            elif parsed.path in ("/api/scan/evaluate", "/api/scan/export"):
+                body = self._read_json_body()
+                try:
+                    with _PREFS_LOCK:
+                        result = _SNAPSHOTS.submit(body, _SCAN_REVISION, build_preflight_gate,
+                                                   export=parsed.path.endswith("/export"))
+                except scan_report.Conflict:
+                    self._send_json(409, {"error": "报告过期、版本不符或提交冲突，请重新扫描"})
+                    return
+                self._send_json(200, result)
             elif parsed.path == "/api/history/clear":
-                with HISTORY_LOCK:
-                    PULSE_HISTORY.clear()
-                    BASELINE_IP = None
-                    _clear_pulse_log()
+                try:
+                    removed = _clear_pulse_log(self._read_json_body().get("history_cursor"))
+                except ValueError:
+                    self._send_json(409, {"error": "历史范围已失效，请刷新记录后再确认"})
+                    return
+                except OSError:
+                    self._send_json(500, {"error": "历史记录写盘失败，未清空"})
+                    return
                 MONITOR._emit()
-                self._send_json(200, {"ok": True})
+                self._send_json(200, {"ok": True, "removed": removed})
             elif parsed.path == "/api/prefs":
                 self._send_json(200, update_prefs(self._read_json_body()))
             elif parsed.path == "/api/monitor/start":
@@ -3608,30 +3861,36 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                 target = str((qs.get("target") or [body.get("target", prefs["target"])])[0])
                 raw_interval = (qs.get("interval") or [body.get("interval", prefs["interval_sec"])])[0]
                 interval = int(raw_interval)
-                # Persist the same preferences whether the control comes from the browser or tray.
-                update_prefs({"target": target, "interval_sec": interval, "auto_start_monitor": True})
+                if target != prefs["target"] or interval != prefs["interval_sec"]:
+                    update_prefs({"target": target, "interval_sec": interval})
                 self._send_json(200, MONITOR.start(target, interval))
             elif parsed.path == "/api/monitor/stop":
                 self._send_json(200, MONITOR.stop())
-            elif parsed.path == "/api/cleanup/execute":
-                body = self._read_json_body()
-                confirm = str(body.get("confirm") or "")
-                inc_cli = bool(body.get("include_cli", True))
-                inc_kc = bool(body.get("include_keychain", True))
-                inc_br = bool(body.get("include_browsers", True))
-                if not _CLEANUP_LOCK.acquire(blocking=False):
-                    self._send_json(409, {"error": "清理正在执行中，请稍候"})
-                    return
+            elif parsed.path in {"/api/cleanup/preview", "/api/cleanup/execute",
+                                  "/api/cleanup/cancel", "/api/cleanup/status"}:
+                action = parsed.path.rsplit("/", 1)[1]
                 try:
-                    result = claude_cleaner.execute_cleanup(
-                        confirm=confirm,
-                        include_cli=inc_cli,
-                        include_keychain=inc_kc,
-                        include_browsers=inc_br,
-                    )
-                    self._send_json(200, result)
-                finally:
-                    _CLEANUP_LOCK.release()
+                    body = self._read_json_body()
+                    required = OPTION_KEYS if action == "preview" else (
+                        OPTION_KEYS | {"confirm"} if action == "execute" else {"confirm"})
+                    if set(body) != required or parsed.query:
+                        raise ValueError("incomplete cleanup request")
+                    if action == "preview":
+                        result = claude_cleaner.preview_cleanup(**body)
+                    elif action == "execute":
+                        result = claude_cleaner.execute_cleanup(**body)
+                    else:
+                        result = claude_cleaner.cleanup_status(body["confirm"], cancel=action == "cancel")
+                except PreviewConflict as exc:
+                    self._send_json(409, {"error": str(exc)})
+                    return
+                except (TypeError, ValueError):
+                    self._send_json(400, {"error": "操作选项或确认无效，请刷新页面并重新预览"})
+                    return
+                except Exception:
+                    self._send_json(500, {"error": "结果未核实，请先查询原操作状态或重新预览"})
+                    return
+                self._send_json(200, result)
             else:
                 self.send_error(404, "Not found")
         except (ValueError, TypeError):

@@ -20,3 +20,5 @@ Thumbs.db
 runtime.json
 prefs.json
 protection-events.jsonl
+._*
+*.recovery-*.bak

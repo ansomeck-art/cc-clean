@@ -1,0 +1,251 @@
+// Offline end-to-end properties using real Python reports and the production page.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { execFileSync } = require("node:child_process");
+const source = fs.readFileSync(require.resolve("../static/app.js"), "utf8");
+const boot = "  // Boot\n  initManualChecklist();\n  refreshMonitorStatus();\n  runFullScan();";
+
+const cases = require("./scan_cases.json");
+const [fixtures, matrix] = JSON.parse(execFileSync(process.env.REGIONGUARD_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3"), ["-B", "-c", `
+import tempfile,os,sys,json
+with tempfile.TemporaryDirectory() as tmp:
+    os.environ.update(HOME=tmp,APPDATA=tmp,LOCALAPPDATA=tmp,REGIONGUARD_DATA_DIR=os.path.join(tmp, "RegionGuard"))
+    sys.path.insert(0, "tests")
+    from test_scan_report import snapshot, reports, observations, server, raw_scan
+    rows = []
+    for example in ("clean","blocked","timezone","permission","timeout","target","missing"):
+        store = reports.Snapshots()
+        raw = raw_scan()
+        if example == "timezone":
+            raw["categories"]["os_system"]["checks"][0].update(switch_state="on", status="WARN")
+        if example == "missing":
+            raw["categories"]["os_system"]["checks"].pop(0)
+        pending, ident = snapshot(store, raw=raw)
+        readings = observations()
+        if example == "blocked":
+            readings["browser_ipv6_direct"] = "different"
+        if example == "permission":
+            readings.update(browser_geolocation="granted", browser_permissions_matrix="allowed")
+        if example == "timeout":
+            readings = {}
+        body = dict(ident, sample_state="timeout" if example == "timeout" else "complete", samples=readings)
+        final = store.submit(body, 0, server.build_preflight_gate)
+        if example == "target":
+            final["privacy"] = reports.privacy_summary([dict(transfer="sent", original_ip="match")])
+        rows.append([example, pending, final, store.submit(ident, 0, server.build_preflight_gate, export=True)])
+    # v4's reduced four-fact fixture uses a server comparison for early
+    # blocks, and a browser comparison for pending/timeout cases.
+    matrix = []
+    with open("tests/scan_cases.json", encoding="utf-8") as f:
+        cases = json.load(f)
+    for case in cases:
+        raw = raw_scan()
+        o = case["observations"]
+        early = o.get("comparison") == "BLOCK_FAIL"
+        comparison = "cf_trace" if early else "browser_ip_match"
+        reports.REQUIRED = () if case["scope"] == "NONE" else (
+            "auto_timezone", "location_services", comparison, "browser_geolocation")
+        checks = raw["categories"]["os_system"]["checks"]
+        if early:
+            checks[2].update(status="FAIL", severity="critical")
+        if o.get("system_location") == "ERROR":
+            checks[1].update(status="UNVERIFIED", switch_state="unknown")
+        if o.get("auto_timezone") == "MISSING":
+            checks.pop(0)
+        elif o.get("auto_timezone") == "ERROR":
+            checks[0].update(status="UNVERIFIED", switch_state="unknown")
+        elif o.get("auto_timezone") == "ON":
+            checks[0].update(status="WARN", switch_state="on")
+        if not reports.REQUIRED:
+            checks.clear()
+        store = reports.Snapshots()
+        pending, ident = snapshot(store, raw=raw)
+        readings = {}
+        if o.get("comparison") == "PASS":
+            readings["browser_ip_match"] = "same"
+        if o.get("local_permission") in ("PASS","GRANTED"):
+            readings["browser_geolocation"] = "granted" if o["local_permission"] == "GRANTED" else "prompt"
+        end = "timeout" if o.get("comparison") == "TIMEOUT" else "complete"
+        body = dict(ident, samples=readings, sample_state=end)
+        final = store.submit(body, 0, server.build_preflight_gate)
+        facts = {k: {"GRANTED":"allowed","SENT_ONLY":"sent"}.get(v,v.lower())
+                 for k,v in case["target"].items() if v != "UNKNOWN"}
+        if facts:
+            # Supply synthetic evidence only on the test server, never through the UI.
+            final["privacy"] = reports.privacy_summary([facts])
+        matrix.append([case["id"], pending, final, store.submit(ident, 0, server.build_preflight_gate, export=True)])
+    print(json.dumps([rows, matrix]))
+`], {cwd: path.resolve(__dirname, "..")}));
+
+const prefs = {target:"US", network_mode:"local_tun", scan_revision:0};
+function page(input, request) {
+  const elements = new Map();
+  function el(key) {
+    if (!elements.has(key)) elements.set(key, {
+      textContent:"", innerHTML:"", style:{}, checked:false, disabled:false,
+      classList:{add(){},remove(){},toggle(){},contains(){return false;}},
+      setAttribute(){}, addEventListener(){}, click(){}, dataset:{}
+    });
+    return elements.get(key);
+  }
+  const downloads = [];
+  const respond = value => ({ok:true, json: async () => structuredClone(value)});
+  const context = {document:{getElementById:el, querySelectorAll:()=>[], createElement:()=>el("download")},
+    setInterval(){},clearInterval(){},setTimeout(fn, ms) {const t = setTimeout(fn, ms);t.unref();return t;},
+    clearTimeout, performance, Blob, URL:{createObjectURL(blob){downloads.push(blob); return "blob:local";},revokeObjectURL(){}},
+    fetch:async (url, options) => {
+      if (url === "/api/prefs") return respond(prefs);
+      if (!url.startsWith("/api/scan")) return respond({});
+      if (request) return request(url,options,respond);
+      if (url === "/api/scan/export") return respond(input[3]);
+      if (url === "/api/scan/evaluate") return respond(input[2]);
+      return respond(input[1]);
+    }};
+  const inject = `  runBrowserLiveAudit = async (_t, _r, rows) => {
+      rows.push({id:"browser_geolocation",observed:"prompt", detail:"private data"});
+    };
+    globalThis.ui = {runFullScan, exportReport, applyPreferences, submitSamples, collectWithDeadline, browserSamples,
+      getReport:()=>lastReport};`;
+  vm.runInNewContext(source.replace(boot, inject),context);
+  return {ui:context.ui, el, downloads};
+}
+
+// Exercise the same production renderer and download path for E01–E18.
+function compareCase(test, view, backend, exported) {
+  const {el, ui} = view;
+  const c = test.current;
+  const visible = ui.getReport();
+  assert.equal(el("exportBtn").disabled, !test.allow_export, test.id);
+  if (!c) {
+    assert.equal(visible, null, test.id);
+    assert.equal(el("scoreValue").textContent, "--", test.id);
+    return;
+  }
+  const states = Object.fromEntries(["permission","read","transfer","original_ip"].map(k =>
+    [k, ({GRANTED:"allowed", SENT_ONLY:"sent"})[c[k]] || c[k].toLowerCase()]));
+  for (const report of [backend, visible, ...(exported ? [exported] : [])]) {
+    const {coverage, privacy} = report;
+    assert.deepEqual([coverage.verified,coverage.required,coverage.gaps.length,report.overall_score,
+      report.grade,report.provisional,report.preflight_gate.status,Boolean(privacy.risks.length)],
+      [c.verified,c.required,c.gaps,c.score,c.grade,c.provisional,c.gate,c.risk_visible],test.id);
+    assert.deepEqual({...privacy.states},states,test.id);
+    assert.deepEqual(report.coverage.gaps.map(g=>g.id),backend.coverage.gaps.map(g=>g.id),test.id);
+  }
+  assert.equal(el("scoreValue").textContent,c.score == null?"暂无":String(c.score),test.id);
+  assert.ok(el("gradeBadge").textContent.includes(c.grade ? c.grade+" 级" : "暂无有效评分"),test.id);
+  if (c.grade) assert.equal(el("gradeBadge").textContent.includes("暂定"),c.provisional,test.id);
+  assert.ok(el("preflightTitle").textContent.includes(c.required ?
+    c.verified+"/"+c.required+" 项 · "+c.gaps+" 项未核实" : "缺少必检范围"),test.id);
+  assert.equal(el("preflightBadge").textContent,
+    {GO:"本次环境通过",BLOCK:"预检阻断",CAUTION:"需要复核",INCOMPLETE:"待核实"}[c.gate],test.id);
+  const text = el("privacyEvidence").innerHTML;
+  const labels = {unknown:"当前无法核实",allowed:"目标已获授权",denied:"本次核实为拒绝",
+    observed:"有本次读取证据",sent:"观察到发送，接收未核实",match:"本次目标所见地址与原始公网地址一致"};
+  const fields = ["目标定位授权","位置读取","位置传输","原始公网 IP 对照"];
+  Object.values(states).forEach((value,i) => {
+    const row = text.split("</div>").find(r => r.includes(fields[i]));
+    assert.ok(row && row.includes(labels[value]),test.id + " " + fields[i]);
+  });
+  assert.equal(text.includes("privacy-risk"), c.risk_visible, test.id);
+}
+
+async function checkMatrix() {
+  assert.equal(matrix.length,18);
+  for (const [index, test] of cases.entries()) {
+    const input = matrix[index];
+    assert.equal(input[0],test.id);
+    let observePending = false;
+    const view = page(input,(url,_options,respond)=>{
+      if (url.endsWith("/export")) return respond(input[3]);
+      if (url.endsWith("/evaluate")) {
+        if (test.phase === "SUBMIT_UNKNOWN") throw Error("lost response");
+        if (test.phase === "PENDING") {
+          observePending = true;
+          compareCase(test,view,input[1]);
+          observePending = "checked";
+        }
+        return respond(input[2]);
+      }
+      return respond(test.phase === "INCOMPATIBLE" ? {...input[1],schema_version:0} : input[1]);
+    });
+    await view.ui.runFullScan();
+    if (test.phase === "PENDING") {
+      assert.equal(observePending,"checked",test.id);
+      continue;
+    }
+    if (test.phase === "STALE") {
+      view.ui.applyPreferences({...prefs,scan_revision:1});
+      view.ui.applyPreferences({...prefs,scan_revision:2});
+    }
+    await view.ui.exportReport();
+    assert.equal(view.downloads.length, test.allow_export ? 1 : 0,test.id);
+    const exported = view.downloads.length ? JSON.parse(await view.downloads[0].text()) : null;
+    compareCase(test,view,test.phase === "SUBMIT_UNKNOWN" ? input[1] : input[2],exported);
+  }
+}
+
+(async () => {
+  await checkMatrix();
+  for (const input of fixtures) {
+    const [name,,result,share] = input;
+    const {ui, el, downloads} = page(input);
+    await ui.runFullScan();
+    assert.equal(ui.getReport()?.phase, "FINAL", name + " " + el("alertBanner").textContent);
+    assert.equal(el("scoreValue").textContent, String(share.overall_score));
+    assert.ok(el("gradeBadge").textContent.includes(share.grade + " 级"));
+    assert.equal(el("gradeBadge").textContent.includes("暂定"),share.provisional);
+    assert.ok(el("preflightTitle").textContent.includes(share.coverage.verified+"/"+share.coverage.required));
+    assert.equal(el("preflightBadge").textContent, {GO:"本次环境通过", BLOCK:"预检阻断", CAUTION:"需要复核",
+      INCOMPLETE:"待核实"}[share.preflight_gate.status]);
+    assert.equal(el("exportBtn").disabled, false);
+    if (name === "target") {
+      assert.match(el("privacyEvidence").innerHTML, /观察到发送，接收未核实/);
+      assert.match(el("privacyEvidence").innerHTML, /privacy-risk/);
+    } else assert.match(el("privacyEvidence").innerHTML, /当前无法核实/);
+    if (name === "permission") {
+      assert.equal(share.overall_score,68);
+      assert.doesNotMatch(el("verdictDesc").textContent,/IP 泄漏/);
+    }
+    assert.equal(result.preflight_gate.status,share.preflight_gate.status);
+    await ui.exportReport();
+    assert.deepEqual(JSON.parse(await downloads[0].text()),share);
+    ui.applyPreferences({...prefs,scan_revision:2});
+    assert.equal(ui.getReport(),null);
+    assert.equal(el("exportBtn").disabled,true);
+    assert.equal(el("scoreValue").textContent,"--");
+    await ui.exportReport();
+    assert.equal(downloads.length,1);
+  }
+  const sample = fixtures[0];
+  const submissions = [];
+  const h = page(sample,(url,options,respond) => {
+    if (url.endsWith("evaluate")) {
+      submissions.push(options.body);
+      if (submissions.length===1) throw Error("lost response");
+      return respond(sample[2]);
+    }
+    if (url.endsWith("export")) return {ok:false,status:409};
+    return respond(sample[1]);
+  });
+  await h.ui.runFullScan();
+  assert.equal(h.ui.getReport().phase, "SUBMIT_UNKNOWN");
+  assert.equal(h.el("exportBtn").disabled, true);
+  assert.doesNotMatch(submissions[0], /private data|192\.0\.2|overall_score|severity/);
+  await h.ui.submitSamples();
+  assert.equal(submissions[0], submissions[1]);
+  assert.equal(h.ui.getReport().phase, "FINAL");
+  await h.ui.exportReport();
+  assert.equal(h.downloads.length,0);
+  assert.equal(h.ui.getReport(),null);
+  for (const t of [39999,40000,40001]) {
+    let clock=0;
+    assert.equal(await h.ui.collectWithDeadline(async () => {clock=t;},()=>clock), t<40000?"complete":"timeout");
+  }
+  const bad = page(sample,(_url, _opts, respond)=>respond({...sample[1],schema_version:0}));
+  await bad.ui.runFullScan();
+  assert.equal(bad.ui.getReport(),null);
+  assert.equal(bad.el("exportBtn").disabled,true);
+  console.log("PASS report rendering, redacted export, invalidation, retries, deadlines and incompatible versions");
+})().catch(err=>{console.error(err);process.exitCode=1;});

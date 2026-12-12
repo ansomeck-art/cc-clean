@@ -35,6 +35,8 @@ def main():
             def loop(**kwargs):
                 app = AppKit.NSApplication.sharedApplication()
                 delegate = app.delegate()
+                switches = server.privacy_status()["switches"]
+                assert all(switches.get(key) in ("on", "off") for key in ("auto_timezone", "location_services"))
                 assert app.activationPolicy() == AppKit.NSApplicationActivationPolicyAccessory
                 assert delegate.status_item.button().title() == '⚪ RG · 待机'
                 def emit(data):

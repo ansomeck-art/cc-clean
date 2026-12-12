@@ -4,7 +4,7 @@
 Design invariants:
 - Strictly opt-in: NEVER invoked automatically by scans, startup, or background monitors.
 - Strict server-side allowlist: NEVER accepts arbitrary filesystem paths from callers.
-- Symlink-safe & boundary-checked: symlinks are unlinked without following; every real
+- Symlink-safe & boundary-checked: links are excluded from the confirmed scope; every real
   deletion target must reside strictly inside the resolved user home or user temp dir.
 - Zero secret/PII leakage: reports use redacted template paths and counts only; Keychain
   inspection reads service metadata only (never `-d`, never decrypts passwords/tokens).
@@ -13,11 +13,14 @@ Design invariants:
 
 from __future__ import annotations
 
+import csv
+from contextvars import ContextVar
+import hashlib
 import os
+import stat
 from pathlib import Path
 import re
 import shutil
-import signal
 import sqlite3
 import struct
 import subprocess
@@ -28,8 +31,17 @@ import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from audit_common import risk_root, risk_tags
+from cleanup_policy import CATEGORIES, confirmations, options, outcome
 
-CONFIRM_TOKEN = "RESET_CLAUDE_ENV"
+# Discovery can be concurrent. Retain only scope codes, never exception text or paths.
+_gaps = ContextVar("cleanup_gaps", default=None)
+
+
+def _gap(code="file_access"):
+    current = _gaps.get()
+    if current is not None:
+        current.add(code)
+
 
 _MAC_DEFAULTS_DOMAINS = (
     "com.anthropic.claudefordesktop",
@@ -79,9 +91,8 @@ _MAC_BROWSER_NMH_DIRS = (
 )
 
 _MANUAL_BOUNDARIES = [
-    "浏览器其他网站数据保护：勾选浏览器站点清理时，仅外科手术式移除 Claude / Anthropic / Stripe / hCaptcha 等风控关联域名记录，保留你其他所有网站的密码、书签与登录态（为追求极致隔离，仍建议为新号新建独立空白浏览器 Profile）。",
-    "硬件不可变标识：macOS IOPlatformUUID / 硬件序列号 / Secure Enclave 硬件背书密钥无法通过删除本地文件改写。",
-    "网络层红线：若当前仍存在 Stripe/Sift 出口分裂或脏/伪住宅 IP，清理本地后直接登录新号仍会触发风控——请先修复分流规则并确认出口干净，再重新打开 Claude。",
+    "预览只列本次可识别的范围。未选择的类别、个人创作和无法分类的资料将保留。",
+    "处理结果仅说明复核时的本地状态。请先保存未完成的工作，已删除数据可能无法恢复。",
 ]
 
 _WEBKIT_STRUCTURAL = frozenset({
@@ -129,55 +140,15 @@ def _default_run_cmd(cmd: Sequence[str], timeout: int = 8) -> Tuple[int, str, st
         return -1, "", str(exc)
 
 
-def _fmt_bytes(num: int) -> str:
-    size = float(max(0, num))
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024.0 or unit == "GB":
-            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024.0
-    return f"{size:.1f} GB"
-
-
 def _path_exists_lstat(path: Path) -> bool:
     try:
         os.lstat(path)
         return True
-    except OSError:
+    except FileNotFoundError:
         return False
-
-
-def _measure_path(path: Path, max_entries: int = 25000) -> Tuple[int, int]:
-    """Return (file_count, total_bytes) without following symlinks."""
-    try:
-        st = os.lstat(path)
     except OSError:
-        return 0, 0
-    if not os.path.isdir(path) or os.path.islink(path):
-        return 1, int(getattr(st, "st_size", 0) or 0)
-    files = 0
-    total = 0
-    stack = [path]
-    visited = 0
-    while stack and visited < max_entries:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    visited += 1
-                    if visited > max_entries:
-                        break
-                    try:
-                        est = entry.stat(follow_symlinks=False)
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(Path(entry.path))
-                        else:
-                            files += 1
-                            total += int(getattr(est, "st_size", 0) or 0)
-                    except OSError:
-                        files += 1
-        except OSError:
-            continue
-    return max(files, 1), total
+        _gap()
+        return False
 
 
 def _is_within_boundary(path: Path, roots: Sequence[Path]) -> bool:
@@ -205,19 +176,21 @@ def _is_within_boundary(path: Path, roots: Sequence[Path]) -> bool:
 
 
 def _safe_remove_path(path: Path, allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
-    """Delete a single allowlisted file/dir/symlink safely."""
+    """Remove only an allowlisted file or directory."""
     if not _path_exists_lstat(path):
-        return True, "already_absent"
+        return False, "already_absent"
     if not _is_within_boundary(path, allowed_roots):
         return False, "boundary_rejected"
     try:
-        if path.is_symlink() or not path.is_dir():
+        if path.is_symlink():
+            return False, "boundary_rejected"
+        if not path.is_dir():
             path.unlink()
             return True, "removed"
         shutil.rmtree(path)
         return True, "removed"
     except FileNotFoundError:
-        return True, "already_absent"
+        return False, "already_absent"
     except PermissionError:
         return False, "permission_denied"
     except OSError:
@@ -244,6 +217,7 @@ def _inspect_mac_keychain_items(
     """
     rc, out, _ = run_cmd_fn(["/usr/bin/security", "dump-keychain"], 6)
     if rc != 0 or not isinstance(out, str):
+        _gap("keychain")
         return [], False
     services = set()
     hw_key_present = False
@@ -267,124 +241,10 @@ def _detect_mac_defaults_domains(
 ) -> List[str]:
     rc, out, _ = run_cmd_fn(["/usr/bin/defaults", "domains"], 4)
     if rc != 0 or not isinstance(out, str):
+        _gap("preferences")
         return []
     present = {part.strip() for part in out.split(",") if part.strip()}
     return [dom for dom in _MAC_DEFAULTS_DOMAINS if dom in present]
-
-
-def _find_mac_running_claude_pids(
-    run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
-) -> List[Tuple[int, str]]:
-    """Find current-user Claude Desktop / Helper / ShipIt / Cowork PIDs safely."""
-    rc, out, _ = run_cmd_fn(["/bin/ps", "-axo", "pid=,uid=,comm="], 4)
-    if rc != 0 or not isinstance(out, str):
-        return []
-    my_uid = os.getuid()
-    my_pid = os.getpid()
-    matches: List[Tuple[int, str]] = []
-    for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3:
-            continue
-        try:
-            pid = int(parts[0])
-            uid = int(parts[1])
-        except ValueError:
-            continue
-        if uid != my_uid or pid == my_pid:
-            continue
-        comm = parts[2].strip()
-        base = os.path.basename(comm)
-        if base in _MAC_CLAUDE_PROC_NAMES:
-            matches.append((pid, base))
-        elif base == "chrome-native-host" and ("/Claude.app/" in comm or "com.anthropic.claudefordesktop" in comm):
-            matches.append((pid, "Claude Native Host"))
-    return matches
-
-
-def _stop_mac_claude_processes(
-    run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
-    kill_fn: Optional[Callable[[int, int], None]] = None,
-) -> int:
-    killer = kill_fn or os.kill
-    targets = _find_mac_running_claude_pids(run_cmd_fn)
-    if not targets:
-        return 0
-    stopped_pids = set()
-    for pid, _ in targets:
-        try:
-            killer(pid, signal.SIGTERM)
-            stopped_pids.add(pid)
-        except OSError:
-            pass
-    deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline:
-        remaining = [pid for pid, _ in _find_mac_running_claude_pids(run_cmd_fn) if pid in stopped_pids]
-        if not remaining:
-            return len(stopped_pids)
-        time.sleep(0.15)
-    for pid, _ in _find_mac_running_claude_pids(run_cmd_fn):
-        if pid in stopped_pids:
-            try:
-                killer(pid, signal.SIGKILL)
-            except OSError:
-                pass
-    time.sleep(0.3)
-    return len(stopped_pids)
-
-
-def _stop_mac_named_processes(
-    proc_names: Set[str],
-    run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
-    kill_fn: Optional[Callable[[int, int], None]] = None,
-) -> int:
-    """Cleanly stop current-user processes whose basename is in proc_names."""
-    if not proc_names:
-        return 0
-    killer = kill_fn or os.kill
-
-    def _matching_pids() -> List[int]:
-        rc, out, _ = run_cmd_fn(["/bin/ps", "-axo", "pid=,uid=,comm="], 4)
-        if rc != 0 or not isinstance(out, str):
-            return []
-        my_uid = os.getuid()
-        my_pid = os.getpid()
-        pids = []
-        for line in out.splitlines():
-            parts = line.strip().split(None, 2)
-            if len(parts) < 3:
-                continue
-            try:
-                pid, uid = int(parts[0]), int(parts[1])
-            except ValueError:
-                continue
-            if uid == my_uid and pid != my_pid and os.path.basename(parts[2].strip()) in proc_names:
-                pids.append(pid)
-        return pids
-
-    targets = _matching_pids()
-    if not targets:
-        return 0
-    stopped = set()
-    for pid in targets:
-        try:
-            killer(pid, signal.SIGTERM)
-            stopped.add(pid)
-        except OSError:
-            pass
-    deadline = time.monotonic() + 2.2
-    while time.monotonic() < deadline:
-        if not [p for p in _matching_pids() if p in stopped]:
-            return len(stopped)
-        time.sleep(0.15)
-    for pid in _matching_pids():
-        if pid in stopped:
-            try:
-                killer(pid, signal.SIGKILL)
-            except OSError:
-                pass
-    time.sleep(0.25)
-    return len(stopped)
 
 
 def _host_is_risk(raw_host_or_url: Any) -> bool:
@@ -403,10 +263,19 @@ def _host_is_risk(raw_host_or_url: Any) -> bool:
 
 
 def _snapshot_sqlite_rows(db_path: Path, sql: str) -> Tuple[str, List[Tuple[Any, ...]]]:
+    status, rows = _read_snapshot(db_path, sql)
+    if status not in {"ok", "missing"}:
+        _gap("browser_read")
+    return status, rows
+
+
+def _read_snapshot(db_path: Path, sql: str) -> Tuple[str, List[Tuple[Any, ...]]]:
     """Read-only snapshot query without locking or touching live browser DBs."""
     try:
-        if not db_path.is_file() or db_path.is_symlink():
-            return "missing", []
+        if not stat.S_ISREG(db_path.lstat().st_mode):
+            return "error", []
+    except FileNotFoundError:
+        return "missing", []
     except OSError as exc:
         return ("denied" if isinstance(exc, PermissionError) else "error"), []
     try:
@@ -420,8 +289,8 @@ def _snapshot_sqlite_rows(db_path: Path, sql: str) -> Tuple[str, List[Tuple[Any,
             conn = sqlite3.connect(uri, uri=True, timeout=2)
             try:
                 conn.execute("PRAGMA query_only=ON")
-                rows = conn.execute(sql).fetchmany(50000)
-                return "ok", rows
+                rows = conn.execute(sql).fetchmany(50001)
+                return ("truncated", []) if len(rows) > 50000 else ("ok", rows)
             finally:
                 conn.close()
     except PermissionError:
@@ -554,34 +423,34 @@ def _atomic_replace_bytes(target: Path, content: bytes, allowed_roots: Sequence[
                 pass
 
 
-def _clean_webkit_origin_dir(target: Path, allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
-    parent = target.parent
-    ok, reason = _safe_remove_path(target, allowed_roots)
-    if ok and parent.name not in _WEBKIT_STRUCTURAL and parent.parent.name != "Custom":
-        try:
-            if parent.is_dir() and not parent.is_symlink() and not any(parent.iterdir()):
-                _safe_remove_path(parent, allowed_roots)
-        except OSError:
-            pass
-    return ok, reason
+def _delete_batches(cursor, statement, values):
+    """Bound each statement by the connection budget. The enclosing DB owns commit."""
+    limit = 500
+    if hasattr(cursor.connection, "getlimit"):
+        limit = min(limit, cursor.connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+    if limit < 1:
+        raise sqlite3.OperationalError("SQL variable budget exhausted")
+    for start in range(0, len(values), limit):
+        batch = values[start:start + limit]
+        cursor.execute(statement.replace("{ids}", ",".join("?" for _ in batch)), batch)
 
 
 def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
     db_path: Path = item["_real_path"]
     op: str = item["_sqlite_op"]
     if not db_path.is_file() or db_path.is_symlink():
-        return True, "already_absent"
+        return False, "already_absent"
     if not _is_within_boundary(db_path, allowed_roots):
         return False, "boundary_rejected"
     try:
-        conn = sqlite3.connect(str(db_path), timeout=4)
+        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=rw", uri=True, timeout=4)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.cursor()
             if op == "safari_itp":
                 rows = cur.execute("SELECT domainID, registrableDomain FROM ObservedDomains").fetchall()
                 bad_ids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                 if bad_ids:
-                    placeholders = ",".join("?" for _ in bad_ids)
                     tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
                     for tbl in tables:
                         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(tbl)):
@@ -589,42 +458,37 @@ def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[
                         cols = [c[1] for c in cur.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
                         for col in cols:
                             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(col)) and str(col).lower().endswith("domainid"):
-                                cur.execute(f'DELETE FROM "{tbl}" WHERE "{col}" IN ({placeholders})', bad_ids)
+                                _delete_batches(cur, f'DELETE FROM "{tbl}" WHERE "{col}" IN ({{ids}})', bad_ids)
             elif op == "safari_history":
                 rows = cur.execute("SELECT id, url FROM history_items").fetchall()
                 bad_ids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                 if bad_ids:
-                    placeholders = ",".join("?" for _ in bad_ids)
                     tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                     if "history_visits" in tables:
-                        cur.execute(f"DELETE FROM history_visits WHERE history_item IN ({placeholders})", bad_ids)
+                        _delete_batches(cur, "DELETE FROM history_visits WHERE history_item IN ({ids})", bad_ids)
                     if "history_items_to_tags" in tables:
-                        cur.execute(f"DELETE FROM history_items_to_tags WHERE history_item IN ({placeholders})", bad_ids)
-                    cur.execute(f"DELETE FROM history_items WHERE id IN ({placeholders})", bad_ids)
+                        _delete_batches(cur, "DELETE FROM history_items_to_tags WHERE history_item IN ({ids})", bad_ids)
+                    _delete_batches(cur, "DELETE FROM history_items WHERE id IN ({ids})", bad_ids)
                 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                 if "history_tombstones" in tables:
                     trows = cur.execute("SELECT id, url FROM history_tombstones").fetchall()
                     tbad = [r[0] for r in trows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                     if tbad:
-                        tp = ",".join("?" for _ in tbad)
-                        cur.execute(f"DELETE FROM history_tombstones WHERE id IN ({tp})", tbad)
+                        _delete_batches(cur, "DELETE FROM history_tombstones WHERE id IN ({ids})", tbad)
             elif op == "safari_favicons":
                 rows = cur.execute("SELECT rowid, url, uuid FROM page_url").fetchall()
                 bad_rowids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                 bad_uuids = [r[2] for r in rows if r and len(r) >= 3 and r[2] and _host_is_risk(str(r[1] or ""))]
                 if bad_rowids:
-                    ph = ",".join("?" for _ in bad_rowids)
-                    cur.execute(f"DELETE FROM page_url WHERE rowid IN ({ph})", bad_rowids)
+                    _delete_batches(cur, "DELETE FROM page_url WHERE rowid IN ({ids})", bad_rowids)
                 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                 if bad_uuids and "icon_info" in tables:
-                    uh = ",".join("?" for _ in bad_uuids)
-                    cur.execute(f"DELETE FROM icon_info WHERE uuid IN ({uh}) AND uuid NOT IN (SELECT uuid FROM page_url)", bad_uuids)
+                    _delete_batches(cur, "DELETE FROM icon_info WHERE uuid IN ({ids}) AND uuid NOT IN (SELECT uuid FROM page_url)", bad_uuids)
             elif op == "chromium_cookies":
                 rows = cur.execute("SELECT rowid, host_key FROM cookies").fetchall()
                 bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                 if bad:
-                    ph = ",".join("?" for _ in bad)
-                    cur.execute(f"DELETE FROM cookies WHERE rowid IN ({ph})", bad)
+                    _delete_batches(cur, "DELETE FROM cookies WHERE rowid IN ({ids})", bad)
             elif op == "chromium_dips":
                 tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
                 for tbl in tables:
@@ -636,44 +500,48 @@ def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[
                             rows = cur.execute(f'SELECT rowid, "{col}" FROM "{tbl}"').fetchall()
                             bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                             if bad:
-                                ph = ",".join("?" for _ in bad)
-                                cur.execute(f'DELETE FROM "{tbl}" WHERE rowid IN ({ph})', bad)
+                                _delete_batches(cur, f'DELETE FROM "{tbl}" WHERE rowid IN ({{ids}})', bad)
             elif op == "chromium_history":
                 rows = cur.execute("SELECT id, url FROM urls").fetchall()
                 bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                 if bad:
-                    ph = ",".join("?" for _ in bad)
                     tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                     if "visits" in tables:
-                        cur.execute(f"DELETE FROM visits WHERE url IN ({ph})", bad)
-                    cur.execute(f"DELETE FROM urls WHERE id IN ({ph})", bad)
+                        _delete_batches(cur, "DELETE FROM visits WHERE url IN ({ids})", bad)
+                    _delete_batches(cur, "DELETE FROM urls WHERE id IN ({ids})", bad)
             elif op == "firefox_cookies":
                 rows = cur.execute("SELECT id, host FROM moz_cookies").fetchall()
                 bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                 if bad:
-                    ph = ",".join("?" for _ in bad)
-                    cur.execute(f"DELETE FROM moz_cookies WHERE id IN ({ph})", bad)
+                    _delete_batches(cur, "DELETE FROM moz_cookies WHERE id IN ({ids})", bad)
             elif op == "firefox_places":
                 rows = cur.execute("SELECT id, url FROM moz_places").fetchall()
                 bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                 if bad:
-                    ph = ",".join("?" for _ in bad)
                     tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                     if "moz_historyvisits" in tables:
-                        cur.execute(f"DELETE FROM moz_historyvisits WHERE place_id IN ({ph})", bad)
-                    cur.execute(f"DELETE FROM moz_places WHERE id IN ({ph})", bad)
+                        _delete_batches(cur, "DELETE FROM moz_historyvisits WHERE place_id IN ({ids})", bad)
+                    _delete_batches(cur, "DELETE FROM moz_places WHERE id IN ({ids})", bad)
+            else:
+                raise ValueError("unrecognized database operation")
             conn.commit()
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.Error:
-                pass
             return True, "cleaned"
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
     except PermissionError:
         return False, "permission_denied"
-    except (OSError, sqlite3.Error):
-        return False, "sqlite_locked_or_error"
+    except sqlite3.Error as exc:
+        message = str(exc).lower()
+        if "locked" in message or "busy" in message:
+            return False, "busy"
+        if "variable" in message or "budget" in message:
+            return False, "sqlite_limit"
+        return False, "sqlite_error"
+    except OSError:
+        return False, "io_error"
 
 
 def _discover_chromium_browser_items(
@@ -691,6 +559,7 @@ def _discover_chromium_browser_items(
             base = base / "User Data"
             profiles = [c for c in sorted(base.iterdir()) if c.is_dir() and not c.is_symlink() and (c.name == "Default" or c.name.startswith("Profile "))]
     except OSError:
+        _gap("browser_read")
         return items
 
     for prof in profiles:
@@ -704,9 +573,7 @@ def _discover_chromium_browser_items(
                     items.append({
                         "label": f"{browser_name} ({p_label}) 关联站点 Cookies：{cnt} 条记录",
                         "kind": "browser_sqlite",
-                        "file_count": cnt,
-                        "size_bytes": 0,
-                        "size_human": f"{cnt} 条记录",
+                        "record_count": cnt,
                         "_real_path": cdb,
                         "_sqlite_op": "chromium_cookies",
                         "_browser_procs": proc_names,
@@ -729,9 +596,7 @@ def _discover_chromium_browser_items(
                 items.append({
                     "label": f"{browser_name} ({p_label}) DIPS 防追踪库：{dips_cnt} 条记录",
                     "kind": "browser_sqlite",
-                    "file_count": dips_cnt,
-                    "size_bytes": 0,
-                    "size_human": f"{dips_cnt} 条记录",
+                    "record_count": dips_cnt,
                     "_real_path": dips,
                     "_sqlite_op": "chromium_dips",
                     "_browser_procs": proc_names,
@@ -744,9 +609,7 @@ def _discover_chromium_browser_items(
                 items.append({
                     "label": f"{browser_name} ({p_label}) 关联站点历史记录：{hcnt} 条记录",
                     "kind": "browser_sqlite",
-                    "file_count": hcnt,
-                    "size_bytes": 0,
-                    "size_human": f"{hcnt} 条记录",
+                    "record_count": hcnt,
                     "_real_path": hdb,
                     "_sqlite_op": "chromium_history",
                     "_browser_procs": proc_names,
@@ -756,18 +619,14 @@ def _discover_chromium_browser_items(
             if idb_root.is_dir() and not idb_root.is_symlink():
                 for child in sorted(idb_root.iterdir()):
                     if risk_tags(child.name):
-                        fc, sz = _measure_path(child)
                         items.append({
                             "label": f"{browser_name} ({p_label}) IndexedDB 关联源存储",
                             "kind": "browser_path",
-                            "file_count": fc,
-                            "size_bytes": sz,
-                            "size_human": _fmt_bytes(sz),
                             "_real_path": child,
                             "_browser_procs": proc_names,
                         })
         except OSError:
-            pass
+            _gap()
     return items
 
 
@@ -783,6 +642,7 @@ def _discover_firefox_browser_items(
         p_parent = root / "Profiles" if (root / "Profiles").is_dir() else root
         profiles = [c for c in sorted(p_parent.iterdir()) if c.is_dir() and not c.is_symlink()]
     except OSError:
+        _gap("browser_read")
         return items
 
     for prof in profiles:
@@ -794,9 +654,7 @@ def _discover_firefox_browser_items(
                 items.append({
                     "label": f"{browser_name} 关联站点 Cookies：{ccnt} 条记录",
                     "kind": "browser_sqlite",
-                    "file_count": ccnt,
-                    "size_bytes": 0,
-                    "size_human": f"{ccnt} 条记录",
+                    "record_count": ccnt,
                     "_real_path": cdb,
                     "_sqlite_op": "firefox_cookies",
                     "_browser_procs": proc_names,
@@ -809,9 +667,7 @@ def _discover_firefox_browser_items(
                 items.append({
                     "label": f"{browser_name} 关联站点历史记录：{pcnt} 条记录",
                     "kind": "browser_sqlite",
-                    "file_count": pcnt,
-                    "size_bytes": 0,
-                    "size_human": f"{pcnt} 条记录",
+                    "record_count": pcnt,
                     "_real_path": pdb,
                     "_sqlite_op": "firefox_places",
                     "_browser_procs": proc_names,
@@ -821,18 +677,14 @@ def _discover_firefox_browser_items(
             if sdir.is_dir() and not sdir.is_symlink():
                 for child in sorted(sdir.iterdir()):
                     if risk_tags(child.name):
-                        fc, sz = _measure_path(child)
                         items.append({
                             "label": f"{browser_name} 关联站点本地存储",
                             "kind": "browser_path",
-                            "file_count": fc,
-                            "size_bytes": sz,
-                            "size_human": _fmt_bytes(sz),
                             "_real_path": child,
                             "_browser_procs": proc_names,
                         })
         except OSError:
-            pass
+            _gap()
     return items
 
 
@@ -851,18 +703,23 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
         ("Orion", home / "Library/Application Support/Orion/Defaults/WebsiteData", ("Orion",)),
     ):
         try:
-            if not wk_root.exists():
+            if not stat.S_ISDIR(wk_root.lstat().st_mode):
                 continue
         except PermissionError:
             tcc_denied = True
             continue
+        except FileNotFoundError:
+            continue
         except OSError:
+            _gap("browser_read")
             continue
 
         def _on_walk_err(exc: OSError) -> None:
             nonlocal tcc_denied
             if isinstance(exc, PermissionError):
                 tcc_denied = True
+            else:
+                _gap("browser_read")
 
         matched_dirs: List[Path] = []
         itp_dbs: List[Path] = []
@@ -877,7 +734,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                 except PermissionError:
                     tcc_denied = True
                 except OSError:
-                    pass
+                    _gap()
             if "observations.db" in files:
                 itp_dbs.append(dpath / "observations.db")
 
@@ -885,13 +742,9 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
         matched_set = set(matched_dirs)
         dedup_dirs = [d for d in matched_dirs if not any(p in matched_set for p in d.parents)]
         for od in dedup_dirs:
-            fc, sz = _measure_path(od)
             items.append({
                 "label": f"{label_prefix} WebsiteData 关联站点存储桶",
                 "kind": "webkit_origin_dir",
-                "file_count": fc,
-                "size_bytes": sz,
-                "size_human": _fmt_bytes(sz),
                 "_real_path": od,
                 "_browser_procs": procs,
             })
@@ -906,9 +759,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                     items.append({
                         "label": f"{label_prefix} ITP 防追踪库 (observations.db)：{icnt} 个关联域名",
                         "kind": "browser_sqlite",
-                        "file_count": icnt,
-                        "size_bytes": 0,
-                        "size_human": f"{icnt} 个域名",
+                        "record_count": icnt,
                         "_real_path": itp_db,
                         "_sqlite_op": "safari_itp",
                         "_browser_procs": procs,
@@ -921,22 +772,26 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
     ):
         bc_path = home / bc_rel
         try:
-            if not bc_path.is_file() or bc_path.is_symlink():
+            if not stat.S_ISREG(bc_path.lstat().st_mode):
                 continue
             raw_bc = bc_path.read_bytes()
         except PermissionError:
             tcc_denied = True
             continue
-        except OSError:
+        except FileNotFoundError:
             continue
-        rm_cnt, _ = _filter_binarycookies_bytes(raw_bc)
+        except OSError:
+            _gap("browser_read")
+            continue
+        rm_cnt, checked = _filter_binarycookies_bytes(raw_bc)
+        if checked is None:
+            _gap("browser_read")
+            continue
         if rm_cnt > 0:
             items.append({
                 "label": f"Safari Cookies.binarycookies：{rm_cnt} 条关联 Cookie（仅剔除关联域）",
                 "kind": "safari_binarycookies",
-                "file_count": rm_cnt,
-                "size_bytes": 0,
-                "size_human": f"{rm_cnt} 条 Cookie",
+                "record_count": rm_cnt,
                 "_real_path": bc_path,
                 "_browser_procs": safari_procs,
             })
@@ -952,9 +807,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
             items.append({
                 "label": f"Safari 浏览历史 (History.db)：{hcnt} 条关联历史记录",
                 "kind": "browser_sqlite",
-                "file_count": hcnt,
-                "size_bytes": 0,
-                "size_human": f"{hcnt} 条记录",
+                "record_count": hcnt,
                 "_real_path": hist_path,
                 "_sqlite_op": "safari_history",
                 "_browser_procs": safari_procs,
@@ -970,9 +823,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
             items.append({
                 "label": f"Safari 图标缓存 (favicons.db)：{fcnt} 条关联记录",
                 "kind": "browser_sqlite",
-                "file_count": fcnt,
-                "size_bytes": 0,
-                "size_human": f"{fcnt} 条记录",
+                "record_count": fcnt,
                 "_real_path": fav_path,
                 "_sqlite_op": "safari_favicons",
                 "_browser_procs": safari_procs,
@@ -1002,13 +853,9 @@ def _discover_mac_targets(
     def path_item(path: Path, label: str, kind: str = "path") -> Optional[Dict[str, Any]]:
         if not _path_exists_lstat(path):
             return None
-        fcount, nbytes = _measure_path(path)
         return {
             "label": label,
             "kind": kind,
-            "file_count": fcount,
-            "size_bytes": nbytes,
-            "size_human": _fmt_bytes(nbytes),
             "_real_path": path,
         }
 
@@ -1050,7 +897,7 @@ def _discover_mac_targets(
                         if item:
                             log_items.append(item)
         except OSError:
-            pass
+            _gap()
     add_group("logs_and_crash", "运行日志、Cowork 日志与崩溃报告", log_items)
 
     # 3. Caches, ShipIt updater, HTTPStorages, WebKit, Saved State, Containers (direct), LaunchAgents, TMP
@@ -1087,7 +934,7 @@ def _discover_mac_targets(
                             cache_items.append(item)
                             seen_cache_paths.add(child)
         except OSError:
-            pass
+            _gap()
 
     la_dir = home / "Library/LaunchAgents"
     try:
@@ -1098,7 +945,7 @@ def _discover_mac_targets(
                     if item:
                         cache_items.append(item)
     except OSError:
-        pass
+        _gap()
 
     try:
         if tmpdir.is_dir() and not tmpdir.is_symlink():
@@ -1112,7 +959,7 @@ def _discover_mac_targets(
                     if item:
                         cache_items.append(item)
     except OSError:
-        pass
+        _gap()
     add_group("caches_and_state", "网络缓存、HTTPStorages、ShipIt 更新器与窗口状态", cache_items)
 
     # 4. Preferences, ByHost ShipIt plist & cfprefsd memory cache
@@ -1126,7 +973,7 @@ def _discover_mac_targets(
                     if item:
                         pref_items.append(item)
     except OSError:
-        pass
+        _gap()
     byhost = home / "Library/Preferences/ByHost"
     try:
         if byhost.is_dir() and not byhost.is_symlink():
@@ -1137,15 +984,12 @@ def _discover_mac_targets(
                     if item:
                         pref_items.append(item)
     except OSError:
-        pass
+        _gap()
     active_domains = _detect_mac_defaults_domains(run_cmd_fn)
     for dom in active_domains:
         pref_items.append({
             "label": f"cfprefsd 内存偏好域：{dom}",
             "kind": "defaults_domain",
-            "file_count": 1,
-            "size_bytes": 0,
-            "size_human": "内存缓存",
             "_domain": dom,
         })
     add_group("preferences_and_cfprefsd", "系统偏好 plist、ByHost 更新器记录与 cfprefsd 缓存", pref_items)
@@ -1160,9 +1004,6 @@ def _discover_mac_targets(
             kc_items.append({
                 "label": f"Keychain 通用密码项：{svce}",
                 "kind": "keychain",
-                "file_count": 1,
-                "size_bytes": 0,
-                "size_human": "钥匙串条目",
                 "_service": svce,
             })
     add_group("keychain", "macOS 钥匙串 Claude 加密根密钥（Claude Safe Storage 等）", kc_items)
@@ -1194,7 +1035,7 @@ def _discover_mac_targets(
                     if item:
                         cli_items.append(item)
         except OSError:
-            pass
+            _gap()
         for browser_name, rel_dir in _MAC_BROWSER_NMH_DIRS:
             nmh = home / rel_dir
             try:
@@ -1205,7 +1046,7 @@ def _discover_mac_targets(
                             if item:
                                 cli_items.append(item)
             except OSError:
-                pass
+                _gap()
     add_group("cli_and_bridge", "Claude Code CLI 本地状态与浏览器扩展桥接清单（可选）", cli_items)
 
     # 7. Optional: Surgical browser site-data cleanup (Safari / Chromium / Firefox risk domains only)
@@ -1240,13 +1081,9 @@ def _discover_win_targets(
     def path_item(path: Path, label: str) -> Optional[Dict[str, Any]]:
         if not _path_exists_lstat(path):
             return None
-        fcount, nbytes = _measure_path(path)
         return {
             "label": label,
             "kind": "path",
-            "file_count": fcount,
-            "size_bytes": nbytes,
-            "size_human": _fmt_bytes(nbytes),
             "_real_path": path,
         }
 
@@ -1276,7 +1113,7 @@ def _discover_win_targets(
                         if item:
                             core_items.append(item)
     except OSError:
-        pass
+        _gap()
     groups.append({"id": "desktop_core", "title": "桌面端核心指纹、MSIX 容器与遥测数据", "items": core_items})
 
     cache_items: List[Dict[str, Any]] = []
@@ -1303,7 +1140,7 @@ def _discover_win_targets(
                     if item:
                         cli_items.append(item)
         except OSError:
-            pass
+            _gap()
     groups.append({"id": "cli_and_bridge", "title": "Claude Code CLI 本地状态（可选）", "items": cli_items})
 
     browser_items: List[Dict[str, Any]] = []
@@ -1319,34 +1156,6 @@ def _discover_win_targets(
     return groups
 
 
-def _find_mac_running_named_pids(
-    proc_names: Set[str],
-    run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
-) -> List[Tuple[int, str]]:
-    if not proc_names:
-        return []
-    rc, out, _ = run_cmd_fn(["/bin/ps", "-axo", "pid=,uid=,comm="], 4)
-    if rc != 0 or not isinstance(out, str):
-        return []
-    my_uid = os.getuid()
-    my_pid = os.getpid()
-    matches: List[Tuple[int, str]] = []
-    for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3:
-            continue
-        try:
-            pid, uid = int(parts[0]), int(parts[1])
-        except ValueError:
-            continue
-        if uid != my_uid or pid == my_pid:
-            continue
-        base = os.path.basename(parts[2].strip())
-        if base in proc_names:
-            matches.append((pid, base))
-    return matches
-
-
 def _execute_fs_or_browser_item(
     item: Dict[str, Any],
     allowed_roots: Sequence[Path],
@@ -1356,12 +1165,12 @@ def _execute_fs_or_browser_item(
     if kind in ("path", "browser_path"):
         return _safe_remove_path(real_p, allowed_roots)
     if kind == "webkit_origin_dir":
-        return _clean_webkit_origin_dir(real_p, allowed_roots)
+        return _safe_remove_path(real_p, allowed_roots)
     if kind == "browser_sqlite":
         return _execute_browser_sqlite_clean(item, allowed_roots)
     if kind == "safari_binarycookies":
         if not _path_exists_lstat(real_p):
-            return True, "already_absent"
+            return False, "already_absent"
         try:
             raw_bc = real_p.read_bytes()
         except PermissionError:
@@ -1375,297 +1184,514 @@ def _execute_fs_or_browser_item(
     return False, f"unsupported_kind:{kind}"
 
 
-def _public_groups(groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int, int, int]:
-    out = []
-    total_items = total_files = total_bytes = 0
-    for grp in groups:
-        pub_items = []
-        g_files = g_bytes = 0
-        for item in grp["items"]:
-            g_files += int(item.get("file_count", 0))
-            g_bytes += int(item.get("size_bytes", 0))
-            pub_items.append({
-                "label": item["label"],
-                "kind": item["kind"],
-                "file_count": item["file_count"],
-                "size_bytes": item["size_bytes"],
-                "size_human": item["size_human"],
-            })
-        total_items += len(pub_items)
-        total_files += g_files
-        total_bytes += g_bytes
-        out.append({
-            "id": grp["id"],
-            "title": grp["title"],
-            "item_count": len(pub_items),
-            "file_count": g_files,
-            "total_bytes": g_bytes,
-            "total_human": _fmt_bytes(g_bytes),
-            "items": pub_items,
-        })
-    return out, total_items, total_files, total_bytes
+_NOTES = {
+    "file_access": "部分文件无法完整枚举，数量未知，已保留相关范围。",
+    "browser_read": "部分浏览器数据拒读、格式不支持或超出读取上限，结果未核实。",
+    "safari": "Safari 未获权限核验，该范围的内容未知。",
+    "preferences": "系统偏好列表不可用，偏好状态未核实。",
+    "keychain": "钥匙串元数据未能完整读取，相关状态未核实。",
+    "protected_key": "受系统保护的钥匙串项目不在可处理范围内。",
+    "process": "未能确认相关进程状态，跳过关联写入。",
+    "truncated": "目录枚举超出上限，数量仅为下界，保留未核实范围。",
+    "changed": "复检发现清单外的新项目，已保留，请重新预览。",
+}
+_DAEMONS = {"cookied", "com.apple.WebKit.Networking", "cfprefsd"}
+_LIMIT = 25000
 
 
-_TCC_SAFARI_NOTE = (
-    "受 macOS 隐私权限 (TCC) 限制，未能完整读取 Safari 沙箱目录；可在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」"
-    "勾选 RegionGuard 后重试，或在 Safari「设置 → 隐私 → 管理网站数据」中手动清理。"
-)
-
-
-def preview_cleanup(
-    include_cli: bool = True,
-    include_keychain: bool = True,
-    include_browsers: bool = True,
-    *,
-    home: Optional[Path] = None,
-    tmpdir: Optional[Path] = None,
-    platform_name: Optional[str] = None,
-    run_cmd_fn: Optional[Callable[[Sequence[str], int], Tuple[int, str, str]]] = None,
-) -> Dict[str, Any]:
-    """Read-only preview of every Claude artifact that will be removed."""
-    plat = platform_name or sys.platform
-    user_home = Path(home) if home is not None else Path.home()
-    user_tmp = Path(tmpdir) if tmpdir is not None else Path(tempfile.gettempdir())
-    runner = run_cmd_fn or _default_run_cmd
-
-    if plat == "darwin":
-        groups, _, _, has_hw_key, browser_tcc_denied = _discover_mac_targets(
-            user_home, user_tmp, include_cli, include_keychain, include_browsers, runner
-        )
-        running = list(_find_mac_running_claude_pids(runner))
-        matched_browser_apps = {
-            p for grp in groups for it in grp["items"] for p in it.get("_browser_procs", ())
-            if p not in {"cookied", "com.apple.WebKit.Networking"}
-        }
-        if matched_browser_apps:
-            seen_pids = {pid for pid, _ in running}
-            for pid, bname in _find_mac_running_named_pids(matched_browser_apps, runner):
-                if pid not in seen_pids:
-                    running.append((pid, bname))
-                    seen_pids.add(pid)
-        running_labels = sorted({name for _, name in running})
-        pub_groups, total_items, total_files, total_bytes = _public_groups(groups)
-        manual_notes = list(_MANUAL_BOUNDARIES)
-        if browser_tcc_denied:
-            manual_notes.insert(0, _TCC_SAFARI_NOTE)
-        if has_hw_key:
-            manual_notes.insert(0, "检测到受系统保护的硬件 Keychain 条目（com.anthropic.claude.hwkey），CLI 无法直接删除，请在「钥匙串访问」中人工确认。")
-        return {
-            "platform": "macos",
-            "supported": True,
-            "confirm_token": CONFIRM_TOKEN,
-            "include_cli": bool(include_cli),
-            "include_keychain": bool(include_keychain),
-            "include_browsers": bool(include_browsers),
-            "browser_tcc_denied": bool(browser_tcc_denied),
-            "running_process_count": len(running),
-            "running_process_names": running_labels,
-            "total_items": total_items,
-            "total_files": total_files,
-            "total_bytes": total_bytes,
-            "total_human": _fmt_bytes(total_bytes),
-            "clean": total_items == 0,
-            "groups": pub_groups,
-            "manual_boundaries": manual_notes,
-        }
-
+def _roots(plat, home, tmp):
+    roots = [home, tmp]
     if plat == "win32":
-        groups = _discover_win_targets(user_home, user_tmp, include_cli, include_browsers)
-        pub_groups, total_items, total_files, total_bytes = _public_groups(groups)
-        return {
-            "platform": "windows",
-            "supported": True,
-            "confirm_token": CONFIRM_TOKEN,
-            "include_cli": bool(include_cli),
-            "include_keychain": False,
-            "include_browsers": bool(include_browsers),
-            "browser_tcc_denied": False,
-            "running_process_count": 0,
-            "running_process_names": [],
-            "total_items": total_items,
-            "total_files": total_files,
-            "total_bytes": total_bytes,
-            "total_human": _fmt_bytes(total_bytes),
-            "clean": total_items == 0,
-            "groups": pub_groups,
-            "manual_boundaries": list(_MANUAL_BOUNDARIES),
-        }
-
-    return {
-        "platform": plat,
-        "supported": False,
-        "confirm_token": CONFIRM_TOKEN,
-        "include_cli": bool(include_cli),
-        "include_keychain": False,
-        "include_browsers": bool(include_browsers),
-        "browser_tcc_denied": False,
-        "running_process_count": 0,
-        "running_process_names": [],
-        "total_items": 0,
-        "total_files": 0,
-        "total_bytes": 0,
-        "total_human": "0 B",
-        "clean": True,
-        "groups": [],
-        "manual_boundaries": list(_MANUAL_BOUNDARIES),
-    }
+        roots += [Path(os.environ.get("APPDATA") or home / "AppData/Roaming"),
+                  Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")]
+    return roots
 
 
-def execute_cleanup(
-    confirm: str,
-    include_cli: bool = True,
-    include_keychain: bool = True,
-    include_browsers: bool = True,
-    *,
-    home: Optional[Path] = None,
-    tmpdir: Optional[Path] = None,
-    platform_name: Optional[str] = None,
-    run_cmd_fn: Optional[Callable[[Sequence[str], int], Tuple[int, str, str]]] = None,
-    kill_fn: Optional[Callable[[int, int], None]] = None,
-) -> Dict[str, Any]:
-    """Execute allowlisted Claude environment reset after explicit confirmation."""
-    if confirm != CONFIRM_TOKEN:
-        raise ValueError("missing or invalid confirmation token")
+def _processes(plat, names, runner):
+    """None means unknown. Empty or unparsable process output never proves exit."""
+    found = {}
+    try:
+        if plat == "win32":
+            rc, text, _ = runner(["tasklist", "/FO", "CSV", "/NH"], 5)
+            if rc or not text.strip():
+                return None
+            wanted = {name.lower(): name for name in names}
+            for row in csv.reader(text.splitlines()):
+                if len(row) < 2 or not row[1].isdigit():
+                    return None
+                if row[0].lower() in wanted:
+                    found[int(row[1])] = wanted[row[0].lower()]
+        else:
+            rc, text, _ = runner(["/bin/ps", "-axo", "pid=,uid=,comm="], 4)
+            if rc or not text.strip():
+                return None
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                pid, uid, cmd = line.strip().split(None, 2)
+                if int(uid) != getattr(os, "getuid", lambda: 0)() or int(pid) == os.getpid():
+                    continue
+                name = os.path.basename(cmd)
+                if name == "chrome-native-host" and "/Claude.app/" in cmd:
+                    name = "Claude Native Host"
+                if name in names:
+                    found[int(pid)] = name
+        return found
+    except (OSError, ValueError, TypeError, AttributeError, csv.Error):
+        return None
 
-    plat = platform_name or sys.platform
-    user_home = Path(home) if home is not None else Path.home()
-    user_tmp = Path(tmpdir) if tmpdir is not None else Path(tempfile.gettempdir())
-    runner = run_cmd_fn or _default_run_cmd
 
-    if plat not in ("darwin", "win32"):
-        return {
-            "ok": False,
-            "clean": False,
-            "error": "当前平台暂不支持一键清理",
-            "removed_items": 0,
-            "removed_files": 0,
-            "removed_bytes": 0,
-            "removed_human": "0 B",
-            "failed_items": [],
-        }
+def _request_exit(plat, running, runner, cancel):
+    """Only request a normal GUI quit. No signals, service stop or escalation."""
+    requested = set()
+    for pid, name in running.items():
+        if cancel.is_set():
+            break
+        if name in _DAEMONS or name in (_MAC_CLAUDE_PROC_NAMES - {"Claude"}) or name in {
+                "Claude Native Host", "cowork-svc.exe"} or name in requested:
+            continue
+        if plat == "darwin":
+            # Names come exclusively from the built-in foreground app list.
+            cmd = ["/usr/bin/osascript", "-e",
+                   f'if application "{name}" is running then tell application "{name}" to quit']
+        else:
+            cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                   f"$p=Get-Process -Id {int(pid)} -ErrorAction Stop; "
+                   f"if ($p.ProcessName -eq '{Path(name).stem}') {{[void]$p.CloseMainWindow()}}"]
+        runner(cmd, 5)
+        requested.add(name)
+    return requested
 
-    stopped_processes = 0
-    removed_items = 0
-    removed_files = 0
-    removed_bytes = 0
-    keychain_removed: List[str] = []
-    defaults_flushed: List[str] = []
-    failed_items: List[Dict[str, str]] = []
-    manual_notes = list(_MANUAL_BOUNDARIES)
 
-    if plat == "darwin":
-        stopped_processes = _stop_mac_claude_processes(runner, kill_fn=kill_fn)
-        groups, active_domains, kc_services, has_hw_key, browser_tcc_denied = _discover_mac_targets(
-            user_home, user_tmp, include_cli, include_keychain, include_browsers, runner
-        )
-        # Stop ONLY browsers that actually have matched risk-domain residue so they don't hold locks or flush RAM cache back
-        browser_procs = {p for grp in groups for it in grp["items"] for p in it.get("_browser_procs", ())}
-        app_procs = browser_procs - {"cookied"}
-        if app_procs:
-            stopped_processes += _stop_mac_named_processes(app_procs, runner, kill_fn=kill_fn)
-        if "cookied" in browser_procs:
-            stopped_processes += _stop_mac_named_processes({"cookied"}, runner, kill_fn=kill_fn)
+def _identity(path, roots, *, recursive=False, sqlite=False, cache=False):
+    """Bind consent to object identity and metadata. Never read file contents."""
+    root = next((r for r in roots if path != r and r in path.parents), None)
+    if root is None or not _is_within_boundary(path, roots):
+        raise ValueError("boundary")
+    # A link even within home must not redirect an approved cache to a user project.
+    parent = root
+    for part in path.relative_to(root).parts[:-1]:
+        parent /= part
+        if parent.is_symlink() or getattr(parent, "is_junction", lambda: False)():
+            raise ValueError("linked parent")
+    digest = hashlib.sha256()
+    todo = [path]
+    visited = 0
+    if sqlite:
+        for ext in ("-wal", "-journal"):
+            sidecar = Path(str(path) + ext)
+            try:
+                sidecar.lstat()
+            except FileNotFoundError:
+                continue
+            todo.append(sidecar)
+    while todo:
+        node = todo.pop()
+        st = node.lstat()
+        if (not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) or
+                getattr(st, "st_file_attributes", 0) & 0x400 or
+                (stat.S_ISREG(st.st_mode) and st.st_nlink > 1)):
+            raise ValueError("unverified object")
+        digest.update(repr((str(node), st.st_dev, st.st_ino, st.st_size, st.st_mode,
+                            st.st_mtime_ns, st.st_ctime_ns)).encode("utf-8", "surrogateescape"))
+        if recursive and stat.S_ISDIR(st.st_mode):
+            children = []
+            for child in node.iterdir():
+                visited += 1
+                if visited > _LIMIT:
+                    _gap("truncated")
+                    raise ValueError("truncated")
+                if cache and not re.fullmatch(
+                        r"(?:Cache_Data|index(?:-dir)?|the-real-index|data_[0-9]+|f_[a-f0-9]+|[a-f0-9]{16}_[0-9]+)",
+                        child.name, re.I):
+                    raise ValueError("unclassified cache content")
+                if (child.name.lower() in {"skills", "agents", "commands", "memory", "claude.md", "settings.json"}
+                        or child.suffix.lower() in {".md", ".docx", ".pdf", ".pages", ".xlsx"}):
+                    raise ValueError("protected")
+                children.append(child)
+            todo.extend(sorted(children))
+    return digest.digest()
 
-        # Flush cfprefsd (normal + currentHost ByHost) BEFORE deleting plist files so cfprefsd won't rewrite them.
-        for dom in _MAC_DEFAULTS_DOMAINS:
-            rc_std, _, _ = runner(["/usr/bin/defaults", "delete", dom], 4)
-            rc_host, _, _ = runner(["/usr/bin/defaults", "-currentHost", "delete", dom], 4)
-            if rc_std == 0 or rc_host == 0:
-                defaults_flushed.append(dom)
 
-        allowed_roots = [user_home, user_tmp]
-        uid_num = os.getuid()
-        for grp in groups:
-            for item in grp["items"]:
-                kind = item["kind"]
-                if kind == "launch_agent":
-                    real_p = item["_real_path"]
-                    runner(["/bin/launchctl", "bootout", f"gui/{uid_num}", str(real_p)], 4)
-                    ok, reason = _safe_remove_path(real_p, allowed_roots)
-                    if ok:
-                        removed_items += 1
-                        removed_files += item["file_count"]
-                        removed_bytes += item["size_bytes"]
+def _file_row(path, label, category):
+    return {"kind": "path", "_real_path": path, "label": label, "_category": category}
+
+
+def _children(path):
+    children = []
+    for child in path.iterdir():
+        if len(children) >= _LIMIT:
+            _gap("truncated")
+            raise ValueError("truncated")
+        children.append(child)
+    return sorted(children)
+
+
+def _personal_items(path, roots):
+    """Enumerate personal files without exposing their names or removing parents."""
+    todo = [path]
+    seen = 0
+    while todo:
+        parent = todo.pop()
+        try:
+            _identity(parent, roots)
+            for child in _children(parent):
+                seen += 1
+                if seen > _LIMIT:
+                    _gap("truncated")
+                    return
+                relative = child.relative_to(path).parts
+                category, label = "protected", "未知文件或个人资料（保留）"
+                if child.is_symlink() or getattr(child, "is_junction", lambda: False)():
+                    label = "链接或未知目标（保留）"
+                elif relative[0] in {"skills", "agents", "commands", "CLAUDE.md"}:
+                    label = "个人指令、技能与创作（保留）"
+                elif len(relative) == 3 and relative[0] == "projects" and child.name == "memory":
+                    label = "项目记忆（保留）"
+                elif child.is_dir() and (relative == ("projects",) or
+                                         (len(relative) == 2 and relative[0] == "projects")):
+                    todo.append(child)
+                    continue
+                elif child.is_file():
+                    if relative == ("settings.json",):
+                        category, label = "config", "CLI 个人设置"
+                    elif len(relative) == 3 and relative[0] == "projects" and child.suffix == ".jsonl":
+                        category, label = "history", "项目会话记录"
+                yield _file_row(child, label, category)
+        except (OSError, ValueError):
+            _gap()
+
+
+def _classify(group, item, roots):
+    kind = item["kind"]
+    path = item.get("_real_path")
+    if kind == "keychain":
+        yield dict(item, _category="keychain", label="已识别的应用钥匙串项目")
+    elif kind == "launch_agent":
+        yield dict(item, _category="startup")
+    elif group == "preferences_and_cfprefsd":
+        yield dict(item, _category="preferences", label="应用整组偏好" if kind == "defaults_domain" else "应用偏好文件")
+    elif group == "browser_site_data":
+        yield dict(item, _category="browser")
+    elif group == "logs_and_crash":
+        if path.is_file() and path.suffix.lower() in {".log", ".ips", ".crash", ".plist"}:
+            yield dict(item, _category="logs")
+        elif path.is_dir() and not path.is_symlink():
+            try:
+                _identity(path, roots)
+                for child in _children(path):
+                    if child.is_file() and child.suffix.lower() == ".log":
+                        yield _file_row(child, "应用诊断日志", "logs")
                     else:
-                        failed_items.append({"label": item["label"], "reason": reason})
-                elif kind in ("path", "browser_path", "webkit_origin_dir", "browser_sqlite", "safari_binarycookies"):
-                    ok, reason = _execute_fs_or_browser_item(item, allowed_roots)
-                    if ok:
-                        removed_items += 1
-                        removed_files += item["file_count"]
-                        removed_bytes += item["size_bytes"]
-                    else:
-                        failed_items.append({"label": item["label"], "reason": reason})
-                elif kind == "defaults_domain":
-                    dom = item["_domain"]
-                    if dom in defaults_flushed or dom not in _detect_mac_defaults_domains(runner):
-                        removed_items += 1
-                    else:
-                        failed_items.append({"label": item["label"], "reason": "defaults_delete_failed"})
-                elif kind == "keychain":
-                    svce = item["_service"]
-                    deleted_any = False
-                    for _ in range(16):
-                        rc, _, _ = runner(["/usr/bin/security", "delete-generic-password", "-s", svce], 5)
-                        if rc == 0:
-                            deleted_any = True
-                        else:
-                            break
-                    if deleted_any:
-                        keychain_removed.append(svce)
-                        removed_items += 1
-                    else:
-                        failed_items.append({"label": item["label"], "reason": "keychain_delete_failed"})
-
-        if browser_tcc_denied:
-            manual_notes.insert(0, _TCC_SAFARI_NOTE)
-        if has_hw_key:
-            manual_notes.insert(0, "本机存在受系统保护的硬件 Keychain 条目（com.anthropic.claude.hwkey），需在「钥匙串访问」中人工确认。")
-
-    else:
-        for img in ("Claude.exe", "cowork-svc.exe"):
-            rc, _, _ = runner(["taskkill", "/F", "/IM", img], 5)
-            if rc == 0:
-                stopped_processes += 1
-        groups = _discover_win_targets(user_home, user_tmp, include_cli, include_browsers)
-        browser_procs = sorted({p for grp in groups for it in grp["items"] for p in it.get("_browser_procs", ())})
-        for img in browser_procs:
-            rc, _, _ = runner(["taskkill", "/F", "/IM", img], 5)
-            if rc == 0:
-                stopped_processes += 1
-        appdata = Path(os.environ.get("APPDATA") or (user_home / "AppData/Roaming"))
-        localappdata = Path(os.environ.get("LOCALAPPDATA") or (user_home / "AppData/Local"))
-        allowed_roots = [user_home, user_tmp, appdata, localappdata]
-        for grp in groups:
-            for item in grp["items"]:
-                ok, reason = _execute_fs_or_browser_item(item, allowed_roots)
-                if ok:
-                    removed_items += 1
-                    removed_files += item["file_count"]
-                    removed_bytes += item["size_bytes"]
+                        yield _file_row(child, "未知内容（保留）", "protected")
+            except (OSError, ValueError):
+                _gap()
+        else:
+            yield dict(item, _category="protected")
+    elif group == "cli_and_bridge":
+        if path.name == ".claude" and path.is_dir() and not path.is_symlink():
+            yield from _personal_items(path, roots)
+        elif path.name == ".claude.json" and path.is_file():
+            yield dict(item, _category="config")
+        elif path.name.startswith(".claude.json.backup") and path.is_file():
+            yield dict(item, _category="backups")
+        else:
+            yield dict(item, _category="protected")
+    elif group == "desktop_core" and path.is_dir() and not path.is_symlink():
+        # Never recursively remove a mixed application root.
+        try:
+            _identity(path, roots)
+            for child in _children(path):
+                if child.name in {"Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"}:
+                    yield _file_row(child, "桌面应用可再生成缓存", "cache")
+                elif child.name in {"config.json", "Preferences", "Local State"} and child.is_file():
+                    yield _file_row(child, "桌面应用个人设置", "config")
+                elif child.name in {"IndexedDB", "Local Storage", "Session Storage", "Cookies", "sentry", "fcache", "ant-did"}:
+                    yield _file_row(child, "桌面应用本地存储", "desktop")
                 else:
-                    failed_items.append({"label": item["label"], "reason": reason})
+                    yield _file_row(child, "未知文件或混合内容（保留）", "protected")
+        except (OSError, ValueError):
+            _gap()
+    elif group == "caches_and_state":
+        if (path.parent.name == "Caches" and path.name in {"Claude", "com.anthropic.claudefordesktop"}
+                and path.is_dir() and not path.is_symlink()):
+            try:
+                _identity(path, roots)
+                for child in _children(path):
+                    if child.name in {"Cache.db", "Cache.db-wal", "Cache.db-shm", "Cache", "GPUCache", "Code Cache"}:
+                        yield _file_row(child, "桌面应用可再生成缓存", "cache")
+                    else:
+                        yield _file_row(child, "其他缓存目录内容（保留）", "protected")
+            except (OSError, ValueError):
+                _gap()
+        else:
+            yield dict(item, _category="protected", label="其他应用状态或混合内容（保留）")
+    else:
+        yield dict(item, _category="protected", label="未知文件或受保护的项目")
 
-    post = preview_cleanup(
-        include_cli=include_cli,
-        include_keychain=include_keychain,
-        include_browsers=include_browsers,
-        home=user_home,
-        tmpdir=user_tmp,
-        platform_name=plat,
-        run_cmd_fn=runner,
-    )
-    return {
-        "ok": len(failed_items) == 0,
-        "clean": bool(post["clean"] and len(failed_items) == 0),
-        "stopped_processes": stopped_processes,
-        "removed_items": removed_items,
-        "removed_files": removed_files,
-        "removed_bytes": removed_bytes,
-        "removed_human": _fmt_bytes(removed_bytes),
-        "keychain_removed": keychain_removed,
-        "defaults_flushed": defaults_flushed,
-        "failed_items": failed_items,
-        "manual_notes": manual_notes,
-        "post_verify": post,
+def _stamp(item, roots):
+    kind = item["kind"]
+    path = item.get("_real_path")
+    if path is None:
+        return item.get("_domain") or item.get("_service")
+    if item["kind"] in {"launch_agent", "browser_sqlite", "safari_binarycookies"} or item["_category"] in {
+            "config", "history", "backups", "preferences", "logs"}:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("expected regular file")
+    return _identity(path, roots, recursive=item["_category"] != "protected",
+                     sqlite=kind == "browser_sqlite", cache=item["_category"] == "cache")
+
+
+def _key(item):
+    return (item["kind"], item.get("_real_path"), item.get("_domain"), item.get("_service"))
+
+
+def _browser_uncertain(item, gaps):
+    return "browser_read" in gaps or ("safari" in gaps and "Safari" in item.get("_browser_procs", ()))
+
+
+def _inventory(scope, runner):
+    plat, home, tmp, opts = scope
+    cli, keychain, browsers, auth, _ = opts
+    roots = _roots(plat, home, tmp)
+    gaps = set()
+    token = _gaps.set(gaps)
+    groups, items = [], []
+    owners = {"Claude.exe", "cowork-svc.exe"} if plat == "win32" else _MAC_CLAUDE_PROC_NAMES | {"Claude Native Host"}
+    try:
+        if plat == "darwin":
+            source, _, _, hardware, denied = _discover_mac_targets(home, tmp, cli, keychain, browsers, runner)
+            if denied:
+                gaps.add("safari")
+            if hardware:
+                gaps.add("protected_key")
+        elif plat == "win32":
+            source = _discover_win_targets(home, tmp, cli, browsers)
+        else:
+            source = []
+        seen = set()
+        for group in source:
+            public = []
+            for original in group["items"]:
+                for item in _classify(group["id"], original, roots):
+                    if _key(item) in seen:
+                        continue
+                    seen.add(_key(item))
+                    category = item["_category"]
+                    kind = item["kind"]
+                    path = item.get("_real_path")
+                    records = kind in {"browser_sqlite", "safari_binarycookies"}
+                    unit = "system" if path is None else "records" if records else (
+                        "directories" if path.is_dir() else "files")
+                    disposition = "selected" if category == "cache" or category in auth else "retained"
+                    try:
+                        item["_stamp"] = _stamp(item, roots)
+                    except (ValueError, OSError):
+                        item["_stamp"] = None
+                        disposition = "unverified"
+                        gaps.add("file_access")
+                    if category == "browser" and _browser_uncertain(item, gaps):
+                        disposition = "unverified"
+                    item["_owners"] = set(item.get("_browser_procs", owners))
+                    count = item["record_count"] if records else 1
+                    row = dict(label=item["label"], kind=kind, unit=unit, count=count, disposition=disposition)
+                    public.append(row)
+                    items.append(dict(item, **row))
+            if public:
+                groups.append(dict(id=group["id"], title=group["title"], items=public, item_count=len(public)))
+    finally:
+        _gaps.reset(token)
+    selected = [i for i in items if i["disposition"] == "selected"]
+    names = {n for i in items if i["_category"] != "protected" for n in i["_owners"]}
+    running = _processes(plat, names, runner) if names and source else {}
+    if running is None:
+        gaps.add("process")
+    categories = []
+    for category, (title, impact) in CATEGORIES.items():
+        n = sum(i["_category"] == category and i["disposition"] != "unverified" for i in items)
+        if n:
+            categories.append(dict(id=category, title=title, impact=impact, count=n))
+    manifest = sorted(repr((_key(i), i["_stamp"], i["_category"], i["disposition"], i["count"],
+                            sorted(i["_owners"]))) for i in items)
+    digest = hashlib.sha256(repr((manifest, sorted(gaps))).encode()).digest()
+    retained = sum(i["disposition"] == "retained" for i in items)
+    supported = plat in {"win32", "darwin"}
+    summary = ("当前平台暂不支持清理" if not supported else
+               "部分范围未核实" if gaps else "请核对所选范围" if selected else
+               "仅有保留项，未执行" if retained else "本次所选范围未发现可处理项")
+    public = {
+        "platform": {"win32": "windows", "darwin": "macos"}.get(plat, plat),
+        "supported": supported, "include_cli": cli, "include_keychain": keychain and plat == "darwin",
+        "include_browsers": browsers, "groups": groups, "categories": categories, "summary": summary,
+        "process_state": "unknown" if running is None else "running" if running else "stopped",
+        "running_process_names": sorted(set((running or {}).values()) - _DAEMONS),
+        "running_process_count": len(running) if running is not None else None,
+        "total_items": len(items), "selected_count": len(selected), "retained_count": retained,
+        "unverified_count": len(gaps), "browser_tcc_denied": "safari" in gaps,
+        "clean": supported and not items and not gaps,
+        "manual_boundaries": [_NOTES[g] for g in sorted(gaps)] + list(_MANUAL_BOUNDARIES),
     }
+    return public, selected, digest, running, gaps, items
+
+
+def _bind(digest, running):
+    processes = None if running is None else sorted(running.items())
+    return hashlib.sha256(digest + repr(processes).encode()).digest()
+
+
+def _scope(include_cli, include_keychain, include_browsers, authorized, allow_quit,
+           home, tmpdir, platform_name):
+    opts = options(include_cli, include_keychain, include_browsers, authorized, allow_quit)
+    return (platform_name or sys.platform, Path(home or Path.home()).absolute(),
+            Path(tmpdir or tempfile.gettempdir()).absolute(), opts)
+
+
+def preview_cleanup(include_cli=None, include_keychain=None, include_browsers=None, *,
+                    authorized=None, allow_quit=None, home=None, tmpdir=None,
+                    platform_name=None, run_cmd_fn=None):
+    scope = _scope(include_cli, include_keychain, include_browsers, authorized, allow_quit,
+                   home, tmpdir, platform_name)
+    public, selected, digest, running, _, _ = _inventory(scope, run_cmd_fn or _default_run_cmd)
+    public["expires_in_sec"] = confirmations.TTL
+    public["confirm_token"] = (confirmations.issue(scope, _bind(digest, running)) if selected else None)
+    return public
+
+
+def cleanup_status(confirm, *, cancel=False):
+    return confirmations.status(confirm, cancel=cancel)
+
+
+def execute_cleanup(confirm, include_cli=None, include_keychain=None, include_browsers=None, *,
+                    authorized=None, allow_quit=None, home=None, tmpdir=None,
+                    platform_name=None, run_cmd_fn=None):
+    scope = _scope(include_cli, include_keychain, include_browsers, authorized, allow_quit,
+                   home, tmpdir, platform_name)
+    return confirmations.run(confirm, scope, lambda t: _execute(t, run_cmd_fn or _default_run_cmd))
+
+
+def _apply(item, roots, runner):
+    kind = item["kind"]
+    if kind == "defaults_domain":
+        # Never delete other domains or currentHost data absent from this preview.
+        rc, _, _ = runner(["/usr/bin/defaults", "delete", item["_domain"]], 4)
+        return rc == 0, "偏好操作未完成"
+    if kind == "keychain":
+        rc, _, _ = runner(["/usr/bin/security", "delete-generic-password", "-s", item["_service"]], 5)
+        return rc == 0, "钥匙串操作未完成"
+    if kind == "launch_agent":
+        path = item["_real_path"]
+        rc, _, _ = runner(["/bin/launchctl", "bootout", f"gui/{getattr(os, 'getuid', lambda: 0)()}", str(path)], 4)
+        if rc != 0:
+            return False, "未能确认卸载启动项，保留原文件"
+        if _stamp(item, roots) != item["_stamp"]:
+            return False, "启动项已卸载，文件已变化，未移除文件"
+        return _safe_remove_path(path, roots)
+    return _execute_fs_or_browser_item(item, roots)
+
+
+def _execute(ticket, runner):
+    scope = ticket.scope
+    plat, home, tmp, opts = scope
+    roots = _roots(plat, home, tmp)
+    initial, selected, digest, running, gaps, before = _inventory(scope, runner)
+    notes = list(initial["manual_boundaries"])
+    exited, problems = [], []
+    counts = dict(selected=len(selected), verified_done=0, failed=0, skipped=0, unverified=0,
+                  retained=initial["retained_count"], unreadable_scopes=len(gaps))
+    units = dict(records=0, files=0, directories=0, system=0)
+
+    def result(status, title):
+        return dict(status=status, summary=title, counts=counts, units=units, exited_apps=exited,
+                    stopped_processes=len(exited), failed_items=problems, manual_notes=notes,
+                    ok=status in {"DONE", "DONE_RETAINED", "EMPTY"}, clean=status in {"DONE", "EMPTY"})
+
+    def stop(title):
+        counts["skipped"] = len(selected)
+        return result("CANCELLED" if ticket.cancel.is_set() else "RECONFIRM", title)
+
+    if _bind(digest, running) != ticket.digest:
+        return stop("清单或进程已变化，未执行，请重新预览")
+    if ticket.cancel.is_set():
+        return stop("已取消，未执行")
+    if running and opts[-1]:
+        owners = {n for i in selected for n in i["_owners"]}
+        requested = _request_exit(plat, {p: n for p, n in running.items() if n in owners}, runner, ticket.cancel)
+        if requested:
+            _, _, new_digest, current, _, _ = _inventory(scope, runner)
+            if current is not None:
+                exited.extend(sorted(requested - set(current.values())))
+            else:
+                notes.append("已请求正常退出，但无法核实退出结果。")
+            if (new_digest != digest or current is None or
+                    not current.items() <= running.items()):
+                return stop("请求退出后清单或进程发生变化，工具未写入数据，请重新预览")
+    pending = []
+    for index, item in enumerate(selected):
+        if ticket.cancel.is_set():
+            counts["skipped"] += len(selected) - index
+            notes.append("已停止后续操作，已发生的变更不会自动回滚。")
+            break
+        current = _processes(plat, item["_owners"], runner)
+        if current is None or running is None or current:
+            counts["skipped"] += 1
+            problems.append(dict(label=item["label"], reason="进程状态未知" if current is None or running is None else "应用或后台服务仍在运行"))
+            continue
+        try:
+            same = _stamp(item, roots) == item["_stamp"]
+        except (ValueError, OSError):
+            same = False
+        if not same or ticket.cancel.is_set():
+            counts["skipped"] += len(selected) - index
+            notes.append("已停止后续操作，清单变化或操作已取消，请重新预览。")
+            break
+        try:
+            ok, reason = _apply(item, roots, runner)
+        except (ValueError, OSError):
+            ok, reason = False, "执行异常，结果未知"
+        if ok and reason != "already_absent":
+            pending.append(item)
+        else:
+            key = ("skipped" if reason == "busy" else "unverified" if reason in {
+                "already_absent", "permission_denied", "执行异常，结果未知"} else "failed")
+            counts[key] += 1
+            problems.append(dict(label=item["label"], reason=reason))
+    if pending:
+        # Compare each effect to fresh reads, never infer success from an empty failed scan.
+        observations = []
+        original_keys = {_key(i) for i in before}
+        for attempt in range(2):
+            if attempt:
+                time.sleep(0.15)
+            _, _, _, _, post_gaps, observed = _inventory(scope, runner)
+            observed_keys = {_key(i) for i in observed}
+            if observed_keys - original_keys:
+                post_gaps.add("changed")
+            observations.append((observed_keys, post_gaps))
+            for code in post_gaps - gaps:
+                notes.append(_NOTES[code])
+            gaps.update(post_gaps)
+        counts["unreadable_scopes"] = len(gaps)
+        for item in pending:
+            if any(_key(item) in keys for keys, _ in observations):
+                counts["failed"] += 1
+                problems.append(dict(label=item["label"], reason="复检仍存在或结果回变"))
+            elif any(_uncertain(item, errors) for _, errors in observations):
+                counts["unverified"] += 1
+                problems.append(dict(label=item["label"], reason="已执行，效果未核实"))
+            else:
+                counts["verified_done"] += 1
+                units[item["unit"]] += item["count"]
+    status, title = outcome(counts)
+    if ticket.cancel.is_set() and counts["skipped"]:
+        title += "，已停止后续操作"
+    return result(status, title)
+
+
+def _uncertain(item, gaps):
+    if item["kind"] == "keychain":
+        return "keychain" in gaps
+    if item["kind"] == "defaults_domain":
+        return "preferences" in gaps
+    if item["_category"] == "browser" and _browser_uncertain(item, gaps):
+        return True
+    return bool({"file_access", "truncated"} & gaps)

@@ -1,0 +1,50 @@
+name: Windows EXE verification
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/regionguard-3.6.0']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Windows and report tests
+        shell: pwsh
+        run: |
+          $env:REGIONGUARD_DATA_DIR = Join-Path $env:RUNNER_TEMP "RegionGuard-tests"
+          foreach ($suite in 'test_windows_compat', 'test_build_info', 'test_os_privacy', 'test_scan_report') {
+            python -B -m unittest discover -s tests -p "$suite.py"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build and verify isolated EXE
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: pyinstaller==6.22.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./build-windows-exe.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tests/smoke_packaged_windows.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RegionGuard-windows
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            dist/RegionGuard.exe
+            dist/RegionGuard.exe.sha256
+            dist/RegionGuard.exe.build.json
+            dist/windows-smoke.json

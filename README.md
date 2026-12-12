@@ -1,6 +1,24 @@
 # Region Guard
 
-本地地区、路由与浏览器环境检测工具。macOS 3.5.4 build 16 保留已授权的 Claude Desktop 进程保护：网络守护继续采用独立严格策略；文件保护仅在受检字段出现明确中国大陆标记时强退。缺少 Sentry culture、locale、timezone，核验中、格式未知或结果陈旧都只提示待观察，不凭这些文件未知状态强退。强退可能丢失未保存内容，恢复后不会自动重开 Claude。Windows 保留现有 CLI、只读审计和 EXE 打包入口。
+本地地区、网络和浏览器环境检查工具。以下说明适用于当前源码。当前构建版本为 3.6.0 build 17。文中的旧版本实测数据仅供追溯，本次验收范围见 [验收记录](docs/ACCEPTANCE.md)。
+
+## 如何理解本次报告
+
+- **本次环境体检**显示门禁、分数与必检覆盖率。后端先返回暂定结果，网页随后提交本地浏览器的分类观测，由后端统一计算分数和门禁。缺少对照、采样超时或无法读取必检开关时，显示未核实项。已观察到的阻断、提醒仍会展示。没有有效结果时不显示分数或等级。
+- **目标应用隐私核验**分别显示目标定位权限、位置读取、位置传输、原始公网 IP 对照。当前没有可归属到 Claude Desktop 的实时证据时会显示“当前无法核实”。只读检查桌面端默认配置的定位授权记录，既有允许或拒绝记录单独展示。未发现记录、读取失败、记录冲突都不能确认当前授权。本地检查页不请求坐标。网站授权只代表当前来源，测试服务所见地址也不能证明目标应用收到了该地址。
+- **根据当前位置自动设置时区**与系统定位服务独立读取。自动时区开启扣 6 分并至少显示黄灯，关闭需有明确读数。读取失败、空值和冲突不记作关闭。macOS 使用 Python 标准库 `ctypes` 调用 CoreLocation 的系统开关接口，Windows 读取服务与授权配置。当前时区和自动校时不能替代这项检查。
+- **分享摘要**仅从有效的最终报告生成。包含受控的分类、规则 ID、汇总计数、严重度、覆盖率和两栏结论，排除地址、坐标、路径、窗口及扫描编号、原始说明、逐条历史。报告保存在进程内，上限 16 份。创建满 30 分钟、配置切换、已检测的唤醒或服务重启后需重新检查。提交结果不明时可重试原提交，不会再次采样。
+
+## 联网范围
+
+确认网络模式后，网页会启动体检。记住选择时打开页面即开始。默认后端会向 Cloudflare、GeoIP、DNS、Mullvad、IPLeak、STUN、NTP 和 Stripe、hCaptcha、Google、Apple、Datadog、Intercom 等组件发起检查。取得出口地址后可能追加归属、信誉、WHOIS、RDAP、反向 DNS 与 DNSBL 查询。网页会使用 GeoJS、ipify 和可用时的 Google / Cloudflare STUN。外部服务可以观察请求来源。
+
+默认全面体检和后台心跳不主动请求 Claude 或 Anthropic 域名。勾选主动连测会增加目标服务、其他第三方组件及国内 IP 回显站请求。请求范围和已调度组件数见页面，调度成功不代表对端可达。后台心跳独立请求 Cloudflare，失败时可切换到 1.1.1.1 或重试。
+
+网页列出本次各探测任务的完成、部分完成、失败、超时或跳过状态。部分任务有多次尝试，列表不包含请求正文。这里统计应用自身的探测，不代表其他应用的全部流量。
+
+## 旧版发布与观测记录
+
 
 3.5.4 将四类明确历史视图与当前扫描分开：后台服务日志、main.log 拒绝分类、旧七类日志计数及历史启动代理决策保留 WARN/FAIL 与计数、读取限制，但不扣当前扫描分；明确历史地区拒绝或封禁不会改成 PASS。普通权限拒绝、原因未明的 403 和登出不能单独确定账号根因，也不能排除 IP 策略或网络因素。Safari 正常站点、ITP、历史域名元数据为 INFO，保留计数；存在或零计数均不证明账号关联、地区风险或网络安全，不删除日志、Cookie、ITP 或历史数据。
 
@@ -48,9 +66,9 @@ python3 server.py --open      # CLI 并打开真实浏览器
 
 菜单栏模式可关闭网页后继续守护。再次启动会打开已有实例的监测台。端口占用时尝试 8766–8799，再请求内核分配；实际 URL 以终端或运行状态为准。使用「退出 Region Guard」正常关闭；CLI 使用 Ctrl+C。
 
-菜单栏显示正常、复核、异常、暂停四种状态；网页与菜单栏同步目标、通知和保护偏好。macOS 保护需要“后台持续监控”和“异常时自动强制退出 Claude”同时开启。可选本地检测周期为 50/100/250/500ms，默认 100ms；公网出口复核仍为 15/30/60 秒，默认 30 秒。原生路由和文件变化事件可提前触发复核；文件读取由独立线程处理。唤醒时先进入严格保护，再进行公网补测。
+菜单栏显示后台守护状态。网页的单次环境体检有独立的时间和结论。两端的“本次运行后台监控”只控制本次启停。“下次启动菜单栏时自动监控”单独保存。清空心跳记录需写盘成功，随后重新读取当前记录，保留偏好和独立的守护事件。
 
-网络守护开启后，启动、唤醒、重要 TUN 路由变化或公网结果过期时，网络未确认安全仍可能强制退出 Claude。文件守护只因明确中国大陆字段触发，缺失、未知、核验中或陈旧均仅提示待观察。暂停监控或关闭自动退出开关后，不再终止进程。关闭通知开关只静音，不会关闭保护；软件不会自动重新启动 Claude。
+macOS 未指定策略时默认仅告警，不强退。开启本地守护与选择策略是两个独立操作。需要核对实际生效策略时，以运行中的后台状态为准。既有强退选项可能造成未保存内容丢失，应用不会自动重开。调整通知开关只影响通知。
 
 升级应用时先正常退出旧 RegionGuard，再打开新应用；运行中的旧实例不会因替换磁盘文件自动热升级。
 
@@ -72,15 +90,25 @@ REGIONGUARD_BUILD_ARCH=universal2 ./build-macos-app.sh
 
 构建依次运行全部 Python/Node 单测、语法检查、隔离的真实 AppKit 冒烟测试，以及仅终止自有测试子进程的快速保护冒烟测试，再打包、Ad-hoc 签名、严格验签和生成镜像。无图形会话的 CI 可显式设置 `REGIONGUARD_SKIP_UI_SMOKE=1`，此时不能声称已完成 UI/实际信号验收。默认构建当前架构；Ad-hoc 签名不等同于 Apple Developer 公证。
 
+两个平台在构建时嵌入 build-info.json。成功生成的 DMG 和 EXE 旁有 .build.json 和 .sha256 文件。构建记录包含版本、构建号、提交、工作区状态、平台、架构和时间。使用 python3 build_info.py verify macos dist 检查干净源码和本地镜像是否匹配，Windows 的目标名为 windows。此步骤不验证签名，工作区有未提交改动时不能当作干净发布。
+
+## 本机数据管理（源码版）
+
+打开「管理 Claude 本机数据」后才生成预览。日常体检与后台监控不启动清理。浏览器、CLI 和钥匙串的顶层勾选决定检查范围，涉及个人资料、登录状态、偏好和启动项的操作需要按类别授权，并在执行前确认最终清单。常规清理仅包含识别出的缓存。个人技能、项目记忆、未知文件和无法安全分离的目录会保留。
+
+确认有效期为 5 分钟。调整范围、刷新、取消后需要重新核对清单。只有另行勾选时才会请求关联应用正常退出，请先保存工作。清理功能不会强制结束应用或系统服务。进程占用或无法核实时跳过相应写入。已执行的变更可能无法恢复，停止后续操作不会撤销之前的操作。
+
+清理后按复检结果显示完成、保留、失败、跳过和未核实的范围。服务重启或无法确认执行结果时请先预览复核，不要直接重试。以下日常检测的只读说明不包含用户主动确认的本机数据管理操作。
+
 ## 检测、进程保护与隐私边界
 
 - 常规体检和网络读取保持只读；不删除用户文件/缓存，不写系统 plist、注册表、hosts 或防火墙规则，不解包或修改 Claude 客户端。HTTPS 解密已退役，不提供启用或证书操作入口，也不自动卸载历史证书信任。
 - macOS 进程保护是用户明确授权的例外：只对路径、Bundle ID、UID、PID 和启动时间确认的 Claude Desktop 主程序/Helper 发送单 PID `SIGKILL`，不使用宽泛的进程名批量终止，不提权、不改权限。Helper 包含两处标准 Claude.app 根目录内精确的 `Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler`；其他浏览器同名进程、其他应用、外部 Claude Code CLI、全局 node/ssh 不属于范围。
 - 只读配置解析仅保留白名单状态，不输出密码、Token、Cookie、节点或账号标识原文；数据库审计仅查询域名元数据。多源文件守护只输出固定来源/字段类型、状态、分类码计数和数值证据；Cookie、安装标识、MCP 与队列来源仅观察文件元数据。当前版本不解密 HTTPS，不检查上传正文；只读连接来源与服务响应分类不能证明全部流量已覆盖。
-- SQLite 复制数据库及 WAL/SHM 到自己的临时目录，再以只读模式查询；源数据库不写入。权限拒绝、数据库变化或扫描受限不算通过。
+- 日常只读体检将 SQLite 数据库及 WAL/SHM 复制到自己的临时目录，再以只读模式查询；源数据库不写入。权限拒绝、数据库变化或扫描受限不算通过。
 - Safari 只扫描固定沙箱子路径和 Default/Custom Profiles；不会盲目枚举 Containers、Group Containers 或废纸篓。TCC 拒绝明确显示未读取，用户可自行授予完全磁盘访问权限或在 Safari 内核对。
 - 常规系统优化仅以报告/可审阅说明呈现；本轮另行授权的时区与交流电源维护已完成并核验，不由守护自动修改。方案中的自动写入 LaunchAgent 与核心只读约束冲突，因此菜单栏只显示自启状态，并提供系统「登录项与扩展」的手动配置说明。
-- 持久写入仅包含 RegionGuard 自己的运行状态、偏好、最近 500 条 Pulse 和最近 100 条保护事件；`protection-events.jsonl` 记录状态和强退指令统计，不保存敏感原文。打包构建与临时快照只清理自身生成的文件。退出只移除自己的运行标记，不移除实例锁 inode。
+- 日常监测持久写入仅包含 RegionGuard 自己的运行状态、偏好、最近 500 条 Pulse 和最近 100 条保护事件；`protection-events.jsonl` 记录状态和强退指令统计，不保存敏感原文。打包构建与临时快照只清理自身生成的文件。退出只移除自己的运行标记，不移除实例锁 inode。
 
 macOS 运行数据位于 `~/Library/Application Support/RegionGuard/`（目录 0700，文件 0600），始终位于 `.app`/镜像外。Windows 使用 `%LOCALAPPDATA%\RegionGuard`；其他平台使用 `~/.local/share/region-guard`。无法创建时回退私有临时目录。
 
@@ -102,36 +130,38 @@ macOS 运行数据位于 `~/Library/Application Support/RegionGuard/`（目录 0
 
 仅监听 loopback；Host 必须为本地地址且端口匹配。Origin 如存在须与请求同源，跨站 Fetch 被拒绝；所有 POST 必须携带 `X-Region-Guard: 1`。同一目标的并发扫描合并为一次执行。
 
-- `GET /api/scan?target=US`、`GET /api/pulse?target=US`
+- `GET /api/privacy/status` 只读返回系统开关及桌面端静态授权记录的分类，不发起扫描或定位请求。
+- GET /api/scan 使用与偏好一致的目标，需提供 X-Scan-Schema 和 X-Scan-Rules。网页附带 X-Scan-Window 和 X-Scan-Revision。仅返回待合成的本机结果。
+- POST /api/scan/evaluate 合并网页观测。POST /api/scan/export 只接受当前报告的身份和版本字段。两者沿用本地请求校验。冲突、过期和版本不兼容均需重新扫描。GET /api/pulse 仍为独立心跳。
 - `GET /api/monitor/status`、`POST /api/monitor/start`、`POST /api/monitor/stop`
-- `GET /api/history`、`POST /api/history/clear`（仅清空自身 Pulse 历史）
-- `GET/POST /api/prefs`：`target`、`interval_sec`、`auto_start_monitor`、`notify_enabled`、`protection_enabled`、`local_interval_ms`；返回只读 `run_mode`。
+- 数据管理使用 `POST /api/cleanup/preview`、`execute`、`status` 和 `cancel` 四个同前缀接口。旧页面需要刷新。确认与结果仅在本次服务进程内短时保留。
+- `GET /api/history`、`POST /api/history/clear`（提交读取时返回的 `history_cursor`，仅清空确认范围内的心跳记录，保留后续新增记录）
+- GET/POST /api/prefs 包含目标、网络模式、监控周期、下次自动监控、通知、守护开关和策略。运行入口、扫描修订号、请求计划为只读字段，不写入偏好文件。
 - `GET /api/monitor/status` 的 `traffic` 返回后台连接观察状态、实际周期、新鲜阈值、两组当前证据及本次监控历史累计；`all_traffic_covered` 固定为 false。`action_reason_codes` 的绕行码只表示已观察待处理事件，独立于当前样本，不能冒充当下新鲜证明。暂停保留历史，下次启动重置。
 - `GET /api/monitor/status` 的 `protection` 返回本地保护状态、采样耗时、失败原因和强退指令累计。统计中的成功次数表示已成功发出强退信号，不保证该进程在信号返回瞬间已完全消失。
 - `protection.telemetry` 返回文件观察汇总、固定八组 `sources`、锁存的 `risk_source_ids`、`field_types`、原因码、观察年龄/耗时、检查次数和事件序号；`telemetry_backend_available` 表示观察后端是否可用。每组分列 `mode`、变化次数、文件数/总大小、`limited` 和可选固定 `diagnostics`，不包含路径或原值。旧后台缺少来源状态时显示尚未验证。
 - `GET /api/telemetry/status` 只读返回退役状态；历史或兼容计数不作为当前流量证据。原 `start`、`trust`、`launch` 产品接口拒绝启用；保留 `stop` 仅供清理，页面没有操作按钮。
 - 扫描项 `service_response_diagnostics`、`claude_traffic_coverage`、`client_version_review` 分别显示服务响应分类、只读连接来源与版本复核提示。TUN / Global 和已观察连接不能证明所有组件必无直连。
 
-默认目标 US、公网复核 30 秒、本地检测 100ms；菜单栏自动开始监控和通知均开启。macOS 默认 `protection_enabled=true`（升级时缺少该偏好也使用此默认值），只有监控运行时才执行保护；其他平台不启用自动终止。通知采用边缘触发与 300 秒同异常抑制，静音和通知失败不阻塞保护动作。正文使用独立 argv 传递给 osascript，失败时尝试原生通知；实际展示受系统通知权限/专注模式控制。
+首次启动默认目标 US，公网复核 30 秒，本地检测 100ms。菜单栏默认自动监控并启用通知。macOS 默认开启本地守护，策略为仅告警。已有偏好文件缺失或无效的自动监控、通知、守护字段均按关闭处理。只有监控运行时才执行保护，其他平台不启用自动终止。通知采用边缘触发与 300 秒同异常抑制，静音和通知失败不阻塞保护动作。正文使用独立 argv 传递给 osascript，失败时尝试原生通知；实际展示受系统通知权限/专注模式控制。
+
+偏好或心跳历史损坏时，页面提示加载情况。第一次重新写入前会在原目录保留 `.recovery-*.bak` 原始副本。清空心跳记录不会删除恢复副本，副本可能含历史地址等个人信息，请勿分享。读取失败时阻止覆盖。未知偏好字段只保留在磁盘。
 
 ## 测试与验收
 
+Python 使用 tests/run_unit_tests.py 自动发现 test_*.py。Node 按 test_*.cjs 遍历，涉及 Python 的页面夹具可通过 REGIONGUARD_TEST_PYTHON 指定解释器。macOS 构建使用 Python 3.12 或更新版本创建 .venv-filter。下方原生冒烟命令要求已有对应构建环境和产物，独立于离线测试。
+
 ```bash
 python3 tests/run_unit_tests.py
-node tests/test_fingerprint_checks.cjs
-node tests/test_locale_checks.cjs
-node tests/test_monitor_alerts.cjs
-node tests/test_preferences.cjs
-node tests/test_guard_ui.cjs
-node tests/test_diagnostic_rows.cjs
-node tests/test_telemetry_filter.cjs
-node tests/test_history_scoring.cjs
-python3 -m py_compile server.py mac_platform.py win_platform.py tray_app.py audit_common.py protection.py mac_guard.py
+for test_file in tests/test_*.cjs; do node "$test_file" || exit 1; done
+python3 -m py_compile server.py privacy_evidence.py probe_results.py scan_report.py cleanup_policy.py claude_cleaner.py build_info.py mac_platform.py win_platform.py tray_app.py audit_common.py protection.py mac_guard.py
 node --check static/app.js
-.venv-macos/bin/python tests/smoke_macos_ui.py
-.venv-macos/bin/python tests/smoke_fast_protection.py
-.venv-macos/bin/python tests/smoke_entrypoint.py
-.venv-macos/bin/python tests/smoke_packaged_macos.py --expected-version 3.5.4 --expected-build 16
+# 需要已安装 Chrome 或 Chromium，网络响应使用样本
+python3 tests/smoke_browser.py
+.venv-filter/bin/python tests/smoke_macos_ui.py
+.venv-filter/bin/python tests/smoke_fast_protection.py
+.venv-filter/bin/python tests/smoke_entrypoint.py
+.venv-filter/bin/python tests/smoke_packaged_macos.py --expected-version 3.6.0 --expected-build 17
 ```
 
 单测使用临时目录、模拟系统命令/信号与 loopback HTTP，不请求外网、不改系统。快速保护冒烟测试读取真实内核并对故障状态做逻辑注入，只向其自己创建的可丢弃子进程发送实际终止信号，不终止真实 Claude、不改变网络。结果写入 `build/fast-protection-smoke.json`。Shell/真实包冒烟使用自身隔离状态目录，不改动用户正在运行的旧实例或偏好；会运行所构建的应用和真实浏览器，不切断系统网络。历史和本轮验收范围见 [验收记录](docs/ACCEPTANCE.md)。
@@ -143,7 +173,10 @@ node --check static/app.js
 .\start.ps1 -Port 8899
 py -3 server.py --host 127.0.0.1 --port 8765 --open
 .\build-windows-exe.ps1
+python -B tests/smoke_packaged_windows.py
 ```
+
+Windows 验收需使用干净提交和与构建一致的 Python 环境。`tests/smoke_packaged_windows.py` 比对 EXE 内嵌信息、源码页面资源和开关读数，使用临时目录及随机本地端口，结束后检查监听已关闭。`.github/workflows/windows-verify.yml` 在 Windows 运行器执行定向测试及以上构建和验收。仅有脚本不能证明 Windows 已通过。
 
 `win_platform.py`、`RegionGuard.spec` 和 Windows 启动/打包脚本保留；本轮自动强退仅在 macOS 提供，Windows 保持只读监测。共享解析器、Sentry 状态和日志计数同步修复；Windows 托盘为可选后续能力（需要 pystray/Pillow），现有 CLI/EXE 不依赖 AppKit。
 

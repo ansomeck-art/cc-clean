@@ -65,7 +65,7 @@ function harness({ fastTimeouts = false, oldVersionUi = false, fakeClock = false
     telemetry: { state: 'safe', reason_codes: [], field_types: ['locale', 'timezone'],
       last_check_age_ms: 5, last_scan_ms: 1, backend: 'kqueue+stat', files_checked: 1, event_seq: 1,
       risk_source_ids: [], sources } };
-  const status = { running: true, target: 'US', interval_sec: 30, latest: null, items: [], protection: guard, traffic: trafficFixture() };
+  const status = { history_cursor:'snapshot', running: true, target: 'US', interval_sec: 30, latest: null, items: [], protection: guard, traffic: trafficFixture() };
   const calls = [];
   let handler = async (path, options) => {
     if (path === '/api/prefs') {
@@ -75,7 +75,7 @@ function harness({ fastTimeouts = false, oldVersionUi = false, fakeClock = false
     if (path === '/api/monitor/status') return ok(status);
     return { ok: false, status: 503 };
   };
-  const context = { document: { getElementById: element, querySelectorAll: () => [] },
+  const context = { confirm: () => true, document: { getElementById: element, querySelectorAll: () => [] },
     setInterval() {}, clearInterval() {}, AbortController,
     setTimeout: fastTimeouts ? (fn, ms) => setTimeout(fn, Math.min(ms, 5)) : setTimeout,
     clearTimeout,
@@ -84,7 +84,7 @@ function harness({ fastTimeouts = false, oldVersionUi = false, fakeClock = false
   let clockNow = Date.now();
   if (fakeClock) context.Date = class extends Date { static now() { return clockNow; } };
   vm.runInNewContext(source.replace(boot,
-    '  globalThis.handlers = { applyPreferences, renderProtection, applyMonitorStatus, refreshMonitorStatus, savePreferences, runFullScan, renderTelemetry, refreshTelemetry, renderTrafficObservation, expireTrafficObservation, renderClientVersion, refreshClientVersionStatus, reviewClientVersion, renderScanCategories: (report) => { lastReport = report; browserCategory = null; renderCategories(); } };'), context);
+    '  globalThis.handlers = { clearHistory, initNetworkModeGate, applyPreferences, renderProtection, applyMonitorStatus, refreshMonitorStatus, savePreferences, runFullScan, renderTelemetry, refreshTelemetry, renderTrafficObservation, expireTrafficObservation, renderClientVersion, refreshClientVersionStatus, reviewClientVersion, renderScanCategories: (report) => { lastReport = report; browserCategory = null; renderCategories(); } };'), context);
   return { element, prefs, guard, status, calls, handlers: context.handlers,
     advanceClock(ms) { clockNow += ms; },
     setHandler(value) { handler = value; } };
@@ -154,7 +154,66 @@ async function settle() { await new Promise((resolve) => setImmediate(resolve));
       protection: { ...h.guard, running: false, status: 'paused' } });
     later.resolve({ ok: false, status: 503 });
     await oldRequest;
-    assert.equal(h.element('protectionStatus').textContent, '自动终止已暂停');
+    assert.equal(h.element('protectionStatus').textContent, '本次后台监控已暂停');
+  }
+  // Pausing is distinct from a disabled guard, an unknown policy and alert-only.
+  {
+    const h = harness();
+    await settle();
+    for (const [policy, expected] of [['alert', '仅告警'], ['hard_leak','明确泄漏时强退'], [undefined,'生效策略待核实']]) {
+      h.handlers.applyMonitorStatus({...h.status, protection:{...h.guard, kill_policy:policy}});
+      assert.ok(h.element('protectionStatus').textContent.includes(expected));
+    }
+    h.handlers.applyPreferences({...h.prefs, auto_start_monitor:false});
+    assert.equal(h.element('autoStartMonitor').checked,false);
+    h.handlers.applyMonitorStatus({...h.status,items:[{timestamp:'old',target:'US'}]});
+    h.setHandler(async url => url.endsWith('/clear') ? {ok:false,status:500} :
+      ok({...h.status,items:[{timestamp:'old',target:'US'}]}));
+    await h.handlers.clearHistory();
+    assert.match(h.element('historyFeedback').textContent,/未确认清空成功.*1 条/);
+    let submitted;
+    h.setHandler(async (url,options) => {
+      if (url.endsWith('/clear')) {
+        submitted = JSON.parse(options.body);
+        return ok({ok:true});
+      }
+      return ok({...h.status,items:[]});
+    });
+    await h.handlers.clearHistory();
+    assert.deepEqual(submitted, {history_cursor:'snapshot'});
+    assert.match(h.element('historyFeedback').textContent,/已清空此前.*0 条/);
+  }
+  // Manual input owns the selection, even if a recommendation arrives mid-write.
+  {
+    const h = harness();
+    await settle();
+    const controls = ['local_tun','gateway'].map(value => ({
+      value, checked:false, addEventListener(_, fn){ this.change = fn; }
+    }));
+    const modal = h.element('networkModeModal');
+    modal.querySelectorAll = () => controls;
+    const button = h.element('nmConfirm');
+    button.addEventListener = (_, fn) => { button.submit = fn; };
+    const rec = deferred();
+    const write = deferred();
+    let selected;
+    h.setHandler(async (url,opts) => {
+      if (url.endsWith('/detect')) return rec.promise;
+      if (opts.method === 'POST') { selected = JSON.parse(opts.body).network_mode; return write.promise; }
+      return ok({...h.prefs,network_mode:'gateway'});
+    });
+    const done = h.handlers.initNetworkModeGate();
+    controls[1].change();
+    const submitting = button.submit();
+    rec.resolve(ok({recommended:'local_tun',verified:true}));
+    await settle();
+    assert.equal(controls[1].checked,true);
+    assert.equal(controls[1].disabled,true);
+    assert.equal(selected,'gateway');
+    write.resolve(ok({...h.prefs,network_mode:'gateway'}));
+    await submitting;
+    await done;
+    assert.equal(h.element('networkMode').value,'gateway');
   }
   // A worker failure is unavailability, not successful protection/interception.
   {

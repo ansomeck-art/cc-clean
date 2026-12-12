@@ -19,7 +19,7 @@
             <span id="platformBadge" class="badge info">平台识别中...</span>
           </div>
           <p id="appSubtitle" class="subtitle">本机直采 11 大 GeoIP / WHOIS / 全域名分流 / Fake-IP / UDP STUN / 系统指纹 / 浏览器 WebRTC &amp; 语音字体实测（只读体检 · 可选 Claude 进程保护 · 零敏感值输出）</p>
-          <p id="probeSourceNotice" class="section-sub">已默认启用「零触碰静默保护」：全面体检与后台 Pulse 均仅访问中立公共回显端点（<code class="mono">www.cloudflare.com</code> / <code class="mono">1.1.1.1</code> / GeoIP），<strong>0 次请求 <code class="mono">claude.ai</code> / <code class="mono">anthropic.com</code> 与国内回显站</strong>，杜绝暴露命令行 <code class="mono">curl</code> TLS 指纹。</p>
+          <p id="probeSourceNotice" class="section-sub">全面体检会访问外部网络测试和组件服务，对端可见请求来源。默认不主动请求 Claude 或 Anthropic 域名。</p>
         </div>
       </div>
       <div class="controls">
@@ -36,15 +36,22 @@
             <option value="DE">德国 (DE)</option>
           </select>
         </label>
-        <label class="notify-toggle" title="默认关闭以保护干净住宅 IP 不被 curl 指纹污染；仅在怀疑 Anthropic 源站被节点屏蔽时临时勾选测一次">
+        <label class="notify-toggle" title="默认关闭。勾选后，本次扫描将额外请求 Claude 和 Anthropic 域名。">
           <input type="checkbox" id="probeAnthropicToggle" /> 主动连测 Anthropic 域名
         </label>
         <button id="scanBtn" class="btn btn-primary">立即全面扫描</button>
         <button id="nmReopenBtn" class="btn btn-secondary" title="重新弹出网络模式选择">切换网络模式</button>
-        <button id="topCleanupBtn" class="btn btn-danger">一键清理 Claude 环境</button>
+        <button id="topCleanupBtn" class="btn btn-secondary" aria-controls="cleanupCard" aria-expanded="false">管理 Claude 本机数据</button>
         <button id="exportBtn" class="btn btn-secondary" disabled>导出脱敏 JSON</button>
       </div>
     </header>
+
+    <div id="storageNotice" class="storage-notice" role="status" hidden></div>
+    <details id="probeResults" class="probe-results" hidden>
+      <summary id="probeResultsTitle">本次联网记录</summary>
+      <p class="section-sub">按探测任务统计，含重试的任务可有多次请求。已完成仅表示取得结果，不代表目标应用收到了数据。</p>
+      <div id="probeRows"></div>
+    </details>
 
     <!-- Alert Banner (hidden by default) -->
     <div id="alertBanner" class="alert-banner hidden" role="alert"></div>
@@ -79,54 +86,70 @@
       </div>
     </div>
 
-    <!-- Pre-Flight Hard-Fact Gate (Backend + Browser Live Merge) -->
+    <div class="scan-verdicts">
     <section id="preflightGate" class="preflight-gate hidden" aria-live="polite">
+      <h2>本次环境体检</h2>
       <div class="preflight-head">
         <span id="preflightBadge" class="badge info">--</span>
-        <strong id="preflightTitle">启动前硬事实门禁评估中...</strong>
+        <strong id="preflightTitle">正在核验…</strong>
       </div>
       <div id="preflightReasons" class="preflight-reasons"></div>
       <p id="preflightNote" class="preflight-note"></p>
+      <button type="button" class="btn btn-secondary" id="retryScanSubmit" hidden>重试原提交</button>
     </section>
+    <section class="preflight-gate privacy-card" aria-live="polite">
+      <h2>目标应用隐私核验</h2>
+      <div id="privacyEvidence">等待本次检查</div>
+      <p id="privacySource" class="preflight-note"></p>
+    </section>
+    </div>
 
-    <!-- One-Click Claude Environment Cleaner (Collapsed by default; opens on top button click) -->
+    <!-- Previews are generated only from an explicit action in this panel. -->
     <section id="cleanupCard" class="card cleanup-card hidden" aria-labelledby="cleanupHeading">
       <div class="section-head compact">
         <div>
           <div class="monitor-head-title">
-            <h2 id="cleanupHeading">一键清理 Claude 本机环境（还原至首次安装状态）</h2>
-            <span id="cleanupBadge" class="badge info" role="status" aria-live="polite">正在预检...</span>
+            <h2 id="cleanupHeading">管理 Claude 本机数据</h2>
+            <span id="cleanupBadge" class="badge info" role="status">尚未预览</span>
           </div>
-          <p class="section-sub">仅在点击确认后执行。彻底清除本机 Claude 桌面端全部指纹、遥测、IndexedDB 私钥、Cookies、Sentry、fcache、日志、ShipIt/HTTP 缓存、ByHost 偏好、cfprefsd 内存缓存及钥匙串加密根密钥，并可外科手术式剔除 Safari / Chrome / Arc / Edge / Firefox 内的关联风控域名残留；保留 <code class="mono">Claude.app</code> 本体与其他网站密码、书签及登录态。</p>
+          <p class="section-sub">先预览，再核对本次清单。个人创作、项目记忆和未知文件会保留。清理范围以本次确认的清单为准。</p>
         </div>
         <div class="cleanup-actions">
-          <button id="cleanupRefreshBtn" class="btn btn-secondary">刷新清理清单</button>
-          <button id="cleanupTriggerBtn" class="btn btn-danger" disabled>一键清理环境</button>
+          <button id="cleanupRefreshBtn" class="btn btn-secondary">生成清单</button>
           <button id="cleanupCloseBtn" class="btn btn-ghost">收起</button>
         </div>
       </div>
 
-      <div class="cleanup-options">
-        <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeBrowsers" checked /> 同时定向清理浏览器关联站点残留（Safari / Chrome / Arc / Edge / Firefox 内的 <code class="mono">claude / anthropic / stripe / hcaptcha</code>，保留其他网站密码与登录）</label>
-        <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeCli" checked /> 同时清理 Claude Code CLI 与浏览器扩展桥接清单（<code class="mono">~/.claude*</code> / <code class="mono">NativeMessagingHosts</code>）</label>
-        <label id="cleanupKeychainWrap" class="notify-toggle"><input type="checkbox" id="cleanupIncludeKeychain" checked /> 同时删除钥匙串 Claude 加密根密钥（<code class="mono">Claude Safe Storage</code> 等，不读取明文）</label>
+      <fieldset class="cleanup-options">
+        <legend>一并预览以下范围，勾选仅用于检查</legend>
+        <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeBrowsers" checked /> 浏览器网站数据</label>
+        <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeCli" checked /> Claude Code 与扩展配置</label>
+        <label id="cleanupKeychainWrap" class="notify-toggle"><input type="checkbox" id="cleanupIncludeKeychain" checked /> macOS 钥匙串项目</label>
+      </fieldset>
+      <div id="cleanupResultBox" class="cleanup-result hidden" role="status"></div>
+      <div id="cleanupProgress" class="cleanup-actions hidden">
+        <button id="cleanupStatusBtn" class="btn btn-secondary">查询本次结果</button>
+        <button id="cleanupStopBtn" class="btn btn-ghost">停止后续操作</button>
       </div>
+      <div id="cleanupPreviewList" class="cleanup-groups"></div>
+      <div id="cleanupBoundaries" class="cleanup-boundaries hidden"></div>
 
-      <div id="cleanupConfirmBar" class="cleanup-confirm-bar hidden" role="alertdialog" aria-live="assertive">
-        <div id="cleanupConfirmText" class="cleanup-confirm-text">确认彻底清除以上 Claude 本地数据并还原至首次安装状态？此操作不可撤销。</div>
+      <fieldset id="cleanupPermissions" class="cleanup-options hidden">
+        <legend>逐项授权，未选的类别保留</legend>
+        <div id="cleanupCategories"></div>
+        <div id="cleanupProcesses"></div>
+        <label id="cleanupQuitWrap" class="notify-toggle hidden">
+          <input id="cleanupAllowQuit" type="checkbox" autocomplete="off" /> 允许请求上述应用正常退出。请先保存工作，当前浏览器也可能关闭。
+        </label>
+      </fieldset>
+      <button id="cleanupTriggerBtn" class="btn btn-secondary" disabled>核对本次清单</button>
+      <div id="cleanupConfirmBar" class="cleanup-confirm-bar hidden" role="alertdialog" aria-labelledby="cleanupConfirmText">
+        <div id="cleanupConfirmText" class="cleanup-confirm-text"></div>
         <div class="cleanup-confirm-actions">
-          <button id="cleanupConfirmBtn" class="btn btn-danger">确认彻底清理并还原</button>
           <button id="cleanupCancelBtn" class="btn btn-ghost">取消</button>
+          <button id="cleanupConfirmBtn" class="btn btn-danger" disabled>确认清理所选项</button>
         </div>
       </div>
-
-      <div id="cleanupResultBox" class="cleanup-result hidden" role="status" aria-live="polite"></div>
-
-      <div id="cleanupPreviewList" class="cleanup-groups">
-        <div class="empty-cell">正在快速盘点本机 Claude 残留文件...</div>
-      </div>
-
-      <div id="cleanupBoundaries" class="cleanup-boundaries hidden"></div>
     </section>
 
     <!-- Top Summary Cards -->
@@ -156,7 +179,7 @@
           <div class="pill fail"><span id="cntFail">0</span><small>高危 FAIL</small></div>
           <div class="pill info"><span id="cntInfo">0</span><small>提示 INFO</small></div>
         </div>
-        <div id="redlinePill" class="redline-banner pass">致命红线: 0 项</div>
+        <div id="redlinePill" class="redline-banner">待核实</div>
       </div>
 
       <div class="card egress-card">
@@ -222,9 +245,11 @@
             <option value="60">公网每 60 秒</option>
           </select>
           <button id="monitorToggleBtn" class="btn btn-accent">开启后台持续监控</button>
+          <label class="notify-toggle"><input type="checkbox" id="autoStartMonitor" /> 下次启动菜单栏时自动监控</label>
           <label class="notify-toggle"><input type="checkbox" id="notifyEnabled" checked /> 系统弹窗通知</label>
           <span id="prefsStatus" class="prefs-status" role="status" aria-live="polite"></span>
-          <button id="clearHistoryBtn" class="btn btn-ghost">清空记录</button>
+          <button id="clearHistoryBtn" class="btn btn-ghost">清空心跳记录</button>
+          <span id="historyFeedback" role="status" class="section-sub"></span>
         </div>
       </div>
 
@@ -353,7 +378,7 @@
         <div class="section-head compact">
           <div>
             <h2>RegionGuard 主动网络探测</h2>
-            <p class="section-sub">由本工具在全面体检时请求 Anthropic、Cloudflare、Stripe、hCaptcha 等公开检测地址，不带 Claude 账号凭据、不启动 Claude。这些是本工具的探测结果；Claude 当前实际连接请看“后台连接观察”。请求失败、HTTP 无 trace 与已证实出口差异分别显示。</p>
+            <p class="section-sub">全面体检会请求 Cloudflare、Stripe、hCaptcha 等公开检测地址。仅在勾选主动连测时额外请求 Anthropic 域名，不带 Claude 账号凭据、不启动 Claude。这些是本工具的探测结果；Claude 当前实际连接请看“后台连接观察”。请求失败、HTTP 无 trace 与已证实出口差异分别显示。</p>
           </div>
         </div>
         <div class="table-scroll">
@@ -441,7 +466,7 @@
     </section>
     <section id="autostart-guide" class="card" aria-labelledby="autostart-title">
       <h2 id="autostart-title">登录启动设置</h2>
-      <p class="section-sub">菜单栏仅检查自启状态。需要登录时启动，可自行在「系统设置 → 通用 → 登录项与扩展」中添加 RegionGuard.app。程序不会写入或移除 LaunchAgent，也不会更改系统设置。</p>
+      <p class="section-sub">菜单栏仅检查自启状态。需要登录时启动，可自行在「系统设置 → 通用 → 登录项与扩展」中添加 RegionGuard.app。日常监测与菜单栏不会写入或移除 RegionGuard 自身的 LaunchAgent。管理 Claude 本机数据时，处理 Claude 启动项需要单独授权。</p>
     </section>
   </div>
 

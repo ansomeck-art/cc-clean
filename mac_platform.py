@@ -51,6 +51,7 @@ import plistlib
 import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 from urllib.parse import quote
@@ -368,6 +369,80 @@ def mac_audit_proxy(run_cmd_fn, home=None):
     return dict(title="代理客户端配置（脱敏）", checks=checks)
 
 
+def _core_location_enabled():
+    """Read only the public system switch. No manager, prompt or position request."""
+    import ctypes as c
+    objc = c.CDLL("/usr/lib/libobjc.A.dylib")
+    framework = c.CDLL("/System/Library/Frameworks/CoreLocation.framework/CoreLocation")
+    lookup = c.CFUNCTYPE(c.c_void_p, c.c_char_p)
+    cls = lookup(("objc_getClass", objc))(b"CLLocationManager")
+    sel = lookup(("sel_registerName", objc))(b"locationServicesEnabled")
+    has_method = c.CFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p)(("class_getClassMethod", objc))
+    if not framework or not cls or not sel or not has_method(cls, sel):
+        raise RuntimeError("CoreLocation class method unavailable")
+    query = c.CFUNCTYPE(c.c_bool, c.c_void_p, c.c_void_p)(("objc_msgSend", objc))
+    return query(cls, sel)
+
+
+def _read_system_location(read):
+    try:
+        state = read()
+        if type(state) is bool:
+            return ("on" if state else "off"), ""
+        return "unknown", "invalid"
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return "unknown", "timeout"
+    except Exception:
+        return "unknown", "unavailable"
+
+
+def _read_privacy_switch(run_cmd_fn, args, states):
+    try:
+        rc, output, _ = run_cmd_fn(args, timeout=3)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return "unknown", "timeout"
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return "unknown", "unavailable"
+    if type(rc) is not int or rc != 0:
+        return "unknown", "timeout" if rc == 124 else "unavailable"
+    if not isinstance(output, str) or not output.strip():
+        return "unknown", "empty"
+    state = states.get(output.strip().lower())
+    return (state, "") if state else ("unknown", "invalid")
+
+
+def _mac_privacy_checks(run_cmd_fn, read_location=None):
+    checks = []
+    for cid, title, source, args, states, severity in (
+        ("auto_timezone", "自动设置时区", "mac_timezone_active",
+         ["/usr/bin/defaults", "read", "/Library/Preferences/com.apple.timezone.auto", "Active"],
+         {"1": "on", "true": "on", "yes": "on", "0": "off", "false": "off", "no": "off"}, "high"),
+        ("location_services", "系统定位服务", "core_location",
+         None, None, "low"),
+    ):
+        if cid == "location_services":
+            state, reason = _read_system_location(read_location or _core_location_enabled)
+        else:
+            state, reason = _read_privacy_switch(run_cmd_fn, args, states)
+        if state == "unknown":
+            why = {"timeout": "读取超时", "unavailable": "无法读取开关或接口不可用",
+                   "empty": "未返回开关值", "invalid": "开关值异常或冲突"}[reason]
+            item = check(cid, title, "UNVERIFIED", "未核实", why + "，请在系统设置中核对。")
+        else:
+            enabled = state == "on"
+            observed = title + ("已开启" if enabled else "已关闭")
+            if cid == "auto_timezone":
+                detail = ("未满足关闭要求。系统可能根据位置更新时区。" if enabled else
+                          "本次已确认自动设置时区关闭。自动校时和系统定位单独判断。")
+            else:
+                detail = "只读取系统定位总开关，不能据此判断具体应用的授权、位置读取或传输。"
+            item = check(cid, title, "WARN" if enabled else "PASS", observed, detail,
+                         severity if enabled else "low")
+        item.update(switch_state=state, source=source, reason_code=reason)
+        checks.append(item)
+    return checks
+
+
 def mac_audit_system(target_cfg, run_cmd_fn, home=None):
     home = _home(home)
     checks = []
@@ -400,15 +475,13 @@ def mac_audit_system(target_cfg, run_cmd_fn, home=None):
     except OSError:
         stale = False
     checks.append(check("timezone_reboot", "时区缓存刷新", "WARN" if stale else ("PASS" if match else "INFO"), "时区修改晚于本次启动" if stale else ("未发现启动后变更" if match else "未知"), "常驻客户端可能缓存旧时区；仅报告状态。"))
-    for cid, title, args, pattern in (
-        ("auto_timezone", "自动时区", ["/usr/bin/defaults", "read", "/Library/Preferences/com.apple.timezone.auto", "Active"], r"^(1|true|YES)$"),
-        ("input_method", "当前输入法", ["/usr/bin/defaults", "read", "com.apple.HIToolbox", "AppleSelectedInputSources"], r"SCIM|Pinyin|Sogou|Rime"),
-        ("location_services", "定位服务状态", ["/usr/bin/defaults", "read", "/var/db/locationd/Library/Preferences/ByHost/com.apple.locationd", "LocationServicesEnabled"], r"^1$"),
-    ):
-        rc, text, _ = run_cmd_fn(args, timeout=3)
-        found = bool(re.search(pattern, text.strip(), re.I))
-        checks.append(check(cid, title, "INFO" if rc or cid == "input_method" else ("WARN" if found else "PASS"), "未知/受权限限制" if rc else ("已启用/含相关特征" if found else "未发现相关特征"),
-                            "输入法为本地偏好，不能据此认定 IP 或定位泄漏。" if cid == "input_method" else "仅报告状态，请在系统设置内自行核对。"))
+    checks.extend(_mac_privacy_checks(run_cmd_fn))
+    rc, text, _ = run_cmd_fn(["/usr/bin/defaults", "read", "com.apple.HIToolbox",
+                              "AppleSelectedInputSources"], timeout=3)
+    found = bool(re.search(r"SCIM|Pinyin|Sogou|Rime", text.strip(), re.I))
+    checks.append(check("input_method", "当前输入法", "INFO",
+                        "未知/受权限限制" if rc else ("已启用/含相关特征" if found else "未发现相关特征"),
+                        "输入法为本地偏好，不能据此认定 IP 或定位泄漏。"))
     host_bad, host_known = 0, 0
     for key in ("ComputerName", "LocalHostName", "HostName"):
         rc, value, _ = run_cmd_fn(["/usr/sbin/scutil", "--get", key], timeout=3)
@@ -990,31 +1063,27 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     if tainted_history and binding_anchors:
         bind_chk = check(
             "claude_tainted_device_binding",
-            "跨账号硬设备绑定与封禁连坐风险",
+            "历史响应与当前硬设备绑定记录",
             "FAIL",
-            f"存在历史封禁/OAuth 403 污点，且残留 {len(binding_anchors)} 项硬设备绑定：{'、'.join(binding_anchors)}",
-            "历史日志已检出封禁/地区拒绝或 OAuth /authorize 403(len=123) 特征，同时本机保留跨账号硬设备绑定锚点"
-            "（IndexedDB ECDSA 非导出私钥、ant-did、anthropic-device-id/__ssid 等）。仅退出重登或卸载应用无法清除，直接登录新号极易触发服务端关联连坐封禁。",
+            f"存在历史拒绝响应特征，当前有 {len(binding_anchors)} 项硬设备绑定：{'、'.join(binding_anchors)}",
+            "历史来源为本地日志，事件时间未核实。当前扫描另发现硬设备绑定相关记录"
+            "（IndexedDB ECDSA 非导出私钥、ant-did、anthropic-device-id/__ssid 等）。历史响应特征不能证明当前账号状态，本地记录也不能证明服务端已关联不同账号。",
             severity="critical",
         )
-        bind_chk["fix_advice"] = (
-            "切勿直接登录新号！先彻底退出 Claude，归档清理 ~/Library/Application Support/Claude/{IndexedDB,Local Storage,"
-            "Cookies,Network/Cookies,ant-did,ant-device-*,fcache,sentry,config.json} 与 ~/Library/Logs/Claude，"
-            "同步更换干净静态住宅出口 IP 后再启用新号。"
-        )
+        bind_chk["fix_advice"] = "分别核对历史记录时间和当前本地数据。此项不判断服务端处理方式。"
     elif binding_anchors:
         bind_chk = check(
             "claude_tainted_device_binding",
-            "跨账号硬设备绑定与封禁连坐风险",
+            "历史响应与当前硬设备绑定记录",
             "INFO",
-            f"未检出封禁污点；单账号正常设备绑定 {len(binding_anchors)} 项：{'、'.join(binding_anchors)}",
-            "存在单账号正常的跨会话设备绑定文件（仅统计存在性与固定键名，不读取任何私钥/UUID/Cookie 值）。单账号正常使用无需清理；仅换号或遇封禁前需整体重置。",
+            f"未命中受检历史特征，当前本地记录 {len(binding_anchors)} 项：{'、'.join(binding_anchors)}",
+            "存在单账号正常的跨会话设备绑定文件（仅统计存在性与固定键名，不读取任何私钥/UUID/Cookie 值）。无法凭本地文件数量判断使用账号或服务端关联。",
             severity="low",
         )
     else:
         bind_chk = check(
             "claude_tainted_device_binding",
-            "跨账号硬设备绑定与封禁连坐风险",
+            "历史响应与当前硬设备绑定记录",
             "PASS",
             "未发现跨账号硬设备绑定残留" + ("（部分目录扫描受限）" if bindings["limited"] else ""),
             "IndexedDB ECDSA 密钥、ant-did、追踪 Cookie 与设备注册表均未发现残留。",

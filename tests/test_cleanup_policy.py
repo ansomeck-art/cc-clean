@@ -1,0 +1,322 @@
+"""Offline, disposable fixtures for the v4 maintenance contract."""
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import claude_cleaner as cleaner
+from cleanup_policy import Confirmations, PreviewConflict, outcome
+
+
+class CleanupSafety(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="rg-scope-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "home"
+        self.home.mkdir()
+        self.files = self.home / "Library/Caches/Claude"
+        self.cache = self.files / "Cache.db"
+        self.options = dict(include_cli=False, include_keychain=False, include_browsers=False,
+                            authorized=[], allow_quit=False, platform_name="darwin",
+                            home=self.home, tmpdir=Path(tmp.name) / "tmp",
+                            run_cmd_fn=lambda *args: (0, "1 0 /sbin/launchd", ""))
+        local = patch.object(cleaner, "confirmations", Confirmations())
+        local.start()
+        self.addCleanup(local.stop)
+
+    def touch(self, path):
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"fixture")
+        return path
+
+    def preview(self):
+        return cleaner.preview_cleanup(**self.options)
+
+    def execute(self, preview):
+        return cleaner.execute_cleanup(preview["confirm_token"], **self.options)
+
+    def test_missing_options_wrong_types_and_legacy_confirmation(self):
+        self.touch(self.cache)
+        for key in ("include_cli", "include_browsers", "include_keychain", "allow_quit", "authorized"):
+            params = self.options.copy()
+            del params[key]
+            with self.assertRaises(ValueError):
+                cleaner.preview_cleanup(**params)
+            with self.assertRaises(ValueError):
+                cleaner.execute_cleanup("invalid", **params)
+            for value in (1, "false", None):
+                with self.assertRaises(ValueError):
+                    cleaner.preview_cleanup(**dict(params, **{key: value}))
+        with self.assertRaises(PreviewConflict):
+            cleaner.execute_cleanup("RESET_CLAUDE_ENV", **self.options)
+        self.assertTrue(self.cache.exists())
+
+    def test_full_preview_is_not_authorization(self):
+        self.options.update(include_cli=True, include_keychain=True, include_browsers=True)
+        self.touch(self.cache)
+        paths = [self.touch(self.home / name) for name in (
+            ".claude/skills/a.md", ".claude/agents/a.md", ".claude/commands/c.md", ".claude/CLAUDE.md",
+            ".claude/projects/example/memory/project.md", ".claude/projects/example/chat.jsonl",
+            ".claude/settings.json", ".claude.json", ".claude.json.backup2", ".claude/unknown",
+            "Library/LaunchAgents/com.anthropic.claudefordesktop.plist",
+            "Library/Caches/Claude/personal.md", "Library/Application Support/Claude/user-file")]
+        prev = self.preview()
+        self.assertEqual(prev["selected_count"], 1)
+        self.assertEqual(prev["retained_count"], len(paths))
+        self.assertNotIn("example", str(prev))
+        result = self.execute(prev)
+        self.assertEqual(result["status"], "DONE_RETAINED")
+        self.assertTrue(all(p.read_bytes() == b"fixture" for p in paths))
+        self.options["authorized"] = ["history"]
+        prev = self.preview()
+        self.assertEqual(prev["selected_count"], 1)
+        self.options["authorized"] = []
+        with self.assertRaises(PreviewConflict):
+            self.execute(prev)
+        self.assertTrue(all(p.exists() for p in paths))
+
+    def test_scope_changes_cancel_expiry_and_replay(self):
+        self.touch(self.cache)
+        prev = self.preview()
+        self.touch(self.files / "personal.txt")
+        self.assertEqual(self.execute(prev)["status"], "RECONFIRM")
+        prev = self.preview()
+        self.cache.write_bytes(b"changed")
+        self.assertEqual(self.execute(prev)["status"], "RECONFIRM")
+        prev = self.preview()
+        cleaner.cleanup_status(prev["confirm_token"], cancel=True)
+        with self.assertRaises(PreviewConflict):
+            self.execute(prev)
+        with patch("cleanup_policy.time.monotonic", return_value=10):
+            prev = self.preview()
+        with patch("cleanup_policy.time.monotonic", return_value=310):
+            with self.assertRaises(PreviewConflict):
+                self.execute(prev)
+        self.assertTrue(self.cache.exists())
+        prev = self.preview()
+        with patch.object(cleaner, "_apply", wraps=cleaner._apply) as action:
+            result = self.execute(prev)
+            self.assertEqual(self.execute(prev), result)
+            self.assertEqual(cleaner.cleanup_status(prev["confirm_token"]), result)
+            self.assertEqual(action.call_count, 1)
+
+    def test_repeated_cancellation_does_not_fill_store(self):
+        store = Confirmations()
+        for _ in range(store.LIMIT + 5):
+            key = store.issue((), b"")
+            store.status(key, cancel=True)
+        self.assertLessEqual(len(store.entries), store.LIMIT)
+
+    def test_double_submit_same_and_different_windows(self):
+        store = Confirmations()
+        one, two = store.issue((), b""), store.issue((), b"")
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        def once(ticket):
+            calls.append(1)
+            started.set()
+            release.wait(3)
+            return {"status": "CANCELLED" if ticket.cancel.is_set() else "DONE"}
+
+        worker = threading.Thread(target=store.run, args=(one, (), once))
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertEqual(store.run(one, (), once)["status"], "RUNNING")
+            with self.assertRaises(PreviewConflict):
+                store.run(two, (), once)
+            store.status(one, cancel=True)
+        finally:
+            release.set()
+            worker.join(3)
+        self.assertEqual(store.run(one, (), once)["status"], "CANCELLED")
+        self.assertEqual(calls, [1])
+
+    def test_before_and_after_normal_quit(self):
+        self.touch(self.cache)
+        calls = []
+        uid = getattr(os, "getuid", lambda: 0)()
+
+        def fake(cmd, timeout):
+            if cmd[0] == "/bin/ps":
+                active = "" if calls else f"\n8471 {uid} /Applications/Claude.app/Contents/MacOS/Claude"
+                return 0, "1 0 /sbin/launchd" + active, ""
+            if cmd[0] == "/usr/bin/osascript":
+                calls.append(1)
+                self.touch(self.files / "new-file")
+            return 0, "", ""
+
+        self.options.update(run_cmd_fn=fake)
+        self.assertEqual(self.execute(self.preview())["status"], "SKIPPED")
+        self.options["allow_quit"] = True
+        prev = self.preview()
+        self.cache.write_bytes(b"new")
+        self.assertEqual(self.execute(prev)["status"], "RECONFIRM")
+        self.assertEqual(calls, [])
+        result = self.execute(self.preview())
+        self.assertEqual(result["status"], "RECONFIRM")
+        self.assertEqual(result["exited_apps"], ["Claude"])
+        self.assertEqual(calls, [1])
+        self.assertTrue(self.cache.exists())
+
+    def test_unknown_and_reopened_processes_skip(self):
+        self.touch(self.cache)
+        uid = getattr(os, "getuid", lambda: 0)()
+        for observation in ("", f"4567 {uid} Claude"):
+            state = iter(["1 0 /sbin/launchd", "1 0 /sbin/launchd", observation])
+
+            def fake(cmd, timeout):
+                return 0, next(state) if cmd[0] == "/bin/ps" else "", ""
+
+            self.options.update(run_cmd_fn=fake)
+            res = self.execute(self.preview())
+            self.assertEqual(res["counts"]["skipped"], 1)
+            self.assertTrue(self.cache.exists())
+
+    def test_safari_denied_format_error_and_empty(self):
+        self.options.update(include_browsers=True)
+        self.assertTrue(self.preview()["clean"])
+        with patch.object(cleaner, "_discover_mac_safari_and_webkit_items", return_value=([], True)):
+            prev = self.preview()
+            self.assertTrue(prev["browser_tcc_denied"])
+            self.assertFalse(prev["clean"])
+            self.assertIsNone(prev["confirm_token"])
+        self.touch(self.home / "Library/Cookies/Cookies.binarycookies")
+        self.assertGreater(self.preview()["unverified_count"], 0)
+        self.assertFalse(self.preview()["clean"])
+
+    def test_verification_detects_reappearance_and_denied_reads(self):
+        self.touch(self.cache)
+        with patch.object(cleaner.time, "sleep", side_effect=lambda _: self.touch(self.cache)):
+            result = self.execute(self.preview())
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(result["units"]["files"], 0)
+        original = cleaner._path_exists_lstat
+
+        def denied_after_write(path):
+            if path == self.files and not self.cache.exists():
+                cleaner._gap()
+                return False
+            return original(path)
+
+        with patch.object(cleaner, "_path_exists_lstat", side_effect=denied_after_write):
+            result = self.execute(self.preview())
+        self.assertEqual(result["status"], "UNVERIFIED")
+        self.assertEqual(result["counts"]["unverified"], 1)
+
+    def test_sqlite_batches_and_rollback(self):
+        path = self.home / "temporary.db"
+        connection = sqlite3.connect(str(path))
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE sample(id INTEGER PRIMARY KEY)")
+        connection.executemany("INSERT INTO sample VALUES (?)", ((i,) for i in range(1002)))
+        connection.commit()
+        ids = list(range(1001))
+        sql = "DELETE FROM sample WHERE id IN ({ids})"
+        connection.execute("CREATE TRIGGER stop BEFORE DELETE ON sample WHEN old.id = 501 "
+                           "BEGIN SELECT RAISE(ABORT, 'test'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            with connection:
+                cleaner._delete_batches(connection.cursor(), sql, ids)
+        self.assertEqual(connection.execute("SELECT count(*) FROM sample").fetchone(), (1002,))
+        connection.execute("DROP TRIGGER stop")
+        if hasattr(connection, "setlimit"):
+            connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 12)
+        with connection:
+            cleaner._delete_batches(connection.cursor(), sql, ids)
+        self.assertEqual(connection.execute("SELECT id FROM sample").fetchall(), [(1001,)])
+
+    def test_interrupted_database_operation_preserves_entire_store(self):
+        path = self.home / "temporary.db"
+        with sqlite3.connect(str(path)) as db:
+            db.execute("CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT)")
+            db.executemany("INSERT INTO urls VALUES (?,?)", ((i, "test.invalid") for i in range(1001)))
+            db.execute("INSERT INTO urls VALUES (1001, 'keep.invalid')")
+            db.execute("CREATE TRIGGER stop BEFORE DELETE ON urls WHEN old.id = 501 "
+                       "BEGIN SELECT RAISE(ABORT, 'test'); END")
+        db.close()
+        item = {"_real_path": path, "_sqlite_op": "chromium_history"}
+        with patch.object(cleaner, "_host_is_risk", side_effect=lambda value: value == "test.invalid"):
+            ok, code = cleaner._execute_browser_sqlite_clean(item, [self.home])
+        self.assertFalse(ok)
+        self.assertEqual(code, "sqlite_error")
+        db = sqlite3.connect(str(path))
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT count(*) FROM urls").fetchone(), (1002,))
+
+    def test_incomplete_enumeration_cannot_authorize_a_directory(self):
+        root = self.home / "Library/Application Support/Claude/Cache"
+        paths = [self.touch(root / f"data_{n}") for n in range(4)]
+        with patch.object(cleaner, "_LIMIT", 2):
+            prev = self.preview()
+        self.assertGreater(prev["unverified_count"], 0)
+        self.assertIsNone(prev["confirm_token"])
+        self.assertFalse(prev["clean"])
+        self.assertTrue(all(p.exists() for p in paths))
+
+    def test_mixed_cache_and_new_files_are_never_swept(self):
+        note = self.touch(self.files / "Cache/personal.txt")
+        prev = self.preview()
+        self.assertIsNone(prev["confirm_token"])
+        self.assertGreater(prev["unverified_count"], 0)
+        self.assertEqual(note.read_bytes(), b"fixture")
+        other = self.home / "Library/Application Support/Claude"
+        self.touch(other / "Code Cache/data_0")
+        replacement = other / "personal.txt"
+        with patch.object(cleaner.time, "sleep", side_effect=lambda _: self.touch(replacement)):
+            result = self.execute(self.preview())
+        self.assertFalse(result["clean"])
+        self.assertTrue(any("新项目" in n for n in result["manual_notes"]))
+        self.assertTrue(replacement.exists())
+
+    def test_windows_unreadable_process_state_cannot_trigger_exit(self):
+        self.options.update(platform_name="win32", allow_quit=True, include_cli=True, authorized=["config"])
+        path = self.touch(self.home / ".claude.json")
+        calls = []
+        def runner(cmd, timeout):
+            calls.append(cmd[0])
+            return 1, "", ""
+        self.options["run_cmd_fn"] = runner
+        with patch.dict(os.environ, {"APPDATA": str(self.home / "roaming"),
+                                     "LOCALAPPDATA": str(self.home / "local")}):
+            prev = self.preview()
+            self.assertEqual(prev["process_state"], "unknown")
+            self.assertIsNone(prev["running_process_count"])
+            res = self.execute(prev)
+        self.assertEqual(res["counts"]["skipped"], 1)
+        self.assertEqual(set(calls), {"tasklist"})
+        self.assertTrue(path.exists())
+
+    def test_abort_at_next_item_boundary(self):
+        first = self.touch(self.files / "Cache.db")
+        second = self.touch(self.files / "GPUCache")
+        prev = self.preview()
+        apply = cleaner._apply
+        def once(*args):
+            result = apply(*args)
+            cleaner.cleanup_status(prev["confirm_token"], cancel=True)
+            return result
+        with patch.object(cleaner, "_apply", side_effect=once):
+            res = self.execute(prev)
+        self.assertEqual(res["status"], "PARTIAL_SKIPPED")
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+        self.assertEqual(res["counts"]["verified_done"], 1)
+        self.assertEqual(res["counts"]["skipped"], 1)
+
+    def test_outcome_priority(self):
+        rows = [
+            ((0, 0, 0, 0, 0, 1), "UNVERIFIED"), ((0, 0, 3, 0, 0, 0), "SKIPPED"),
+            ((0, 0, 0, 0, 5, 0), "RETAINED_ONLY"), ((0, 0, 0, 0, 0, 0), "EMPTY"),
+            ((1, 1, 1, 1, 0, 0), "PARTIAL_FAILED"), ((2, 0, 0, 0, 3, 0), "DONE_RETAINED"),
+            ((0, 0, 0, 1, 0, 0), "UNVERIFIED"), ((2, 0, 0, 0, 0, 1), "PARTIAL_UNVERIFIED"),
+            ((0, 1, 1, 0, 0, 0), "FAILED"), ((2, 0, 0, 0, 0, 0), "DONE"),
+            ((2, 0, 1, 0, 0, 0), "PARTIAL_SKIPPED"),
+        ]
+        for values, expected in rows:
+            keys = ("verified_done", "failed", "skipped", "unverified", "retained", "unreadable_scopes")
+            self.assertEqual(outcome(dict(zip(keys, values)))[0], expected)

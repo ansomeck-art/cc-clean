@@ -84,7 +84,14 @@ class ClaudeCleanerTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         return path
 
-    def test_macos_preview_and_complete_cleanup_zero_residue(self):
+    def _params(self, **overrides):
+        args = dict(include_cli=False, include_keychain=False, include_browsers=False,
+                    authorized=[], allow_quit=False, home=self.home, tmpdir=self.tmpdir,
+                    platform_name="darwin", run_cmd_fn=lambda *a: (0, "1 0 /sbin/launchd", ""))
+        args.update(overrides)
+        return args
+
+    def test_macos_explicit_scope_and_protected_data(self):
         # Populate comprehensive macOS Claude Desktop + ShipIt + ByHost + Logs + CLI + Bridge fixtures
         claude_files = [
             self.home / "Library/Application Support/Claude/ant-did",
@@ -126,7 +133,7 @@ class ClaudeCleanerTests(unittest.TestCase):
             self._touch(self.tmpdir / "claude-re/research.md", "keep-research"),
         ]
 
-        my_uid = os.getuid()
+        my_uid = getattr(os, "getuid", lambda: 0)()
         state = {
             "alive_claude_pid": 999991,
             "domains": {"com.apple.finder", "com.anthropic.claudefordesktop"},
@@ -164,19 +171,15 @@ class ClaudeCleanerTests(unittest.TestCase):
                     state["deleted_kc"].append(svce)
                     return 0, "", ""
                 return 44, "", "not found"
+            if argv[0] == "/usr/bin/osascript":
+                state["alive_claude_pid"] = None
             if argv[0] == "/bin/launchctl":
                 return 0, "", ""
             return 0, "", ""
 
-        def fake_kill(pid, sig):
-            state["killed"].append((pid, sig))
-            if pid == state["alive_claude_pid"]:
-                state["alive_claude_pid"] = None
-
-        preview = claude_cleaner.preview_cleanup(
-            include_cli=True, include_keychain=True,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin", run_cmd_fn=fake_cmd,
-        )
+        params = self._params(include_cli=True, include_keychain=True, run_cmd_fn=fake_cmd, allow_quit=True,
+                              authorized=["config", "backups", "keychain", "preferences", "startup", "logs", "desktop"])
+        preview = claude_cleaner.preview_cleanup(**params)
         self.assertFalse(preview["clean"])
         self.assertEqual(preview["running_process_count"], 1)
         self.assertGreaterEqual(preview["total_items"], 15)
@@ -186,32 +189,22 @@ class ClaudeCleanerTests(unittest.TestCase):
 
         # Invalid confirmation token must raise and delete nothing
         with self.assertRaises(ValueError):
-            claude_cleaner.execute_cleanup(
-                confirm="BAD_TOKEN",
-                home=self.home, tmpdir=self.tmpdir, platform_name="darwin",
-                run_cmd_fn=fake_cmd, kill_fn=fake_kill,
-            )
-        self.assertTrue((self.home / "Library/Application Support/Claude/ant-did").exists())
-
-        # Valid confirmation token cleans everything cleanly
-        res = claude_cleaner.execute_cleanup(
-            confirm=claude_cleaner.CONFIRM_TOKEN,
-            include_cli=True, include_keychain=True,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin",
-            run_cmd_fn=fake_cmd, kill_fn=fake_kill,
-        )
-        self.assertTrue(res["ok"])
-        self.assertTrue(res["clean"])
-        self.assertEqual(res["stopped_processes"], 1)
-        self.assertEqual(res["post_verify"]["total_items"], 0)
+            claude_cleaner.execute_cleanup(confirm="BAD_TOKEN", **params)
+        self.assertTrue(all(fp.exists() for fp in claude_files))
+        res = claude_cleaner.execute_cleanup(confirm=preview["confirm_token"], **params)
+        self.assertEqual(res["status"], "DONE_RETAINED", res["failed_items"])
+        self.assertFalse(res["clean"])
+        self.assertEqual(res["exited_apps"], ["Claude"])
         self.assertEqual(sorted(state["deleted_kc"]), ["Claude Code-credentials", "Claude Safe Storage"])
         self.assertIn("Apple ID", state["keychain"])
-        self.assertIn("com.apple.finder", state["domains"])
-        self.assertNotIn("com.anthropic.claudefordesktop", state["domains"])
-        self.assertTrue(any("-currentHost" in c for c in state["defaults_cmds"]))
-
-        for fp in claude_files:
-            self.assertFalse(fp.exists(), f"should have been removed: {fp}")
+        self.assertEqual(state["domains"], {"com.apple.finder"})
+        self.assertEqual(len(state["defaults_cmds"]), 1)
+        self.assertEqual(state["killed"], [])
+        for i, fp in enumerate(claude_files):
+            if i in {12, 13, 14, 15, 19, 23, 24, 25}:
+                self.assertTrue(fp.exists(), f"unclassified scope {i} must be protected")
+            else:
+                self.assertFalse(fp.exists(), f"selected fixture {i} must have been handled")
         for keep in bystanders:
             self.assertTrue(keep.exists(), f"bystander must never be removed: {keep}")
 
@@ -223,14 +216,9 @@ class ClaudeCleanerTests(unittest.TestCase):
         link = app_sup / "Claude"
         link.symlink_to(outside)
 
-        res = claude_cleaner.execute_cleanup(
-            confirm=claude_cleaner.CONFIRM_TOKEN,
-            include_cli=False, include_keychain=False,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin",
-            run_cmd_fn=lambda *a, **k: (0, "", ""), kill_fn=lambda *a: None,
-        )
-        self.assertTrue(res["ok"])
-        self.assertFalse(link.is_symlink())
+        preview = claude_cleaner.preview_cleanup(**self._params())
+        self.assertIsNone(preview["confirm_token"])
+        self.assertTrue(link.is_symlink())
         self.assertTrue(precious.exists())
         self.assertEqual(precious.read_text(encoding="utf-8"), "do-not-delete")
 
@@ -248,14 +236,11 @@ class ClaudeCleanerTests(unittest.TestCase):
                 return 0, "", ""
             return 0, "", ""
 
-        res = claude_cleaner.execute_cleanup(
-            confirm=claude_cleaner.CONFIRM_TOKEN,
-            include_cli=False, include_keychain=False,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin",
-            run_cmd_fn=fake_cmd, kill_fn=lambda *a: None,
-        )
-        self.assertTrue(res["ok"])
-        self.assertFalse((self.home / "Library/Application Support/Claude").exists())
+        params = self._params(run_cmd_fn=fake_cmd, authorized=["desktop"])
+        prev = claude_cleaner.preview_cleanup(**params)
+        res = claude_cleaner.execute_cleanup(confirm=prev["confirm_token"], **params)
+        self.assertEqual(res["status"], "UNVERIFIED")
+        self.assertTrue((self.home / "Library/Application Support/Claude/ant-did").exists())
         self.assertTrue(cli_cfg.exists())
         self.assertEqual(kc_deleted, [])
 
@@ -270,22 +255,16 @@ class ClaudeCleanerTests(unittest.TestCase):
 
         env = {"APPDATA": str(appdata), "LOCALAPPDATA": str(localappdata)}
         with patch.dict(os.environ, env, clear=False):
-            prev = claude_cleaner.preview_cleanup(
-                include_cli=True, home=self.home, tmpdir=self.tmpdir, platform_name="win32",
-                run_cmd_fn=lambda *a, **k: (1, "", ""),
-            )
-            self.assertFalse(prev["clean"])
+            params = self._params(include_cli=True, platform_name="win32", authorized=["desktop", "config"],
+                                  run_cmd_fn=lambda *a: (0, '"explorer.exe","123","Console"', ""))
+            prev = claude_cleaner.preview_cleanup(**params)
             self.assertEqual(prev["total_items"], 4)
-
-            res = claude_cleaner.execute_cleanup(
-                confirm=claude_cleaner.CONFIRM_TOKEN,
-                include_cli=True, home=self.home, tmpdir=self.tmpdir, platform_name="win32",
-                run_cmd_fn=lambda *a, **k: (1, "", ""),
-            )
-            self.assertTrue(res["ok"])
-            self.assertTrue(res["clean"])
-            for gone in (f1, f2, f3, f4):
+            self.assertEqual(prev["selected_count"], 3)
+            res = claude_cleaner.execute_cleanup(confirm=prev["confirm_token"], **params)
+            self.assertEqual(res["status"], "DONE_RETAINED")
+            for gone in (f1, f2, f4):
                 self.assertFalse(gone.exists())
+            self.assertTrue(f3.exists())
             self.assertTrue(keep.exists())
 
     def test_http_api_csrf_and_confirm_guard(self):
@@ -302,8 +281,12 @@ class ClaudeCleanerTests(unittest.TestCase):
             conn.close()
             return st, raw
 
+        options = dict(include_cli=False, include_keychain=False, include_browsers=False,
+                       authorized=[], allow_quit=False)
+        headers = {"X-Region-Guard": "1", "Content-Type": "application/json"}
         with patch.object(claude_cleaner, "preview_cleanup", return_value={"supported": True, "total_items": 0, "clean": True}):
-            st, raw = req("GET", "/api/cleanup/preview")
+            self.assertEqual(req("GET", "/api/cleanup/preview")[0], 405)
+            st, raw = req("POST", "/api/cleanup/preview", headers, json.dumps(options))
             self.assertEqual(st, 200)
             self.assertTrue(json.loads(raw)["supported"])
 
@@ -326,14 +309,76 @@ class ClaudeCleanerTests(unittest.TestCase):
                 "Sec-Fetch-Site": "same-origin",
                 "Content-Type": "application/json",
             }
-            st, raw = req("POST", "/api/cleanup/execute", headers=valid_hdrs, body=b'{"confirm":"RESET_CLAUDE_ENV"}')
+            self.assertEqual(req("POST", "/api/cleanup/execute", valid_hdrs, "{}")[0], 400)
+            st, raw = req("POST", "/api/cleanup/execute", valid_hdrs, json.dumps(dict(options, confirm="example")))
             self.assertEqual(st, 200)
             mock_exec.assert_called_once()
 
-        # Real confirm validation (unmocked): wrong confirm => 400
+        for field in options:
+            incomplete = dict(options, confirm="example")
+            del incomplete[field]
+            self.assertEqual(req("POST", "/api/cleanup/execute", headers, json.dumps(incomplete))[0], 400)
+        for action in ("execute", "cancel", "status"):
+            payload = dict(options, confirm="stale") if action == "execute" else {"confirm": "stale"}
+            self.assertEqual(req("POST", "/api/cleanup/" + action, headers, json.dumps(payload))[0], 409)
+        # Real validation of incomplete request
         valid_hdrs = {"X-Region-Guard": "1", "Content-Type": "application/json"}
         st, _ = req("POST", "/api/cleanup/execute", headers=valid_hdrs, body=b'{"confirm":"WRONG"}')
         self.assertEqual(st, 400)
+
+    def test_loopback_preview_to_post_verify_on_disposable_home(self):
+        folder = self.home / "Library/Caches/Claude"
+        cache = self._touch(folder / "Cache.db")
+        keep = self._touch(folder / "personal.md", "protected")
+        httpd, port = server.create_http_server("127.0.0.1", 0)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), thread.join(2)))
+
+        def post(action, body, expected=200):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("POST", "/api/cleanup/" + action, json.dumps(body),
+                             {"X-Region-Guard": "1", "Content-Type": "application/json",
+                              "Origin": f"http://127.0.0.1:{port}"})
+                response = conn.getresponse()
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, expected)
+                return payload
+            finally:
+                conn.close()
+
+        opts = dict(include_cli=False, include_keychain=False, include_browsers=False,
+                    allow_quit=False, authorized=[])
+        # Inject only the platform and its data roots. Real requests run the full
+        # validation, consent, dispatch, filesystem and re-read path.
+        scope = claude_cleaner._scope
+        def isolated(*args):
+            return scope(*args[:5], self.home, self.tmpdir, "darwin")
+
+        with patch.object(claude_cleaner, "_scope", side_effect=isolated), patch.object(
+                claude_cleaner, "_default_run_cmd", return_value=(0, "1 0 /sbin/launchd", "")):
+            post("preview", dict(opts, include_cli="false"), 400)
+            preview = post("preview", opts)
+            self.assertEqual(preview["selected_count"], 1)
+            self.assertEqual(preview["retained_count"], 1)
+            self.assertGreater(preview["expires_in_sec"], 0)
+            self.assertTrue(cache.exists())
+            ticket = {"confirm": preview["confirm_token"]}
+            self.assertEqual(post("cancel", ticket)["status"], "CANCELLED")
+            post("execute", dict(opts, **ticket), 409)
+            self.assertTrue(cache.exists())
+            ticket = {"confirm": post("preview", opts)["confirm_token"]}
+            response = post("execute", dict(opts, **ticket))
+            self.assertEqual(response["status"], "DONE_RETAINED")
+            self.assertEqual(response["units"]["files"], 1)
+            self.assertEqual(post("status", ticket), response)
+            self.assertFalse(cache.exists())
+            self._touch(cache, "new")
+            self.assertEqual(post("execute", dict(opts, **ticket)), response)
+            self.assertEqual(cache.read_text(), "new")
+            self.assertEqual(keep.read_text(), "protected")
+            self.assertNotIn(str(self.home), json.dumps(response))
 
     def test_safari_surgical_cleanup_preserves_other_sites_and_clears_audit(self):
         wk_base = self.home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData"
@@ -393,7 +438,7 @@ class ClaudeCleanerTests(unittest.TestCase):
         pre_safari = mac_platform.scan_safari(self.home)
         self.assertEqual(pre_safari["observed"], "站点域=1; ITP=2; 历史域=1")
 
-        my_uid = os.getuid()
+        my_uid = getattr(os, "getuid", lambda: 0)()
         alive_pids = {
             777001: f"777001 {my_uid} /Applications/Safari.app/Contents/MacOS/Safari",
             777002: f"777002 {my_uid} /System/Library/Frameworks/CFNetwork.framework/Support/cookied",
@@ -406,14 +451,8 @@ class ClaudeCleanerTests(unittest.TestCase):
                 return 0, "\n".join(alive_pids.values()), ""
             return 0, "", ""
 
-        def fake_kill(pid, sig):
-            killed.append((pid, sig))
-            alive_pids.pop(pid, None)
-
-        prev = claude_cleaner.preview_cleanup(
-            include_cli=True, include_keychain=False, include_browsers=True,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin", run_cmd_fn=fake_cmd,
-        )
+        params = self._params(include_cli=True, include_browsers=True, run_cmd_fn=fake_cmd, authorized=["browser"])
+        prev = claude_cleaner.preview_cleanup(**params)
         self.assertFalse(prev["clean"])
         self.assertEqual(prev["total_items"], 4)
         self.assertIn("Safari", prev["running_process_names"])
@@ -421,20 +460,17 @@ class ClaudeCleanerTests(unittest.TestCase):
         for secret in ("SECRET-CLAUDE-COOKIE", "KEEP-GITHUB-COOKIE", "SECRET-CHAT-ID", "torvalds", "SECRET_USERNAME"):
             self.assertNotIn(secret, dumped)
 
-        res = claude_cleaner.execute_cleanup(
-            confirm=claude_cleaner.CONFIRM_TOKEN,
-            include_cli=True, include_keychain=False, include_browsers=True,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin",
-            run_cmd_fn=fake_cmd, kill_fn=fake_kill,
-        )
-        self.assertTrue(res["ok"])
-        self.assertTrue(res["clean"])
-        self.assertEqual(res["post_verify"]["total_items"], 0)
-        self.assertEqual({pid for pid, _ in killed}, {777001, 777002})
-
-        # Verify claude.ai bucket & empty parent hash dir removed, while github.com bucket survives
+        res = claude_cleaner.execute_cleanup(confirm=prev["confirm_token"], **params)
+        self.assertEqual(res["status"], "SKIPPED")
+        self.assertTrue(claude_bucket.exists())
+        self.assertEqual(killed, [])
+        alive_pids.clear()
+        alive_pids[1] = "1 0 /sbin/launchd"
+        prev = claude_cleaner.preview_cleanup(**params)
+        res = claude_cleaner.execute_cleanup(confirm=prev["confirm_token"], **params)
+        self.assertTrue(res["clean"], res["failed_items"])
         self.assertFalse(claude_bucket.exists())
-        self.assertFalse(claude_bucket.parent.exists())
+        self.assertTrue(claude_bucket.parent.exists())  # parent was never part of the consent
         self.assertTrue((github_bucket / "LocalStorage/sqlite3.db").exists())
 
         # Verify ITP observations.db kept ONLY github.com
@@ -496,29 +532,17 @@ class ClaudeCleanerTests(unittest.TestCase):
         ff_store_keep = self._touch(ff_prof / "storage/default/https+++google.com/ls/data.sqlite", "keep")
 
         # When include_browsers=False, 0 browser items are flagged or deleted
-        prev_off = claude_cleaner.preview_cleanup(
-            include_cli=False, include_keychain=False, include_browsers=False,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin",
-            run_cmd_fn=lambda *a, **k: (0, "", ""),
-        )
+        prev_off = claude_cleaner.preview_cleanup(**self._params())
         self.assertTrue(prev_off["clean"])
         self.assertEqual(prev_off["total_items"], 0)
 
         # When include_browsers=True, all 5 risk items across Chrome & Firefox are found without leaking Firefox salt
-        prev_on = claude_cleaner.preview_cleanup(
-            include_cli=False, include_keychain=False, include_browsers=True,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin",
-            run_cmd_fn=lambda *a, **k: (0, "", ""),
-        )
+        params = self._params(include_browsers=True, authorized=["browser"])
+        prev_on = claude_cleaner.preview_cleanup(**params)
         self.assertEqual(prev_on["total_items"], 5)
         self.assertNotIn("SECRET_FF_SALT", json.dumps(prev_on, ensure_ascii=False))
 
-        res = claude_cleaner.execute_cleanup(
-            confirm=claude_cleaner.CONFIRM_TOKEN,
-            include_cli=False, include_keychain=False, include_browsers=True,
-            home=self.home, tmpdir=self.tmpdir, platform_name="darwin",
-            run_cmd_fn=lambda *a, **k: (0, "", ""), kill_fn=lambda *a: None,
-        )
+        res = claude_cleaner.execute_cleanup(confirm=prev_on["confirm_token"], **params)
         self.assertTrue(res["ok"])
         self.assertTrue(res["clean"])
         self.assertFalse(c_idb_bad.parent.exists())

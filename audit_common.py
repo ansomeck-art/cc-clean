@@ -709,7 +709,7 @@ def inspect_app_config_locale(cdir):
         result.update(
             status="FAIL", critical=True,
             observed=f"命中受限简体中文：{tags}",
-            detail=f"Claude config.json 顶层语言为受限简体中文（{tags}），会直接通过 x-app-locale 业务请求头发送给服务端（不受任何遥测开关影响）。",
+            detail=f"Claude config.json 顶层语言为受限简体中文（{tags}），可用于生成 x-app-locale 业务请求头。本次只读取本地配置，未观察实际请求或服务端接收。",
             fix_advice="退出 Claude 后将 config.json 中的 locale 改为 en-US，或连同 Local Storage / Cookies 整套清理重登。",
         )
     elif result["locales"]:
@@ -813,18 +813,17 @@ def inspect_oauth_authorize_ban_log(main_log_path):
     if counts["explicit_ban"] or counts["auth_403_123"]:
         chk = _make_hist(
             "FAIL", prefix + "；".join(parts),
-            "命中 OAuth /authorize 123 字节 permission_error（精确对应无 details 的 account_banned）或明确封禁代码；"
-            "Claude 桌面端 pf() 解析 bug 会将其误显示为「请重新登录」。换新号前必须先重置本机跨账号设备指纹并更换干净出口。",
+            ("历史日志包含明确的封禁错误码。无法据此推断当前账号状态。" if counts["explicit_ban"]
+             else "历史日志命中 OAuth 403 响应长度特征。仅凭长度无法判断具体拒绝原因或当前账号状态。"),
             severity="high",
-            advice="切勿在未清理 IndexedDB / ant-did / Cookies / Local Storage 的情况下直接登录新号；如需保留旧号可向官方申诉复核。",
+            advice="核对历史事件的时间与来源，当前状态需另行确认。",
         )
     elif counts["auth_403_164"] or (counts["org_403"] and counts["involuntary_logout"]) or counts["region_denied"]:
         chk = _make_hist(
             "WARN", prefix + "；".join(parts),
-            "历史日志出现多次 OAuth /authorize 403(len=164)、organizations 403 伴随强制登出或地区拒绝信号，"
-            "提示旧账号曾遭遇服务端授权拒绝；换新号前建议重置本机硬设备指纹。",
+            "受检历史窗口中存在授权或地区拒绝相关特征。计数和响应长度不说明本次请求结果。",
             severity="high",
-            advice="先确认出口 IP 纯净且无分流分裂，换新号前完整归档清理 Claude 本地设备绑定文件。",
+            advice="请结合事件时间查看历史记录。",
         )
     else:
         chk = _make_hist(

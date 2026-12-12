@@ -21,7 +21,13 @@ function harness() {
     lastReport = report; browserCategory = browser; currentFilter = filter;
     renderSummary(report, browser); renderCategories();
   };`), context);
-  return { element, render: context.renderFixture };
+  return {element, render(input, browser = null, filter = 'all') {
+    const all = {...input.categories, ...(browser ? {browser_live: browser} : {})};
+    const summary = JSON.parse(require('node:child_process').execFileSync(process.env.REGIONGUARD_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+      ['-B','-c','import json,sys;from scan_diagnostics import current_scan_summary;from scan_report import verdict_for;s=current_scan_summary(json.load(sys.stdin));print(json.dumps(dict(s,verdict=verdict_for(s,"GO"))))'],
+      {input: JSON.stringify(all), cwd: require('node:path').resolve(__dirname, '..')}));
+    context.renderFixture({...input, ...summary, provisional: false, preflight_gate: {status:"GO"}}, browser, filter);
+  }};
 }
 
 function check(id, status, severity = 'low', extra = {}) {

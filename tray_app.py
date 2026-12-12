@@ -23,6 +23,25 @@ NOTIFICATION_SCRIPT = ('on run argv\ndisplay notification (item 2 of argv) with 
                        '(item 1 of argv) sound name "Funk"\nend run')
 
 
+def policy_label(snapshot):
+    guard = snapshot.get("protection") or {}
+    if not snapshot.get("running"):
+        return "后台已暂停"
+    if guard.get("enabled") is False:
+        return "本地守护已关闭"
+    if not guard.get("running") or guard.get("status") == "error":
+        return "生效策略待核实"
+    return {"alert": "仅告警，不自动退出", "hard_leak": "仅明确泄漏时自动退出",
+            "fail_closed": "严格退出策略"}.get(guard.get("kill_policy"), "生效策略待核实")
+
+
+def toggle_monitor():
+    if server.MONITOR.status()["running"]:
+        return server.MONITOR.stop()
+    prefs = server.get_prefs()
+    return server.MONITOR.start(prefs["target"], prefs["interval_sec"])
+
+
 def status_view(snapshot):
     target = snapshot.get('target', 'US')
     latest = snapshot.get('latest') or {}
@@ -51,22 +70,24 @@ def status_view(snapshot):
         label = '部分来源未验证'
     elif state == 'yellow' and traffic_gap:
         label = '连接待观察'
-    status = f"状态: {label} · {target} ({latest.get('ip', '-')} / {latest.get('colo', '-')} · {latest.get('latency_ms', 0)}ms)"
+    status = f"后台守护: {label} · {target} ({latest.get('ip', '-')} / {latest.get('colo', '-')} · {latest.get('latency_ms', 0)}ms)"
     tunnels = latest.get('utun_ips') or []
     tunnel = ' / '.join(tunnels[:3]) if tunnels else '未确认'
     if armed:
         policy = protection.get('kill_policy')
         if policy == 'alert':
             status += " · 仅告警（不强退）"
-        else:
+        elif policy in ("hard_leak", "fail_closed"):
             status += f" · 强退指令 {protection.get('terminated_total', 0)} 次"
+        else:
+            status += " · 生效策略待核实"
         process_unconfirmed = any(code in protection.get('reason_codes', []) for code in ('process_unknown', 'termination_denied'))
         if protection.get('status') == 'error':
             cadence = "进程保护失效 · 自动退出不可用 · 请先手动退出 Claude"
         elif process_unconfirmed:
             cadence = "进程处理未确认 · 请先手动退出 Claude"
         else:
-            mode_label = {'alert': '仅告警，不自动退出', 'hard_leak': '仅明确泄漏时自动退出'}.get(policy, '自动退出开启')
+            mode_label = policy_label(snapshot)
             cadence = f"本地 {protection.get('poll_interval_ms', 100)}ms · 公网 {snapshot.get('interval_sec', 30)}s · {mode_label}"
         file_label = {'checking': '核验中（仅提示）', 'observed': '待观察（不强退）', 'safe': '受检字段未见指定风险', 'risk': '地区风险',
                       'unknown': '无法核验', 'missing': '未发现/未验证', 'stopped': '已停止'}.get(telemetry.get('state'))
@@ -341,7 +362,10 @@ class TrayRuntime:
             return server.run_pulse(server.get_prefs()['target'], wake_detected=wake_detected)
 
     def on_wake(self):
-        if self.closing or not server.MONITOR.status()['running']:
+        if self.closing:
+            return
+        if not server.MONITOR.status()['running']:
+            server.invalidate_scans()
             return
         # Duplicate workspace notifications within one wake sequence are coalesced.
         with self._task_lock:
@@ -420,10 +444,12 @@ def _run_macos_menubar(runtime):
             self.item('打开全景监测台', 'openDashboard:', 'o')
             self.item('一键清理 Claude 环境…', 'openCleanup:')
             self.item('立即探测一次', 'probeNow:', 'r')
-            self.monitor_item = self.item('开启后台持续监控', 'toggleMonitor:')
+            self.monitor_item = self.item('本次运行后台监控', 'toggleMonitor:')
+            self.auto_monitor_item = self.item('下次启动菜单栏时自动监控', 'toggleAutoMonitor:')
             self.notify_item = self.item('异常桌面弹窗通知', 'toggleNotify:')
-            self.protection_item = self.item('异常时自动强制退出 Claude', 'toggleProtection:')
-            self.protection_item.setToolTip_('严格保护：启动/唤醒未确认安全也会退出。可能丢失未保存内容，恢复后不会自动重开。')
+            self.protection_item = self.item('启用本地实时守护', 'toggleProtection:')
+            self.protection_item.setToolTip_('生效策略以当前后台状态为准。可在监测台选择策略。')
+            self.policy_item = self.item('生效策略待核实', enabled=False)
             self.local_intervals = {}
             local_parent = self.item('本地检测间隔')
             local_menu = AppKit.NSMenu.alloc().init()
@@ -487,6 +513,8 @@ def _run_macos_menubar(runtime):
             self.tunnel_line.setTitle_(view['tunnel'])
             self.monitor_item.setState_(int(bool(snapshot['running'])))
             prefs = snapshot.get('prefs') or server.get_prefs()
+            self.auto_monitor_item.setState_(int(prefs['auto_start_monitor']))
+            self.policy_item.setTitle_(policy_label(snapshot))
             self.notify_item.setState_(int(prefs['notify_enabled']))
             self.protection_item.setState_(int(prefs['protection_enabled']))
             for interval, item in self.local_intervals.items():
@@ -528,15 +556,11 @@ def _run_macos_menubar(runtime):
 
         @objc.IBAction
         def toggleMonitor_(self, sender):
-            def toggle():
-                prefs = server.get_prefs()
-                running = server.MONITOR.status()['running']
-                server.update_prefs({'auto_start_monitor': not running})
-                if running:
-                    server.MONITOR.stop()
-                else:
-                    server.MONITOR.start(prefs['target'], prefs['interval_sec'])
-            runtime.submit(toggle)
+            runtime.submit(toggle_monitor)
+
+        @objc.IBAction
+        def toggleAutoMonitor_(self, sender):
+            runtime.submit(server.update_prefs, {'auto_start_monitor': not server.get_prefs()['auto_start_monitor']})
 
         @objc.IBAction
         def toggleNotify_(self, sender):
