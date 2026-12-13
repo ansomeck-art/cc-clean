@@ -1080,13 +1080,13 @@ select:focus {
 }
 
 /* Score Breakdown */
-.deduct-pts {
+.data-table .deduct-pts {
   font-family: var(--mono);
   font-weight: 800;
   color: var(--fail-ink);
   font-variant-numeric: tabular-nums;
 }
-.deduct-pts.warn {
+.data-table .deduct-pts.warn {
   color: var(--warn-ink);
 }
 

@@ -97,6 +97,12 @@ window.addEventListener("load", ()=>{
           !el("probeRows").textContent.includes("超时") ||
           !el("preflightBadge").classList.contains("fail") ||
           !el("preflightReasons").textContent.includes("自动设置时区")) throw Error("invalid report");
+      const zone = Array.from(el("deductionBody").rows)
+        .filter(row => row.querySelector("strong")?.textContent === "自动设置时区");
+      check(zone.length === 1 && zone[0].querySelector(".redline") &&
+        zone[0].cells[0].textContent === "-30", "timezone-deduction");
+      const [red, green, blue] = getComputedStyle(zone[0].cells[0]).color.match(/[0-9]+/g).map(Number);
+      check(red > green && red > blue, "timezone-color");
       el("exportBtn").click(); step++;
     } else if (step===2 && saved) {
       document.body.dataset.exporting = "4";
@@ -131,7 +137,8 @@ def main():
         raw.update(target_permissions=server.privacy_evidence.desktop_permissions(root),
                    probe_scope=dict(server.probe_plan(False), component_attempts=1, conditional_started=False,
                                     results=[{"name":"test", "state":"timeout"}]))
-        raw["categories"]["os_system"]["checks"][0].update(switch_state="on", status="FAIL", severity="critical")
+        raw["categories"]["os_system"]["checks"][0].update(
+            title="自动设置时区", switch_state="on", status="FAIL", severity="critical")
         static = server.RegionGuardHandler._send_static
 
         def send(handler, filename):
