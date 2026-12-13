@@ -82,6 +82,9 @@ window.addEventListener("load", ()=>{
         requested=true;
         el("cleanupRefreshBtn").click();
         setTimeout(()=>{
+          for (const id of ["monitorStateBadge", "protectionStatus"]) {
+            el(id).textContent = "测试告警 · " + "本次监控仍有需要复核的项目，".repeat(4);
+          }
           const card=el("cleanupCard");
           const fits=()=>document.documentElement.scrollWidth<=innerWidth+1 &&
             card.scrollWidth<=card.clientWidth+1 && card.getBoundingClientRect().right<=innerWidth+1;

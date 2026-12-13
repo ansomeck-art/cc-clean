@@ -1,6 +1,6 @@
 # Region Guard
 
-本地地区、网络和浏览器环境检查工具。以下说明适用于当前源码。当前构建版本为 3.6.2 build 19。文中的旧版本实测数据仅供追溯，本次验收范围见 [验收记录](docs/ACCEPTANCE.md)。
+本地地区、网络和浏览器环境检查工具。以下说明适用于当前源码。当前构建版本为 3.6.2 build 20。文中的旧版本实测数据仅供追溯，本次验收范围见 [验收记录](docs/ACCEPTANCE.md)。
 
 ## 如何理解本次报告
 
@@ -161,7 +161,7 @@ python3 tests/smoke_browser.py
 .venv-filter/bin/python tests/smoke_macos_ui.py
 .venv-filter/bin/python tests/smoke_fast_protection.py
 .venv-filter/bin/python tests/smoke_entrypoint.py
-.venv-filter/bin/python tests/smoke_packaged_macos.py --expected-version 3.6.2 --expected-build 19
+.venv-filter/bin/python tests/smoke_packaged_macos.py --expected-version 3.6.2 --expected-build 20
 ```
 
 单测使用临时目录、模拟系统命令/信号与 loopback HTTP，不请求外网、不改系统。快速保护冒烟测试读取真实内核并对故障状态做逻辑注入，只向其自己创建的可丢弃子进程发送实际终止信号，不终止真实 Claude、不改变网络。结果写入 `build/fast-protection-smoke.json`。Shell/真实包冒烟使用自身隔离状态目录，不改动用户正在运行的旧实例或偏好；会运行所构建的应用和真实浏览器，不切断系统网络。历史和本轮验收范围见 [验收记录](docs/ACCEPTANCE.md)。

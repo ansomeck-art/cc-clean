@@ -778,6 +778,15 @@ select:focus {
   color: var(--text-muted);
 }
 
+/* Live status may include longer warnings than the initial placeholder. */
+.monitor-card .section-head > div { min-width: 0; }
+.monitor-card .badge {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-radius: 12px;
+}
+
 .monitor-actions {
   display: flex;
   align-items: center;
