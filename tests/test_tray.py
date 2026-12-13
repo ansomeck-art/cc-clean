@@ -212,6 +212,9 @@ class TrayTests(unittest.TestCase):
                     try:
                         with patch.object(tray, 'open_dashboard') as open_url:
                             self.assertFalse(duplicate.start())
+                            open_url.assert_not_called()
+                            duplicate.silent = False
+                            self.assertFalse(duplicate.start())
                             open_url.assert_called_once_with(runtime.url)
                     finally:
                         # A second process has its own MONITOR in production. Avoid stopping

@@ -6,11 +6,12 @@ import runpy
 release = runpy.run_path('build_info.py')
 metadata = release['capture']('macos')
 analysis = Analysis(
-    ['tray_app.py'], pathex=['.'], binaries=[('build/native_connections/_native_connections.dylib', '.')],
+    ['tray_app.py'], pathex=['.'], binaries=[('build/native_connections/_native_connections.dylib', '.'),
+        ('build/native_connections/_desktop_window.dylib', '.')],
     datas=[('static', 'static'), (metadata, '.')],
     hiddenimports=['server', 'mac_platform', 'win_platform', 'audit_common', 'protection', 'mac_guard',
                    'proxy_runtime', 'readonly_telemetry', 'telemetry_watch', 'service_diagnostics',
-                   'client_version', 'traffic_evidence', 'traffic_watch', 'native_connections', 'connection_routes',
+                   'desktop_mac', 'desktop_access', 'client_version', 'traffic_evidence', 'traffic_watch', 'native_connections', 'connection_routes',
                    'artifact_watch', 'artifact_policy', 'AppKit', 'Foundation',
                    'scan_diagnostics', 'reputation_diagnostics', 'claude_cleaner',
                    'objc', 'PyObjCTools.AppHelper'],

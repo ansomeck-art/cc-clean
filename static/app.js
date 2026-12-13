@@ -25,6 +25,8 @@
   let networkModeGate = Promise.resolve();
   let cancelModeDialog = null;
   let cleanupOnly = false;
+  const desktop = typeof window !== "undefined" && window.webkit?.messageHandlers?.section &&
+    new URLSearchParams(location.search).get("desktop") === "1";
   const NM_REMEMBER_KEY = "region_guard_network_mode_remember_v1";
   let preferenceVersion = 0;
   let preferenceQueue = Promise.resolve();
@@ -2231,6 +2233,11 @@
           data.overall_score !== report.overall_score || data.grade !== report.grade || data.preflight_gate.status !== report.preflight_gate.status) {
         throw new Error("分享摘要不匹配");
       }
+      if (desktop) {
+        window.webkit.messageHandlers.report.postMessage(JSON.stringify(data, null, 2));
+        activeScanError = "";
+        return;
+      }
       const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
       try {
         const a = document.createElement("a");
@@ -2516,27 +2523,31 @@
   function renderCleanupPreview(data, options) {
     $("cleanupKeychainWrap").classList.toggle("hidden", data.platform !== "macos");
     describeCleanupScope();
-    const partial = data.browser_tcc_denied || data.unverified_count > 0 || data.process_state === "unknown";
+    const denied = ["Safari", "Orion"].filter(name => data.browser_denied_apps?.includes(name) ||
+      (name === "Safari" && data.browser_tcc_denied));
+    const partial = denied.length > 0 || data.unverified_count > 0 || data.process_state === "unknown";
     cleanupBadge(data.summary, partial ? "warn" : "info");
     const disposition = { selected: "已选", retained: "保留", unverified: "未核实" };
     $("cleanupPreviewList").innerHTML = data.groups.filter(g => g.items.length).map(group => {
       const rows = group.items.map(item => {
         const unit = cleanupUnitLabels[item.unit] || "项";
         const amount = Number.isInteger(item.count) && item.count >= 0 ? item.count + unit : "数量未知";
-        const state = disposition[item.disposition] || "未核实";
+        const state = item.availability === "busy" ? "已选 · 占用中" :
+          item.availability === "unknown" ? "已选 · 占用待核实" : disposition[item.disposition] || "未核实";
         return `<li><strong>${state}</strong> · ${escapeHtml(item.label)} · ${amount}</li>`;
       }).join("");
       return `<div class="cleanup-group"><div class="cleanup-group-head">${escapeHtml(group.title)}</div><ul>${rows}</ul></div>`;
     }).join("");
     const notes = [...(data.manual_boundaries || [])];
-    if (data.browser_tcc_denied && !notes.some(note => note.includes("Safari"))) {
-      notes.unshift("Safari 读取权限不足，相关数据未核实。");
+    for (const name of denied) {
+      if (!notes.some(note => note.includes(name))) notes.unshift(name + " 读取权限不足，相关数据未核实。");
     }
     $("cleanupBoundaries").textContent = notes.join("\n");
     $("cleanupBoundaries").classList.toggle("hidden", !notes.length);
     $("cleanupWarnings").classList.toggle("hidden", !partial);
-    $("cleanupWarnings").textContent = data.browser_tcc_denied
-      ? "Safari 读取权限不足，相关数据未核实。请查看清单明细。"
+    $("cleanupWarnings").textContent = denied.length
+      ? denied.join("、") + " 部分数据读取被拒，相关范围未核实。" +
+        (desktop ? "请在上方「权限中心」检查目录，返回后刷新清单。" : "请查看清单明细。")
       : partial ? "部分范围无法核实，不会按已清理处理。请查看清单明细。" : "";
 
     const focused = document.activeElement?.dataset?.category;
@@ -2647,7 +2658,9 @@
       for (const item of group.items) {
         if (item.disposition !== "selected") continue;
         const amount = Number.isSafeInteger(item.count) ? item.count + (cleanupUnitLabels[item.unit] || "项") : "数量未知";
-        items.push(`• ${item.label} · ${amount}`);
+        const note = item.availability === "busy" ? "（占用中，仍被占用将跳过）" :
+          item.availability === "unknown" ? "（占用状态待核实）" : "";
+        items.push(`• ${item.label} · ${amount}${note}`);
       }
     }
     for (const c of data.categories) {
@@ -2755,7 +2768,14 @@
     }
   }
 
+  function desktopSection(section) {
+    if (!desktop) return;
+    document.body.classList.toggle("desktop-cleanup", section === "cleanup");
+    window.webkit.messageHandlers.section.postMessage(section);
+  }
+
   function closeCleanupPanel() {
+    desktopSection("scan");
     if (!cleanupOperation) discardCleanupPreview("closed");
     clearCleanupLink();
     $("cleanupCard").classList.add("hidden");
@@ -2764,6 +2784,7 @@
   }
 
   function openCleanupPanel() {
+    desktopSection("cleanup");
     const card = $("cleanupCard");
     card.classList.remove("hidden");
     $("topCleanupBtn").setAttribute("aria-expanded", "true");
@@ -2772,7 +2793,7 @@
   }
 
   function openCleanupOnly() {
-    if (cancelModeDialog && !cancelModeDialog()) return;
+    if (cancelModeDialog && !cancelModeDialog()) return desktopSection("scan");
     if (!scanConfig) {
       cleanupOnly = true;
       clearReport("尚未开始全面体检");
@@ -3028,9 +3049,26 @@
     const browser = report?.phase === "FINAL" ? {complete:"网页采样已结束",timeout:"网页采样超时",failed:"网页采样中断"}[report.sample_state] : "";
     notice.textContent = `后端范围含 ${plan.backend} 和 ${plan.components.join("、")}。${scope}。${plan.conditional}。网页使用 ${plan.browser}。后台心跳单独请求 ${plan.pulse}。外部服务可见请求来源。${attempted}${browser ? browser + "。" : ""}`;
   }
+  if (desktop) {
+    document.body.classList.add("desktop-window");
+    window.rgSection = (section) => {
+      if (section === "cleanup") return openCleanupOnly();
+      if (!$("cleanupCard").classList.contains("hidden")) closeCleanupPanel();
+      if (section === "guide") {
+        if (cancelModeDialog && !cancelModeDialog()) return;
+        if (!scanConfig) cleanupOnly = true;
+        $("autostart-guide").scrollIntoView({block: "start"});
+        return;
+      }
+      if (location.hash === "#autostart-guide") history.replaceState(null, "", location.pathname + location.search);
+      window.scrollTo(0, 0);
+      if (cleanupOnly) $("scanBtn").click();
+    };
+  }
   renderProbeNotice();
   prefsReady = refreshPreferences();
   if (isCleanupLink() && $("cleanupCard")) openCleanupOnly();
+  else if (desktop && location.hash === "#autostart-guide") cleanupOnly = true;
   else networkModeGate = initNetworkModeGate();
   monitorPollTimer = setInterval(() => {
     refreshPreferences();

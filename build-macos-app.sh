@@ -31,6 +31,7 @@ case "${REGIONGUARD_BUILD_ARCH:-$(uname -m)}" in
 esac
 /usr/bin/xcrun clang -dynamiclib -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
   "${NATIVE_FLAGS[@]}" native_connections.c -lproc -o "$DIR/build/native_connections/_native_connections.dylib"
+bash "$DIR/build-desktop-window.sh" "${NATIVE_FLAGS[@]}"
 
 # No packaging begins until all unit and syntax gates succeed.
 "$PY_BUILD" build-telemetry-filter.py
@@ -38,11 +39,12 @@ PYTHONPATH="${REGIONGUARD_TEST_LIBS:-}" "$PY_BUILD" tests/run_unit_tests.py
 for test_file in tests/test_*.cjs; do
   REGIONGUARD_TEST_PYTHON="$PY_BUILD" node "$test_file"
 done
-"$PY_BUILD" -m py_compile server.py mac_platform.py win_platform.py tray_app.py audit_common.py protection.py mac_guard.py proxy_runtime.py readonly_telemetry.py telemetry_watch.py artifact_watch.py artifact_policy.py service_diagnostics.py client_version.py traffic_evidence.py traffic_watch.py native_connections.py connection_routes.py scan_diagnostics.py reputation_diagnostics.py probe_timing.py claude_cleaner.py cleanup_policy.py scan_report.py build_info.py privacy_evidence.py probe_results.py
+"$PY_BUILD" -m py_compile desktop_access.py desktop_mac.py server.py mac_platform.py win_platform.py tray_app.py audit_common.py protection.py mac_guard.py proxy_runtime.py readonly_telemetry.py telemetry_watch.py artifact_watch.py artifact_policy.py service_diagnostics.py client_version.py traffic_evidence.py traffic_watch.py native_connections.py connection_routes.py scan_diagnostics.py reputation_diagnostics.py probe_timing.py claude_cleaner.py cleanup_policy.py scan_report.py build_info.py privacy_evidence.py probe_results.py
 node --check static/app.js
 node --check telemetry_filter/policy-bundle.js
 if [ "${REGIONGUARD_SKIP_UI_SMOKE:-0}" != "1" ]; then
   "$PY_BUILD" tests/smoke_macos_ui.py
+  "$PY_BUILD" tests/smoke_desktop_window.py
   "$PY_BUILD" tests/smoke_fast_protection.py
   "$PY_BUILD" tests/smoke_telemetry_watch.py
   "$PY_BUILD" tests/smoke_artifact_watch.py

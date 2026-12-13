@@ -1,6 +1,6 @@
 # Region Guard
 
-本地地区、网络和浏览器环境检查工具。以下说明适用于当前源码。当前构建版本为 3.6.2 build 20。文中的旧版本实测数据仅供追溯，本次验收范围见 [验收记录](docs/ACCEPTANCE.md)。
+本地地区、网络和浏览器环境检查工具。以下说明适用于当前源码。当前构建版本为 3.7.0 build 21。文中的旧版本实测数据仅供追溯，本次验收范围见 [验收记录](docs/ACCEPTANCE.md)。
 
 ## 如何理解本次报告
 
@@ -56,15 +56,19 @@ Hako 的原生 Packet Tunnel 不以 Mihomo YAML 的 `auto-route` / `strict-route
 
 ## macOS 启动
 
+打开 RegionGuard.app 默认进入独立窗口的「权限中心」。系统定位服务与自动时区单独显示，程序不会请求坐标或修改设置。「检查读取状态」仅尝试打开 Safari、Safari 网站数据与 Orion 目录，不枚举目录内容。未发现目录、部分可读、读取被拒和未核实分别显示。目录可打开并不保证每个文件都可读，具体结果以预览为准。
+
+「全面体检」与「本机清理」在同一窗口内通过 WebKit 显示。内置视图使用临时网站存储，浏览器采样只代表该视图。直接进入清理页不会启动全面体检或自动预览。部分数据被拒读时，请先在权限中心核对，再返回刷新清单。桌面版仍受 macOS 的隐私权限限制，程序不会自动获得额外权限。
+
 ```bash
 ./start.sh                    # CLI，默认端口 8765
 ./start.sh 8899               # 指定端口
 python3 server.py --open      # CLI 并打开真实浏览器
-./start.sh --tray             # 原生菜单栏，需项目虚拟环境内的 PyObjC
-./start.sh --tray --silent    # 后台启动，不主动打开网页
+./start.sh --tray             # 桌面窗口与菜单栏，需 PyObjC 和 Xcode 命令行工具
+./start.sh --tray --silent    # 仅后台菜单栏，不主动打开窗口
 ```
 
-菜单栏模式可关闭网页后继续守护。再次启动会打开已有实例的监测台。端口占用时尝试 8766–8799，再请求内核分配；实际 URL 以终端或运行状态为准。使用「退出 Region Guard」正常关闭；CLI 使用 Ctrl+C。
+关闭窗口后，菜单栏与后台监控保持原状态。再次启动会唤回已有窗口。端口占用时尝试 8766–8799，再请求内核分配；实际 URL 以终端或运行状态为准。使用「退出 Region Guard」正常关闭；CLI 使用 Ctrl+C。
 
 菜单栏显示后台守护状态。网页的单次环境体检有独立的时间和结论。两端的“本次运行后台监控”只控制本次启停。“下次启动菜单栏时自动监控”单独保存。清空心跳记录需写盘成功，随后重新读取当前记录，保留偏好和独立的守护事件。
 
@@ -159,9 +163,10 @@ node --check static/app.js
 # 需要已安装 Chrome 或 Chromium，网络响应使用样本
 python3 tests/smoke_browser.py
 .venv-filter/bin/python tests/smoke_macos_ui.py
+.venv-filter/bin/python tests/smoke_desktop_window.py
 .venv-filter/bin/python tests/smoke_fast_protection.py
 .venv-filter/bin/python tests/smoke_entrypoint.py
-.venv-filter/bin/python tests/smoke_packaged_macos.py --expected-version 3.6.2 --expected-build 20
+.venv-filter/bin/python tests/smoke_packaged_macos.py --expected-version 3.7.0 --expected-build 21
 ```
 
 单测使用临时目录、模拟系统命令/信号与 loopback HTTP，不请求外网、不改系统。快速保护冒烟测试读取真实内核并对故障状态做逻辑注入，只向其自己创建的可丢弃子进程发送实际终止信号，不终止真实 Claude、不改变网络。结果写入 `build/fast-protection-smoke.json`。Shell/真实包冒烟使用自身隔离状态目录，不改动用户正在运行的旧实例或偏好；会运行所构建的应用和真实浏览器，不切断系统网络。历史和本轮验收范围见 [验收记录](docs/ACCEPTANCE.md)。

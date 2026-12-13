@@ -177,6 +177,32 @@ class CleanupSafety(unittest.TestCase):
             self.assertEqual(res["counts"]["skipped"], 1)
             self.assertTrue(self.cache.exists())
 
+    def test_browser_read_failure_names_actual_browser(self):
+        self.options.update(include_browsers=True)
+        original = Path.lstat
+        for owner, directory in (("Orion", "Application Support/Orion/Defaults"),
+                                 ("Safari", "WebKit/com.apple.Safari")):
+            denied = self.home / "Library" / directory / "WebsiteData"
+
+            def lstat(path):
+                if path == denied:
+                    raise PermissionError
+                return original(path)
+
+            with patch.object(Path, "lstat", lstat):
+                preview = self.preview()
+            self.assertEqual(preview["browser_denied_apps"], [owner])
+            self.assertEqual(preview["browser_tcc_denied"], owner == "Safari")
+            self.assertFalse(preview["clean"])
+
+    def test_preview_process_status_is_informational(self):
+        self.touch(self.cache)
+        for processes, expected in ((None, "unknown"), ({42: "Claude"}, "busy"), ({}, "ready")):
+            with patch.object(cleaner, "_processes", return_value=processes):
+                preview = self.preview()
+            self.assertEqual(preview["groups"][0]["items"][0]["availability"], expected)
+            self.assertTrue(self.cache.exists())
+
     def test_safari_denied_format_error_and_empty(self):
         self.options.update(include_browsers=True)
         self.assertTrue(self.preview()["clean"])

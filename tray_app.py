@@ -288,7 +288,8 @@ def existing_dashboard(runtime_path=None):
 
 def open_dashboard(url):
     if sys.platform == 'darwin':
-        subprocess.run(['/usr/bin/open', url], timeout=4, check=False)
+        import desktop_mac
+        desktop_mac.request_reopen(url)
     else:
         webbrowser.open(url)
 
@@ -315,7 +316,8 @@ class TrayRuntime:
             for attempt in range(3):
                 url = existing_dashboard()
                 if url:
-                    open_dashboard(url)
+                    if not self.silent:
+                        open_dashboard(url)
                     return False
                 if self.lock.acquire():
                     break
@@ -335,7 +337,7 @@ class TrayRuntime:
             server.MONITOR.configure(prefs['target'], prefs['interval_sec'])
             if prefs['auto_start_monitor']:
                 server.MONITOR.start(prefs['target'], prefs['interval_sec'])
-            if not self.silent:
+            if not self.silent and sys.platform != 'darwin':
                 self.schedule(.4, lambda: open_dashboard(self.url))
             return True
         except BaseException:
@@ -423,12 +425,17 @@ def _run_macos_menubar(runtime):
         import AppKit
         import Foundation
         from PyObjCTools import AppHelper
+        import desktop_mac
+        import desktop_access
     except ImportError as exc:
         raise RuntimeError('菜单栏模式需要 PyObjC；请运行构建脚本或在项目虚拟环境安装 pyobjc-framework-Cocoa。') from exc
 
     class MenuDelegate(Foundation.NSObject):
         @objc.python_method
         def setup(self):
+            self.desktop = None
+            self.center = Foundation.NSDistributedNotificationCenter.defaultCenter()
+            self.center.addObserver_selector_name_object_(self, 'bringForward:', desktop_mac.REOPEN, runtime.url)
             self.gate = NotificationGate()
             self.stop_requested = threading.Event()
             # Enter Python regularly so ordinary POSIX signals are serviced while AppKit
@@ -441,6 +448,7 @@ def _run_macos_menubar(runtime):
             self.status_line = self.item('状态: 初始化中', enabled=False)
             self.tunnel_line = self.item('隧道: 初始化中', enabled=False)
             self.menu.addItem_(AppKit.NSMenuItem.separatorItem())
+            self.item('权限中心…', 'openPermissions:')
             self.item('打开全景监测台', 'openDashboard:', 'o')
             self.item('一键清理 Claude 环境…', 'openCleanup:')
             self.item('立即探测一次', 'probeNow:', 'r')
@@ -542,13 +550,44 @@ def _run_macos_menubar(runtime):
             except Exception:
                 pass  # user's OS notification permissions remain authoritative
 
+        @objc.python_method
+        def showSection(self, section=None):
+            if self.desktop is None:
+                self.desktop = desktop_mac.native_window(runtime.url, self)
+            self.desktop.showPage_(section)
+            if self.desktop.page() == 'home':
+                runtime.submit(self.collectAccess, False)
+
+        @objc.python_method
+        def collectAccess(self, directories):
+            data = desktop_access.access_summary(
+                Path.home(), lambda: server.mac_platform._mac_privacy_checks(server.run_cmd),
+                check_directories=directories)
+            if not runtime.closing:
+                self.performSelectorOnMainThread_withObject_waitUntilDone_('applyAccess:', data, False)
+
+        def applyAccess_(self, data):
+            if self.desktop is not None and not runtime.closing:
+                self.desktop.applyReadings_(data)
+
+        @objc.IBAction
+        def refreshAccess_(self, sender):
+            runtime.submit(self.collectAccess, True)
+
+        def bringForward_(self, notification):
+            self.showSection()
+
+        @objc.IBAction
+        def openPermissions_(self, sender):
+            self.showSection('home')
+
         @objc.IBAction
         def openDashboard_(self, sender):
-            runtime.submit(open_dashboard, runtime.url)
+            self.showSection('scan')
 
         @objc.IBAction
         def openCleanup_(self, sender):
-            runtime.submit(open_dashboard, runtime.url + '#cleanupCard')
+            self.showSection('cleanup')
 
         @objc.IBAction
         def probeNow_(self, sender):
@@ -584,7 +623,7 @@ def _run_macos_menubar(runtime):
 
         @objc.IBAction
         def showAutostart_(self, sender):
-            runtime.submit(open_dashboard, runtime.url + '#autostart-guide')
+            self.showSection('guide')
 
         @objc.IBAction
         def quit_(self, sender):
@@ -604,7 +643,7 @@ def _run_macos_menubar(runtime):
             runtime.on_wake()
 
         def applicationShouldHandleReopen_hasVisibleWindows_(self, app, visible):
-            runtime.submit(open_dashboard, runtime.url)
+            self.showSection()
             return False
 
         def applicationShouldTerminate_(self, sender):
@@ -615,7 +654,10 @@ def _run_macos_menubar(runtime):
     app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
     delegate = MenuDelegate.alloc().init()
     app.setDelegate_(delegate)
+    app.setMainMenu_(desktop_mac.main_menu())
     delegate.setup()
+    if not runtime.silent:
+        AppHelper.callAfter(delegate.showSection, 'home')
     previous_signals = {}
     def request_exit(signum, frame):
         delegate.stop_requested.set()
@@ -629,6 +671,9 @@ def _run_macos_menubar(runtime):
         for signum, previous in previous_signals.items():
             signal.signal(signum, previous)
         delegate.signal_timer.invalidate()
+        delegate.center.removeObserver_(delegate)
+        if delegate.desktop is not None:
+            delegate.desktop.dispose()
         delegate.workspace.removeObserver_(delegate)
         AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(delegate.status_item)
 

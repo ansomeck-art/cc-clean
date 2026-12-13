@@ -691,10 +691,18 @@ def _discover_firefox_browser_items(
 def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, Any]], bool]:
     """Discover Safari (and Orion) risk-domain site data, ITP, binarycookies, and history.
 
-    Returns (items, tcc_denied).
+    Return Safari denial separately. Orion has its own scope code.
     """
     items: List[Dict[str, Any]] = []
-    tcc_denied = False
+    safari_denied = False
+
+    def mark_denied(browser):
+        nonlocal safari_denied
+        if browser == "Orion":
+            _gap("orion")
+        else:
+            safari_denied = True
+
     safari_procs = ("Safari", "com.apple.WebKit.Networking", "cookied")
 
     for label_prefix, wk_root, procs in (
@@ -706,7 +714,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
             if not stat.S_ISDIR(wk_root.lstat().st_mode):
                 continue
         except PermissionError:
-            tcc_denied = True
+            mark_denied(label_prefix)
             continue
         except FileNotFoundError:
             continue
@@ -715,9 +723,8 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
             continue
 
         def _on_walk_err(exc: OSError) -> None:
-            nonlocal tcc_denied
             if isinstance(exc, PermissionError):
-                tcc_denied = True
+                mark_denied(label_prefix)
             else:
                 _gap("browser_read")
 
@@ -732,7 +739,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                     if any(risk_root(c) for c in re.findall(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", raw)):
                         matched_dirs.append(dpath)
                 except PermissionError:
-                    tcc_denied = True
+                    mark_denied(label_prefix)
                 except OSError:
                     _gap()
             if "observations.db" in files:
@@ -752,7 +759,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
         for itp_db in itp_dbs:
             st_i, irows = _snapshot_sqlite_rows(itp_db, "SELECT registrableDomain FROM ObservedDomains")
             if st_i == "denied":
-                tcc_denied = True
+                mark_denied(label_prefix)
             elif st_i == "ok":
                 icnt = sum(1 for (d,) in irows if _host_is_risk(str(d or "")))
                 if icnt:
@@ -776,7 +783,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                 continue
             raw_bc = bc_path.read_bytes()
         except PermissionError:
-            tcc_denied = True
+            safari_denied = True
             continue
         except FileNotFoundError:
             continue
@@ -800,7 +807,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
     hist_path = home / "Library/Safari/History.db"
     st_h, hrows = _snapshot_sqlite_rows(hist_path, "SELECT url FROM history_items")
     if st_h == "denied":
-        tcc_denied = True
+        safari_denied = True
     elif st_h == "ok":
         hcnt = sum(1 for (u,) in hrows if _host_is_risk(str(u or "")))
         if hcnt:
@@ -816,7 +823,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
     fav_path = home / "Library/Safari/Favicon Cache/favicons.db"
     st_f, frows = _snapshot_sqlite_rows(fav_path, "SELECT url FROM page_url")
     if st_f == "denied":
-        tcc_denied = True
+        safari_denied = True
     elif st_f == "ok":
         fcnt = sum(1 for (u,) in frows if _host_is_risk(str(u or "")))
         if fcnt:
@@ -829,7 +836,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                 "_browser_procs": safari_procs,
             })
 
-    return items, tcc_denied
+    return items, safari_denied
 
 
 def _discover_mac_targets(
@@ -1187,7 +1194,8 @@ def _execute_fs_or_browser_item(
 _NOTES = {
     "file_access": "部分文件无法完整枚举，数量未知，已保留相关范围。",
     "browser_read": "部分浏览器数据拒读、格式不支持或超出读取上限，结果未核实。",
-    "safari": "Safari 未获权限核验，该范围的内容未知。",
+    "safari": "Safari 部分数据读取被拒，该范围的内容未知。",
+    "orion": "Orion 部分数据读取被拒，该范围的内容未知。",
     "preferences": "系统偏好列表不可用，偏好状态未核实。",
     "keychain": "钥匙串元数据未能完整读取，相关状态未核实。",
     "protected_key": "受系统保护的钥匙串项目不在可处理范围内。",
@@ -1447,7 +1455,9 @@ def _key(item):
 
 
 def _browser_uncertain(item, gaps):
-    return "browser_read" in gaps or ("safari" in gaps and "Safari" in item.get("_browser_procs", ()))
+    owners = item.get("_browser_procs", ())
+    return ("browser_read" in gaps or ("safari" in gaps and "Safari" in owners)
+            or ("orion" in gaps and "Orion" in owners))
 
 
 def _inventory(scope, runner):
@@ -1511,6 +1521,12 @@ def _inventory(scope, runner):
         n = sum(i["_category"] == category and i["disposition"] != "unverified" for i in items)
         if n:
             categories.append(dict(id=category, title=title, impact=impact, count=n))
+    # Occupancy is informational. Authorization and execution still recheck processes.
+    active = set((running or {}).values())
+    for entry, row in zip(items, (row for group in groups for row in group["items"])):
+        if entry["disposition"] == "selected":
+            row["availability"] = ("unknown" if running is None else
+                                   "busy" if active & entry["_owners"] else "ready")
     manifest = sorted(repr((_key(i), i["_stamp"], i["_category"], i["disposition"], i["count"],
                             sorted(i["_owners"]))) for i in items)
     digest = hashlib.sha256(repr((manifest, sorted(gaps))).encode()).digest()
@@ -1528,6 +1544,7 @@ def _inventory(scope, runner):
         "running_process_count": len(running) if running is not None else None,
         "total_items": len(items), "selected_count": len(selected), "retained_count": retained,
         "unverified_count": len(gaps), "browser_tcc_denied": "safari" in gaps,
+        "browser_denied_apps": [app for app in ("Safari", "Orion") if app.lower() in gaps],
         "clean": supported and not items and not gaps,
         "manual_boundaries": [_NOTES[g] for g in sorted(gaps)] + list(_MANUAL_BOUNDARIES),
     }

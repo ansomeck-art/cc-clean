@@ -1258,3 +1258,14 @@ select:focus {
 #probeRows { display: grid; gap: 4px 20px; grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr)); }
 #probeRows > div { display: flex; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
 #probeRows b { text-align: right; font-weight: 500; }
+
+/* The AppKit tab strip replaces page navigation on the maintenance screen. */
+.desktop-window .desktop-note {
+  display: block;
+  margin: 0 0 12px;
+  color: var(--muted, #8292a7);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.desktop-cleanup .container > :not(#cleanupCard) { display: none !important; }
+.desktop-cleanup #cleanupCard { margin: 0 auto; max-width: 1000px; }

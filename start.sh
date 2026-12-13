@@ -4,6 +4,12 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ "${1:-}" = "--tray" ]; then
   shift
+  if [ "$(uname -s)" = "Darwin" ]; then
+    lib="$DIR/build/native_connections/_desktop_window.dylib"
+    if [ ! -f "$lib" ] || [ "$DIR/desktop_window.m" -nt "$lib" ]; then
+      bash "$DIR/build-desktop-window.sh"
+    fi
+  fi
   if [ -x "${DIR}/.venv-filter/bin/python" ]; then
     exec "${DIR}/.venv-filter/bin/python" "${DIR}/tray_app.py" "$@"
   fi

@@ -190,9 +190,19 @@ async function open(h) {
   {
     const h = await harness();
     h.respond = () => preview(1, {selected_count: 0, confirm_token: '', unverified_count: 1,
+      summary: '还有未核实范围', browser_denied_apps: ['Orion'], browser_tcc_denied: false});
+    await open(h);
+    assert.match(h.el('cleanupWarnings').textContent, /Orion.*未核实/);
+    assert.doesNotMatch(h.el('cleanupWarnings').textContent, /Safari/);
+    assert.match(h.el('cleanupBoundaries').textContent, /Orion/);
+  }
+  {
+    const h = await harness();
+    h.respond = () => preview(1, {selected_count: 0, confirm_token: '', unverified_count: 1,
       summary: '还有未核实范围', browser_tcc_denied: true, process_state: 'unknown', running_process_names: []});
     await open(h);
     assert.match(h.el('cleanupBoundaries').textContent, /Safari.*未核实/);
+    assert.match(h.el('cleanupWarnings').textContent, /Safari/);
     assert.match(h.el('cleanupProcesses').textContent, /无法确认/);
     assert.equal(h.el('cleanupTriggerBtn').disabled, true);
     assert.equal(h.el('cleanupQuitWrap').classList.contains('hidden'), true);
