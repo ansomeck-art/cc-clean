@@ -2458,10 +2458,36 @@
     $("cleanupResultBox").textContent = text;
   }
 
+  // Keep the last displayed application list across overlapping read-only requests.
+  // Revoking a ticket immediately must not erase what the user actually saw.
+  let displayedCleanupApps = null;
+
+  function describeCleanupScope() {
+    const labels = ["Claude 桌面端"];
+    if ($("cleanupIncludeBrowsers").checked) labels.push("浏览器");
+    if ($("cleanupIncludeCli").checked) labels.push("Claude Code");
+    if ($("cleanupIncludeKeychain").checked && !$("cleanupKeychainWrap").classList.contains("hidden")) {
+      labels.push("钥匙串");
+    }
+    $("cleanupScopeLabel").textContent = labels.join("、");
+  }
+
   function clearCleanupChoices() {
+    displayedCleanupApps = null;
     $("cleanupPermissions").classList.add("hidden");
     $("cleanupCategories").innerHTML = "";
     $("cleanupAllowQuit").checked = false;
+    $("cleanupDetails").open = false;
+    $("cleanupExtras").open = false;
+    $("cleanupCounts").classList.add("hidden");
+    $("cleanupTriggerBtn").classList.add("hidden");
+    $("cleanupRefreshBtn").className = "btn btn-primary";
+    $("cleanupRefreshBtn").textContent = "预览可清理项";
+    $("cleanupPreviewList").innerHTML = "";
+    $("cleanupBoundaries").classList.add("hidden");
+    $("cleanupBoundaries").textContent = "";
+    $("cleanupWarnings").textContent = "";
+    $("cleanupProcesses").textContent = "";
   }
 
   function revokePreview(data) {
@@ -2477,11 +2503,10 @@
     cleanupConfirming = false;
     $("cleanupConfirmBar").classList.add("hidden");
     $("cleanupConfirmText").textContent = "";
+    $("cleanupConfirmItems").textContent = "";
     $("cleanupTriggerBtn").disabled = true;
     $("cleanupConfirmBtn").disabled = true;
-    $("cleanupPreviewList").innerHTML = "";
-    $("cleanupBoundaries").classList.add("hidden");
-    $("cleanupBoundaries").textContent = "";
+    $("cleanupReview").classList.remove("hidden");
   }
 
   function cleanupOverview(data) {
@@ -2490,6 +2515,7 @@
 
   function renderCleanupPreview(data, options) {
     $("cleanupKeychainWrap").classList.toggle("hidden", data.platform !== "macos");
+    describeCleanupScope();
     const partial = data.browser_tcc_denied || data.unverified_count > 0 || data.process_state === "unknown";
     cleanupBadge(data.summary, partial ? "warn" : "info");
     const disposition = { selected: "已选", retained: "保留", unverified: "未核实" };
@@ -2502,37 +2528,62 @@
       }).join("");
       return `<div class="cleanup-group"><div class="cleanup-group-head">${escapeHtml(group.title)}</div><ul>${rows}</ul></div>`;
     }).join("");
-    const notes = [cleanupOverview(data)];
-    if (data.browser_tcc_denied && !data.manual_boundaries?.some(note => note.includes("Safari"))) {
-      notes.push("Safari 读取权限不足，相关数据未核实。");
+    const notes = [...(data.manual_boundaries || [])];
+    if (data.browser_tcc_denied && !notes.some(note => note.includes("Safari"))) {
+      notes.unshift("Safari 读取权限不足，相关数据未核实。");
     }
-    notes.push(...(data.manual_boundaries || []));
     $("cleanupBoundaries").textContent = notes.join("\n");
-    $("cleanupBoundaries").classList.remove("hidden");
+    $("cleanupBoundaries").classList.toggle("hidden", !notes.length);
+    $("cleanupWarnings").classList.toggle("hidden", !partial);
+    $("cleanupWarnings").textContent = data.browser_tcc_denied
+      ? "Safari 读取权限不足，相关数据未核实。请查看清单明细。"
+      : partial ? "部分范围无法核实，不会按已清理处理。请查看清单明细。" : "";
 
+    const focused = document.activeElement?.dataset?.category;
     $("cleanupCategories").innerHTML = data.categories.map(category =>
       `<label class="notify-toggle"><input type="checkbox" autocomplete="off" data-category="${escapeHtml(category.id)}"${options.authorized.includes(category.id) ? " checked" : ""}>
       <span>${escapeHtml(category.title)}（${escapeHtml(category.count)} 项）<small>${escapeHtml(category.impact)}</small></span></label>`
     ).join("");
+    if (focused) cleanupChecks().find(c => c.dataset.category === focused)?.focus?.({preventScroll:true});
     const running = data.process_state === "running" && data.running_process_names.length > 0;
+    displayedCleanupApps = data.running_process_names.slice();
     $("cleanupProcesses").textContent = running
-      ? "正在运行的关联应用有 " + data.running_process_names.join("、") + "。未获退出授权或仍被占用时，将跳过相关操作。"
-      : data.process_state === "stopped" ? "未检测到正在运行的关联应用。" : "无法确认应用是否退出，将跳过相关操作。";
+      ? "正在运行的关联应用有 " + data.running_process_names.join("、") + "。"
+      : data.process_state === "stopped" ? "未检测到正在运行的关联应用。"
+      : data.process_state === "unknown" ? "无法确认应用是否退出，将跳过相关操作。"
+      : "有关联服务正在运行，仍被占用的项目将跳过。";
+    $("cleanupProcessBox").classList.toggle("hidden", data.process_state === "stopped");
     $("cleanupQuitWrap").classList.toggle("hidden", !running);
     $("cleanupPermissions").classList.remove("hidden");
+    $("cleanupExtras").classList.toggle("hidden", !data.categories.length);
+    const extras = options.authorized.length;
+    $("cleanupExtraLabel").textContent = extras ? `已选 ${extras} / ${data.categories.length} 类` : "可选，默认保留";
+    if (!data.selected_count && data.categories.length) $("cleanupExtras").open = true;
+    $("cleanupDetailLabel").textContent = Number.isSafeInteger(data.total_items) ? `共 ${data.total_items} 项` : "";
+    $("cleanupSelected").textContent = String(data.selected_count);
+    $("cleanupRetained").textContent = String(data.retained_count);
+    $("cleanupUnverified").textContent = String(data.unverified_count);
+    $("cleanupCounts").classList.remove("hidden");
+    $("cleanupTriggerBtn").classList.remove("hidden");
     $("cleanupTriggerBtn").disabled = !data.confirm_token || !(data.selected_count > 0);
-    $("cleanupRefreshBtn").textContent = "刷新清单";
+    $("cleanupTriggerBtn").textContent = data.selected_count ? `核对清单（${data.selected_count} 项）` : "暂无已选项目";
+    $("cleanupRefreshBtn").className = "btn btn-secondary";
+    $("cleanupRefreshBtn").textContent = extras || options.allow_quit ? "刷新并重选" : "刷新清单";
     $("cleanupNextStep").textContent = data.selected_count > 0
-      ? "已选择可清理项。请核对清单，确认后才会执行。"
-      : data.categories.length ? "请在第 2 步选择要清理的类别，勾选预览范围不会授权删除。"
+      ? extras ? "已包含额外类别，请核对每项影响。确认后才会删除。" : "已选缓存，可直接核对清单。无需勾选其他类别或退出应用。"
+      : data.categories.length ? "没有可清理的默认缓存。请按需选择下方类别，无需全选。"
       : partial ? "部分范围无法核实。目前没有可确认清理的项目。" : "所选范围内没有可清理项。";
   }
 
   async function refreshCleanupPreview(reset = false) {
     if (cleanupOperation || $("cleanupCard").classList.contains("hidden")) return;
-    const previous = cleanupPreview?.data;
     invalidateCleanupPreview();
     if (reset) clearCleanupChoices();
+    describeCleanupScope();
+    $("cleanupTriggerBtn").textContent = "正在核对…";
+    $("cleanupReview").setAttribute("aria-busy", "true");
+    $("cleanupDetails").classList.add("hidden");
+    $("cleanupCounts").classList.add("hidden");
     cleanupMessage("");
     cleanupBadge("正在读取清单…");
     $("cleanupNextStep").textContent = "正在生成本次清单，尚未执行清理。";
@@ -2545,6 +2596,8 @@
       return;
     }
     $("cleanupRefreshBtn").disabled = false;
+    $("cleanupReview").setAttribute("aria-busy", "false");
+    $("cleanupDetails").classList.remove("hidden");
     const fail = (message) => {
       revokePreview(data);
       clearCleanupChoices();
@@ -2562,7 +2615,7 @@
     }
     if (options.authorized.some(id => !data.categories.some(c => c.id === id)) ||
         (options.allow_quit && (data.process_state !== "running" || !data.running_process_names.length ||
-        JSON.stringify(previous?.running_process_names) !== JSON.stringify(data.running_process_names)))) {
+        JSON.stringify(displayedCleanupApps) !== JSON.stringify(data.running_process_names)))) {
       return fail("授权范围已变化，请重新预览");
     }
     renderCleanupPreview(data, options);
@@ -2589,21 +2642,33 @@
     if (!canConfirmCleanup()) return;
     const { data, options } = cleanupPreview;
     const lines = [cleanupOverview(data)];
+    const items = [];
+    for (const group of data.groups) {
+      for (const item of group.items) {
+        if (item.disposition !== "selected") continue;
+        const amount = Number.isSafeInteger(item.count) ? item.count + (cleanupUnitLabels[item.unit] || "项") : "数量未知";
+        items.push(`• ${item.label} · ${amount}`);
+      }
+    }
     for (const c of data.categories) {
       if (options.authorized.includes(c.id)) lines.push(`${c.title} · ${c.impact}`);
     }
     lines.push(options.allow_quit ? "允许请求正常退出 " + data.running_process_names.join("、") : "不请求退出应用，占用的项目将跳过。");
-    lines.push("仅处理清单中的已选项。删除后可能无法恢复，请核对后确认。");
+    $("cleanupConfirmItems").textContent = items.join("\n");
+    $("cleanupConfirmItems").scrollTop = 0;
     $("cleanupConfirmText").textContent = lines.join("\n");
+    $("cleanupReview").classList.add("hidden");
     $("cleanupConfirmBar").classList.remove("hidden");
     $("cleanupConfirmBtn").disabled = false;
     cleanupConfirming = true;
-    $("cleanupCancelBtn").focus();
+    $("cleanupCancelBtn").focus({preventScroll:true});
+    $("cleanupConfirmBar").scrollIntoView?.({block:"start"});
   }
 
   function discardCleanupPreview(reason = "expired") {
     invalidateCleanupPreview();
     clearCleanupChoices();
+    $("cleanupReview").setAttribute("aria-busy", "false");
     const expired = reason === "expired";
     cleanupBadge(expired ? "清单已失效，请重新预览" : "尚未预览");
     $("cleanupRefreshBtn").textContent = expired ? "重新预览" : "预览可清理项";
@@ -2614,6 +2679,7 @@
 
   function setCleanupOperation(operation) {
     cleanupOperation = operation;
+    $("cleanupRefreshBtn").textContent = operation ? "正在处理…" : "重新预览";
     $("cleanupNextStep").textContent = operation ? "本次操作已提交，请等待结果。" : "查看本次结果。如要再次清理，请重新预览。";
     for (const id of [...cleanupScopes, "cleanupRefreshBtn"]) $(id).disabled = !!operation;
     $("cleanupProgress").classList.toggle("hidden", !operation);
@@ -2723,7 +2789,7 @@
 
   if ($("topCleanupBtn")) $("topCleanupBtn").addEventListener("click", () => {
     if (cancelModeDialog) return openCleanupOnly();
-    if (!$("cleanupCard").classList.contains("hidden")) return closeCleanupPanel();
+    if (!$("cleanupCard").classList.contains("hidden")) return openCleanupPanel();
     openCleanupPanel();
     if (!cleanupOperation && !$("cleanupResultBox").textContent) refreshCleanupPreview(true);
   });

@@ -23,6 +23,15 @@ window.fetch = async (url, opts) => {
   if (u.pathname.startsWith("/api/cleanup")) {
     if (requested && u.pathname === "/api/cleanup/preview") {
       previews++;
+      if (fromMenu) {
+        const items = Array.from({length:135}, (_,i)=>({label:i<9?"测试缓存 "+(i+1):"保留资料 "+(i+1),
+          unit:"files",count:1,disposition:i<9?"selected":"retained"}));
+        return Response.json({supported:true, platform:"macos",summary:"部分范围未核实",
+          selected_count:9,retained_count:126,total_items:135,unverified_count:1,
+          groups:[{title:"测试资料",items}],process_state:"running",running_process_names:["示例应用"],
+          categories:[{id:"preferences",title:"应用偏好",impact:"所选偏好将被重置。",count:2}],
+          browser_tcc_denied:true,manual_boundaries:[],confirm_token:"mock-only",expires_in_sec:300});
+      }
       return Response.json({supported:true,platform:"macos",summary:"fixture",selected_count:0,
         groups:[], categories:[], manual_boundaries:[],process_state:"stopped",running_process_names:[],
         retained_count:0,unverified_count:0});
@@ -70,7 +79,30 @@ window.addEventListener("load", ()=>{
       location.hash = "cleanupCard";
       setTimeout(()=>{
         check(!hidden("cleanupCard") && !scans && !previews && !unexpected, "hash");
-        document.body.dataset.verified="yes";
+        requested=true;
+        el("cleanupRefreshBtn").click();
+        setTimeout(()=>{
+          const card=el("cleanupCard");
+          const fits=()=>document.documentElement.scrollWidth<=innerWidth+1 &&
+            card.scrollWidth<=card.clientWidth+1 && card.getBoundingClientRect().right<=innerWidth+1;
+          const btn=el("cleanupTriggerBtn");
+          check(previews===1 && !btn.disabled && btn.textContent.includes("9 项"), "cache-count");
+          check(!el("cleanupDetails").open && !el("cleanupExtras").open, "long-list-collapsed");
+          check(!el("cleanupAllowQuit").checked && !card.querySelector("[data-category]").checked,"extra-opt-in");
+          check(!hidden("cleanupWarnings") && el("cleanupWarnings").textContent.includes("Safari"), "partial");
+          check(fits() && btn.getBoundingClientRect().bottom<=innerHeight &&
+            btn.getBoundingClientRect().top>=0 && btn.getBoundingClientRect().height>=40, "primary-visible");
+          el("cleanupDetails").open=true;
+          el("cleanupExtras").open=true;
+          check(fits() && el("cleanupPreviewList").querySelectorAll("li").length===135, "details-width");
+          el("cleanupDetails").open=false;
+          el("cleanupExtras").open=false;
+          btn.click();
+          check(fits() && !hidden("cleanupConfirmBar") && !el("cleanupConfirmBtn").disabled &&
+            el("cleanupConfirmItems").textContent.includes("测试缓存 9") &&
+            !el("cleanupConfirmItems").textContent.includes("保留资料") && !unexpected,"review-only");
+          document.body.dataset.verified="yes";
+        },350);
       },300);
     },500);
     return;
@@ -157,18 +189,18 @@ def main():
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             thread.start()
             try:
-                for fragment in ("", "#cleanupCard"):
+                for fragment, size in (("", "720,480"), ("#cleanupCard", "320,600"), ("#cleanupCard", "390,844"), ("#cleanupCard", "720,480"), ("#cleanupCard", "1280,800")):
                     run = subprocess.run([chrome, "--headless", "--use-mock-keychain", "--no-first-run", "--no-default-browser-check",
                         "--disable-background-networking", "--disable-sync", "--disable-component-update",
                         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--disable-extensions",
                         "--user-data-dir=" + str(root / "browser"), "--virtual-time-budget=14000", "--dump-dom",
-                        "--window-size=720,480", f"http://127.0.0.1:{port}/{fragment}"], timeout=45, capture_output=True)
+                        f"--window-size={size}", f"http://127.0.0.1:{port}/{fragment}"], timeout=45, capture_output=True)
                     if run.returncode or b'data-verified="yes"' not in run.stdout:
                         import re
                         step = re.search(rb'data-step="(\d+)"', run.stdout)
                         print("milestones", re.findall(rb'data-(?:exporting|step|failure)="[a-z0-9-]+"',run.stdout))
                         raise AssertionError(f"Chromium exit {run.returncode}, step {step[1] if step else 'unavailable'}")
-                    print("PASS real Chrome", fragment or "first launch, resume scan, timezone block, export, preview")
+                    print("PASS real Chrome", size, fragment or "first launch, resume scan, timezone block, export, preview")
             finally:
                 httpd.shutdown()
                 httpd.server_close()

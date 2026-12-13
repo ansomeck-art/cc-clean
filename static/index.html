@@ -109,49 +109,68 @@
     <!-- Previews are generated only from an explicit action in this panel. -->
     <section id="cleanupCard" class="card cleanup-card hidden" aria-labelledby="cleanupHeading" tabindex="-1">
       <div class="section-head compact">
-        <div>
-          <div class="monitor-head-title">
-            <h2 id="cleanupHeading">一键清理环境</h2>
-            <span id="cleanupBadge" class="badge info" role="status">尚未预览</span>
-          </div>
-          <p class="section-sub">仅管理 Claude 相关的本机数据。先预览、再选择类别，最后确认清理。保留个人创作、项目记忆和未知文件。</p>
+        <div class="monitor-head-title">
+          <h2 id="cleanupHeading">一键清理环境</h2>
+          <span id="cleanupBadge" class="badge info" role="status">尚未预览</span>
         </div>
-        <div class="cleanup-actions">
-          <button id="cleanupRefreshBtn" class="btn btn-primary">预览可清理项</button>
-          <button id="cleanupCloseBtn" class="btn btn-ghost">收起</button>
-        </div>
+        <button id="cleanupCloseBtn" class="btn btn-ghost">收起</button>
       </div>
-
-      <fieldset class="cleanup-options">
-        <legend>1. 预览范围 · 勾选只用于检查，不会删除</legend>
-        <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeBrowsers" checked /> 浏览器网站数据</label>
-        <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeCli" checked /> Claude Code 与扩展配置</label>
-        <label id="cleanupKeychainWrap" class="notify-toggle"><input type="checkbox" id="cleanupIncludeKeychain" checked /> macOS 钥匙串项目</label>
-      </fieldset>
+      <div class="cleanup-scope">
+        <details id="cleanupScopeDetails">
+          <summary>检查范围<span id="cleanupScopeLabel">Claude 桌面端、浏览器、Claude Code、钥匙串</span></summary>
+          <fieldset class="cleanup-options">
+            <legend>仅选择检查范围，不授权删除</legend>
+            <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeBrowsers" checked /> 浏览器网站数据</label>
+            <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeCli" checked /> Claude Code 与扩展配置</label>
+            <label id="cleanupKeychainWrap" class="notify-toggle"><input type="checkbox" id="cleanupIncludeKeychain" checked /> macOS 钥匙串项目</label>
+          </fieldset>
+        </details>
+        <button id="cleanupRefreshBtn" class="btn btn-primary">预览可清理项</button>
+      </div>
       <div id="cleanupResultBox" class="cleanup-result hidden" role="status"></div>
       <div id="cleanupProgress" class="cleanup-actions hidden">
         <button id="cleanupStatusBtn" class="btn btn-secondary">查询本次结果</button>
         <button id="cleanupStopBtn" class="btn btn-ghost">停止后续操作</button>
       </div>
-      <div id="cleanupPreviewList" class="cleanup-groups"></div>
-      <div id="cleanupBoundaries" class="cleanup-boundaries hidden"></div>
-
-      <fieldset id="cleanupPermissions" class="cleanup-options hidden">
-        <legend>2. 选择要清理的类别 · 未选的类别保留</legend>
-        <div id="cleanupCategories"></div>
-        <div id="cleanupProcesses"></div>
-        <label id="cleanupQuitWrap" class="notify-toggle hidden">
-          <input id="cleanupAllowQuit" type="checkbox" autocomplete="off" /> 允许请求上述应用正常退出。请先保存工作，当前浏览器也可能关闭。
-        </label>
-      </fieldset>
-      <p id="cleanupNextStep" class="section-sub" role="status">点击「预览可清理项」查看本机清单。打开面板不会执行清理。</p>
-      <button id="cleanupTriggerBtn" class="btn btn-primary" aria-describedby="cleanupNextStep" disabled>3. 核对清理清单</button>
-      <div id="cleanupConfirmBar" class="cleanup-confirm-bar hidden" role="alertdialog" aria-labelledby="cleanupConfirmText">
+      <div id="cleanupReview" class="cleanup-review">
+        <div class="cleanup-review-main">
+          <div id="cleanupCounts" class="cleanup-counts hidden">
+            <span>已选 <b id="cleanupSelected">0</b> 项</span>
+            <span>保留 <b id="cleanupRetained">0</b> 项</span>
+            <span>未核实 <b id="cleanupUnverified">0</b> 个范围</span>
+          </div>
+          <p id="cleanupNextStep" role="status">先预览本机数据。默认只选缓存，核对并确认后才会删除。</p>
+        </div>
+        <button id="cleanupTriggerBtn" class="btn btn-primary hidden" aria-describedby="cleanupNextStep" disabled>核对清理清单</button>
+      </div>
+      <div id="cleanupConfirmBar" class="cleanup-confirm-bar hidden" role="alertdialog" aria-labelledby="cleanupConfirmHeading" aria-describedby="cleanupConfirmText">
+        <div id="cleanupConfirmHeading" class="cleanup-confirm-heading">请核对即将删除的项目</div>
         <div id="cleanupConfirmText" class="cleanup-confirm-text"></div>
+        <div id="cleanupConfirmItems" class="cleanup-confirm-items" tabindex="0" role="region" aria-label="将删除的项目"></div>
+        <strong>删除后可能无法恢复，请核对后确认。</strong>
         <div class="cleanup-confirm-actions">
           <button id="cleanupCancelBtn" class="btn btn-ghost">取消</button>
           <button id="cleanupConfirmBtn" class="btn btn-danger" disabled>确认清理所选项</button>
         </div>
+      </div>
+      <div id="cleanupPermissions" class="hidden">
+        <div id="cleanupWarnings" class="cleanup-warning hidden"></div>
+        <div id="cleanupProcessBox" class="cleanup-process-box">
+          <p id="cleanupProcesses"></p>
+          <label id="cleanupQuitWrap" class="notify-toggle hidden">
+            <input id="cleanupAllowQuit" type="checkbox" autocomplete="off" />
+            <span>允许请求上述应用正常退出（可选）<small>请先保存工作，当前浏览器也可能关闭。未勾选时跳过被占用的项目。</small></span>
+          </label>
+        </div>
+        <details id="cleanupExtras" class="cleanup-fold">
+          <summary>其他清理类别<span id="cleanupExtraLabel">可选，默认保留</span></summary>
+          <div id="cleanupCategories"></div>
+        </details>
+        <details id="cleanupDetails" class="cleanup-fold">
+          <summary>查看清单明细<span id="cleanupDetailLabel"></span></summary>
+          <div id="cleanupBoundaries" class="cleanup-boundaries hidden"></div>
+          <div id="cleanupPreviewList" class="cleanup-groups"></div>
+        </details>
       </div>
     </section>
 

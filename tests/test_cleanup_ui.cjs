@@ -260,5 +260,70 @@ async function open(h) {
     assert.match(h.el('cleanupResultBox').textContent, /已按所选范围完成/);
     assert.equal(h.count('preview'), 1, 'reopening should preserve the completed result');
   }
+  {
+    // Ordinary cache needs no additional category or application-exit permission.
+    const h = await harness('#cleanupCard');
+    h.el('cleanupRefreshBtn').fire();
+    await tick();
+    assert.match(h.el('cleanupNextStep').textContent, /无需勾选/);
+    assert.equal(h.el('cleanupSelected').textContent, '1');
+    assert.equal(h.el('cleanupExtras').open, false);
+    assert.equal(h.el('cleanupDetails').open, false);
+    assert.equal(h.el('cleanupTriggerBtn').disabled, false);
+    h.el('topCleanupBtn').fire();
+    assert.equal(h.el('cleanupCard').classList.contains('hidden'), false);
+    assert.equal(h.count('preview'), 1, 'reveal should not replace a valid preview');
+    confirm(h);
+    assert.match(h.el('cleanupConfirmItems').textContent, /<示例> · 3条记录/);
+    assert.doesNotMatch(h.el('cleanupConfirmItems').textContent, /项目记忆/);
+    assert.equal(h.count('execute'), 0);
+    assert.equal(h.el('cleanupReview').classList.contains('hidden'), true);
+    h.el('cleanupCancelBtn').fire();
+    assert.equal(h.el('cleanupReview').classList.contains('hidden'), false);
+    assert.equal(h.el('cleanupTriggerBtn').disabled, true);
+  }
+  {
+    const h = await harness();
+    h.respond = (action, body) => action === 'preview' && !body.authorized.length ?
+      preview(1, {selected_count: 0, confirm_token: null}) : undefined;
+    await open(h);
+    assert.equal(h.el('cleanupExtras').open, true);
+    assert.equal(h.el('cleanupTriggerBtn').disabled, true);
+    assert.match(h.el('cleanupNextStep').textContent, /没有可清理的默认缓存/);
+    h.categories[0].checked = true;
+    h.el('cleanupCategories').fire('change');
+    await tick();
+    assert.equal(h.el('cleanupTriggerBtn').disabled, false);
+    assert.equal(h.el('cleanupAllowQuit').checked, false);
+    assert.equal(h.count('execute'), 0);
+  }
+  {
+    // The second in-flight preview must still compare the apps last shown on screen.
+    const h = await harness();
+    await open(h);
+    const lag = deferred();
+    h.respond = action => action === 'preview' ? lag.promise : undefined;
+    h.el('cleanupAllowQuit').checked = true;
+    h.el('cleanupAllowQuit').fire('change');
+    h.respond = () => undefined;
+    h.categories[0].checked = true;
+    h.el('cleanupCategories').fire('change');
+    assert.equal(h.el('cleanupTriggerBtn').disabled, true);
+    await tick();
+    lag.resolve(preview(2));
+    await tick();
+    assert.equal(h.el('cleanupTriggerBtn').disabled, false);
+    assert.equal(h.categories[0].checked, true);
+    assert.deepEqual(h.last('cancel'), {confirm:'sample-2'});
+    confirm(h);
+    h.respond = action => action === 'preview' ? preview(4, {running_process_names:['应用乙']}) : undefined;
+    h.categories[0].checked = false;
+    h.el('cleanupCategories').fire('change');
+    await tick();
+    assert.match(h.el('cleanupBadge').textContent, /授权范围已变化/);
+    assert.equal(h.el('cleanupAllowQuit').checked, false);
+    assert.equal(h.el('cleanupConfirmBtn').disabled, true);
+    assert.equal(h.count('execute'), 0);
+  }
   console.log('Offline cleanup UI checks passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });
