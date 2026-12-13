@@ -47,17 +47,17 @@ class PrivacySwitchTests(unittest.TestCase):
         for checks in (mac_checks(zone=(0, "1", "")), win_checks(zone=2), win_checks(zone=3)):
             self.assertEqual([c["id"] for c in checks], ["auto_timezone", "location_services"])
             zone, loc = checks
-            self.assertEqual((zone["status"], zone["switch_state"], zone["severity"]), ("WARN", "on", "high"))
+            self.assertEqual((zone["status"], zone["switch_state"], zone["severity"]), ("FAIL", "on", "critical"))
             self.assertEqual((loc["status"], loc["switch_state"]), ("PASS", "off"))
             summary = current_scan_summary({"os_system": {"checks": checks}})
-            self.assertEqual((summary["overall_score"], summary["grade"]), (94, "B"))
+            self.assertEqual((summary["overall_score"], summary["grade"]), (70, "D"))
             self.assertFalse(any(c["fix_cmd"] for c in checks))
 
     def test_mac_timezone_handles_unambiguous_boolean_values_only(self):
         for raw in ("0", "FALSE\n", " No ", "1", "True", " YES "):
             zone, _ = mac_checks(zone=(0, raw, ""))
             enabled = raw.strip().lower() in {"1", "true", "yes"}
-            self.assertEqual(zone["status"], "WARN" if enabled else "PASS")
+            self.assertEqual(zone["status"], "FAIL" if enabled else "PASS")
         for raw in ("", None, "0\n1", "invalid", "0.0", 0):
             zone, _ = mac_checks(zone=(0, raw, ""))
             self.assertEqual(zone["status"], "UNVERIFIED")

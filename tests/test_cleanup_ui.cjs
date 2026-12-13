@@ -97,6 +97,9 @@ async function open(h) {
 
 (async () => {
   assert.doesNotMatch(html, /还原至首次安装|环境已干净/);
+  for (const id of ['topCleanupBtn','nmCleanupBtn','cleanupHeading']) {
+    assert.match(html, new RegExp('id="' + id + '"[^>]*>一键清理环境<'));
+  }
   assert.match(html, /RegionGuard 自身的 LaunchAgent.*Claude 启动项需要单独授权/);
   assert.doesNotMatch(source.slice(source.indexOf('async function runFullScan()'), source.indexOf('  // Event bindings')),
     /refreshCleanupPreview\(|\/api\/cleanup\//);
@@ -228,6 +231,12 @@ async function open(h) {
     assert.equal(h.count('execute'), 0);
     assert.equal(h.el('cleanupConfirmBtn').disabled, true);
     assert.match(h.el('cleanupBadge').textContent, /重新预览/);
+    assert.equal(h.el('cleanupRefreshBtn').textContent, '重新预览');
+    assert.match(h.el('cleanupNextStep').textContent, /预览已过期/);
+    h.el('cleanupRefreshBtn').fire();
+    await tick();
+    assert.equal(h.count('preview'), 2);
+    assert.equal(h.count('execute'), 0);
     h.el('cleanupRefreshBtn').fire();
     await tick();
     confirm(h);

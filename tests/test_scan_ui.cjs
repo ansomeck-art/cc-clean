@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as tmp:
         elif o.get("auto_timezone") == "ERROR":
             checks[0].update(status="UNVERIFIED", switch_state="unknown")
         elif o.get("auto_timezone") == "ON":
-            checks[0].update(status="WARN", switch_state="on")
+            checks[0].update(status="FAIL", severity="critical", switch_state="on")
         if not reports.REQUIRED:
             checks.clear()
         store = reports.Snapshots()
@@ -118,6 +118,13 @@ function compareCase(test, view, backend, exported) {
   const c = test.current;
   const visible = ui.getReport();
   assert.equal(el("exportBtn").disabled, !test.allow_export, test.id);
+  if (["E02","E06"].includes(test.id)) {
+    assert.match(el("preflightBadge").className, /fail/);
+    assert.match(el("preflightReasons").innerHTML, /自动设置时区/);
+    assert.match(el("deductionBody").innerHTML, /row-danger/);
+    assert.match(el("deductionBody").innerHTML, /-30/);
+    assert.equal(exported.deductions.filter(d => d.id === "auto_timezone" && d.points === 30).length, 1);
+  }
   if (!c) {
     assert.equal(visible, null, test.id);
     assert.equal(el("scoreValue").textContent, "--", test.id);

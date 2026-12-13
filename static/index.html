@@ -41,7 +41,7 @@
         </label>
         <button id="scanBtn" class="btn btn-primary">立即全面扫描</button>
         <button id="nmReopenBtn" class="btn btn-secondary" title="重新弹出网络模式选择">切换网络模式</button>
-        <button id="topCleanupBtn" class="btn btn-secondary" aria-controls="cleanupCard" aria-expanded="false">管理 Claude 本机数据</button>
+        <button id="topCleanupBtn" class="btn btn-secondary cleanup-entry" aria-controls="cleanupCard" aria-expanded="false" title="先预览 Claude 本机数据，确认后才清理">一键清理环境</button>
         <button id="exportBtn" class="btn btn-secondary" disabled>导出脱敏 JSON</button>
       </div>
     </header>
@@ -60,6 +60,8 @@
     <div id="networkModeModal" class="nm-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="nmTitle">
       <div class="nm-dialog">
         <h2 id="nmTitle">开始扫描前，请先选择网络模式</h2>
+        <button id="nmCleanupBtn" class="btn btn-secondary cleanup-entry" aria-controls="cleanupCard">一键清理环境</button>
+        <span class="nm-cleanup-note">只打开清理面板，无需先扫描</span>
         <p id="nmDetect" class="nm-detect">正在自动识别本机代理状态...</p>
         <div class="nm-options">
           <label class="nm-option" id="nmOptLocal">
@@ -105,23 +107,23 @@
     </div>
 
     <!-- Previews are generated only from an explicit action in this panel. -->
-    <section id="cleanupCard" class="card cleanup-card hidden" aria-labelledby="cleanupHeading">
+    <section id="cleanupCard" class="card cleanup-card hidden" aria-labelledby="cleanupHeading" tabindex="-1">
       <div class="section-head compact">
         <div>
           <div class="monitor-head-title">
-            <h2 id="cleanupHeading">管理 Claude 本机数据</h2>
+            <h2 id="cleanupHeading">一键清理环境</h2>
             <span id="cleanupBadge" class="badge info" role="status">尚未预览</span>
           </div>
-          <p class="section-sub">先预览，再核对本次清单。个人创作、项目记忆和未知文件会保留。清理范围以本次确认的清单为准。</p>
+          <p class="section-sub">仅管理 Claude 相关的本机数据。先预览、再选择类别，最后确认清理。保留个人创作、项目记忆和未知文件。</p>
         </div>
         <div class="cleanup-actions">
-          <button id="cleanupRefreshBtn" class="btn btn-secondary">生成清单</button>
+          <button id="cleanupRefreshBtn" class="btn btn-primary">预览可清理项</button>
           <button id="cleanupCloseBtn" class="btn btn-ghost">收起</button>
         </div>
       </div>
 
       <fieldset class="cleanup-options">
-        <legend>一并预览以下范围，勾选仅用于检查</legend>
+        <legend>1. 预览范围 · 勾选只用于检查，不会删除</legend>
         <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeBrowsers" checked /> 浏览器网站数据</label>
         <label class="notify-toggle"><input type="checkbox" id="cleanupIncludeCli" checked /> Claude Code 与扩展配置</label>
         <label id="cleanupKeychainWrap" class="notify-toggle"><input type="checkbox" id="cleanupIncludeKeychain" checked /> macOS 钥匙串项目</label>
@@ -135,14 +137,15 @@
       <div id="cleanupBoundaries" class="cleanup-boundaries hidden"></div>
 
       <fieldset id="cleanupPermissions" class="cleanup-options hidden">
-        <legend>逐项授权，未选的类别保留</legend>
+        <legend>2. 选择要清理的类别 · 未选的类别保留</legend>
         <div id="cleanupCategories"></div>
         <div id="cleanupProcesses"></div>
         <label id="cleanupQuitWrap" class="notify-toggle hidden">
           <input id="cleanupAllowQuit" type="checkbox" autocomplete="off" /> 允许请求上述应用正常退出。请先保存工作，当前浏览器也可能关闭。
         </label>
       </fieldset>
-      <button id="cleanupTriggerBtn" class="btn btn-secondary" disabled>核对本次清单</button>
+      <p id="cleanupNextStep" class="section-sub" role="status">点击「预览可清理项」查看本机清单。打开面板不会执行清理。</p>
+      <button id="cleanupTriggerBtn" class="btn btn-primary" aria-describedby="cleanupNextStep" disabled>3. 核对清理清单</button>
       <div id="cleanupConfirmBar" class="cleanup-confirm-bar hidden" role="alertdialog" aria-labelledby="cleanupConfirmText">
         <div id="cleanupConfirmText" class="cleanup-confirm-text"></div>
         <div class="cleanup-confirm-actions">

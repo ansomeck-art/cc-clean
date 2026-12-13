@@ -61,7 +61,10 @@ class TestReport(unittest.TestCase):
         checks = raw["categories"]["os_system"]["checks"]
         checks[0].update(status="WARN", switch_state="on")
         result = compose(raw)
-        self.check_result(result, 94, "B", "CAUTION")
+        self.check_result(result, 70, "D", "BLOCK")
+        self.assertEqual(result["deductions"][0]["points"], 30)
+        self.assertIn("自动设置时区", str(result["preflight_gate"]["block_reasons"]))
+        self.assertFalse(result["preflight_gate"]["caution_reasons"])
         self.assertEqual(len(result["deductions"]), 1)
         checks[0].update(status="PASS", switch_state="unknown")
         self.check_result(compose(raw), 100, "S", "INCOMPLETE")
@@ -70,6 +73,23 @@ class TestReport(unittest.TestCase):
         self.check_result(missing, 100, "S", "INCOMPLETE")
         self.assertTrue(missing["provisional"])
         self.assertEqual(missing["coverage"]["gaps"][0]["id"], "auto_timezone")
+
+    def test_automatic_timezone_redline_survives_timeout_and_export(self):
+        raw = raw_scan()
+        zone = raw["categories"]["os_system"]["checks"][0]
+        zone.update(status="FAIL", severity="critical", switch_state="on")
+        store = reports.Snapshots()
+        pending, ident = snapshot(store, raw=raw)
+        self.assertEqual(pending["preflight_gate"]["status"], "BLOCK")
+        final = store.submit(dict(ident, sample_state="timeout", samples={}), 0, server.build_preflight_gate)
+        for report in (final, reports.share(final)):
+            self.check_result(report, 70, "D", "BLOCK")
+            self.assertTrue(report["provisional"])
+            self.assertEqual([(r["id"], r["severity"], r["points"]) for r in report["deductions"]],
+                             [("auto_timezone", "critical", 30)])
+        self.assertNotIn("IP", final["preflight_gate"]["block_reasons"][0])
+        zone.update(switch_state="off")
+        self.check_result(compose(raw), 100, "S", "INCOMPLETE")
 
     def test_local_permission_scored_once_per_rule(self):
         result = compose(raw_scan(), observations(browser_geolocation="granted"))

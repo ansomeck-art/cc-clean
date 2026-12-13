@@ -1149,9 +1149,10 @@ def _win_privacy_checks(read_reg: Callable[..., Any]) -> List[Dict[str, str]]:
             item = _make_check(cid, title, "UNVERIFIED", "未核实", detail)
         else:
             enabled = state == "on"
-            item = _make_check(cid, title, "WARN" if enabled else "PASS",
+            status, severity = ("FAIL", "critical") if cid == "auto_timezone" else ("WARN", "high")
+            item = _make_check(cid, title, status if enabled else "PASS",
                                title + ("已开启" if enabled else "已关闭"), detail,
-                               severity="high" if enabled else "low")
+                               severity=severity if enabled else "low")
         item.update(switch_state=state, source=source, reason_code=reason)
         return item
 

@@ -2828,7 +2828,7 @@ def build_preflight_gate(
 ) -> Dict[str, Any]:
     """Compute hard-fact pre-flight readiness (GO / CAUTION / BLOCK).
 
-    Only verified hard facts can trigger BLOCK: restricted egress, TUN/route/DNS/IPv6/UDP
+    BLOCK covers the automatic time zone privacy rule and verified checks including restricted egress, TUN/route/DNS/IPv6/UDP
     bypass, unreachable Stripe JS/API or explicit region redirect, restricted OS country/TZ,
     or a known MITM/retired RegionGuard SSL root certificate. Noisy signals (bare-curl
     cf-mitigated challenge, legacy statsig.anthropic.com, third-party Business classification)
@@ -2980,13 +2980,19 @@ def build_preflight_gate(
     ):
         add_caution("当前出口 IP 同时命中代理与机房托管标记（proxy+hosting）且多库国家归属分裂，极可能为商业代理池/伪住宅段，高风控场景建议更换本土民用宽带静态住宅 IP")
 
+    # A local privacy policy, independent of the location-services master switch.
+    zone = by_id.get("auto_timezone") or {}
+    if zone.get("switch_state") == "on" and zone.get("status") in ("FAIL", "WARN"):
+        add_block("自动设置时区的服务配置为可用，本次按隐私规则阻断"
+                  if zone.get("source") == "windows_tzautoupdate"
+                  else "根据当前位置自动设置时区已开启，本次按隐私规则阻断")
+
     # Non-blocking advisories
     for cid, label in (
         ("proxy_latency", "代理链路延迟偏高，易造成支付/验证码加载超时"),
         ("claude_startup_proxy", "Claude 启动日志显示经过本地代理转发（请确认非 HTTPS 解密代理）"),
         ("timezone_reboot", "修改系统时区后尚未重启，常驻进程可能缓存旧时区"),
         ("network_mode_consistency", "网络模式与当前本机状态不一致"),
-        ("auto_timezone", "根据当前位置自动设置时区仍开启"),
         ("location_services", "系统定位服务已开启，目标应用授权需单独核实"),
         ("power_wake", "休眠后台唤醒设置可能造成代理瞬断"),
         ("mac_nc_vpn_cowork", "检测到系统 VPN 与 Cowork VM 冲突日志，请保持 TUN 开启并避免启用本地 Cowork VM"),
@@ -3323,7 +3329,9 @@ def _run_pulse(target_code: str, wake_detected: bool = False) -> Dict[str, Any]:
         if loc in RESTRICTED_COUNTRIES or colo in RESTRICTED_COLOS:
             anomaly_reasons.append("出口进入受限地区")
         if not utun_up and not gateway_mode:
-            anomaly_reasons.append("TUN隧道离线")
+            # local_safe also covers route/adapter checks. Its negation alone
+            # cannot tell us whether the tunnel interface is actually offline.
+            anomaly_reasons.append("TUN 连接或路由未通过核验")
         if changed_ip:
             anomaly_reasons.append(f"IP跳变({prev['ip']} -> {ip})")
 

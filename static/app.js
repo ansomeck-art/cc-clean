@@ -21,7 +21,10 @@
   let pulseJumpCount = 0;
   let pulseWakeCount = 0;
   let prefsReady = Promise.resolve();
+  const SCAN_RULES = "4.1";
   let networkModeGate = Promise.resolve();
+  let cancelModeDialog = null;
+  let cleanupOnly = false;
   const NM_REMEMBER_KEY = "region_guard_network_mode_remember_v1";
   let preferenceVersion = 0;
   let preferenceQueue = Promise.resolve();
@@ -1584,7 +1587,7 @@
     const c = report.config;
     const coverage = report.coverage;
     const gate = report.preflight_gate;
-    if (report.schema_version !== 1 || report.rules_version !== "4.0" || report.phase !== phase ||
+    if (report.schema_version !== 1 || report.rules_version !== SCAN_RULES || report.phase !== phase ||
         !report.scan_id || !report.window_id || (windowId && report.window_id !== windowId) ||
         !c || !scanConfig || c.revision !== scanConfig.revision || c.network_mode !== scanConfig.network_mode ||
         c.target !== scanConfig.target || c.probe_anthropic !== scanConfig.probe_anthropic ||
@@ -1663,9 +1666,12 @@
   }
 
   async function runFullScan() {
+    if (cleanupOnly) return;
+    const gate = networkModeGate;
     await prefsReady;
-    await networkModeGate;
+    if (await gate === false || cleanupOnly) return;
     await preferenceQueue;
+    if (cleanupOnly || gate !== networkModeGate) return;
     const generation = ++scanGeneration;
     clearReport("正在核验本次环境");
     const btn = $("scanBtn");
@@ -1678,7 +1684,7 @@
     activeScanError = "";
     renderAlerts();
     try {
-      const headers = {"X-Scan-Schema": "1", "X-Scan-Rules": "4.0"};
+      const headers = {"X-Scan-Schema": "1", "X-Scan-Rules": SCAN_RULES};
       if (windowId) headers["X-Scan-Window"] = windowId;
       if (prefs.scan_revision != null) headers["X-Scan-Revision"] = String(prefs.scan_revision);
       const report = await requestLocalJson(`/api/scan?target=${encodeURIComponent(target)}${active ? "&probe_anthropic=1" : ""}`,
@@ -1737,7 +1743,7 @@
       .map((ev) => {
         const st = ev.anomaly ? "FAIL" : "PASS";
         const rowCls = ev.anomaly ? "row-danger" : "";
-        const tunTxt = ev.network_mode === "gateway" ? "网关模式" : (ev.utun_up ? "在线" : "离线");
+        const tunTxt = ev.network_mode === "gateway" ? "网关模式" : (ev.utun_up ? "已核实" : "连接或路由未核实");
         const reasonTxt = ev.anomaly_reasons && ev.anomaly_reasons.length ? ev.anomaly_reasons.join("；") : "正常";
         return `<tr class="${rowCls}">
           <td class="mono">${escapeHtml((ev.timestamp || "").replace("T", " "))}</td>
@@ -2399,7 +2405,14 @@
 
   // Event bindings
   if ($("clientVersionReview")) $("clientVersionReview").addEventListener("click", reviewClientVersion);
-  $("scanBtn").addEventListener("click", runFullScan);
+  $("scanBtn").addEventListener("click", () => {
+    if (cleanupOnly) {
+      cleanupOnly = false;
+      clearCleanupLink();
+      networkModeGate = initNetworkModeGate();
+    }
+    return runFullScan();
+  });
   $("exportBtn").addEventListener("click", exportReport);
   $("monitorToggleBtn").addEventListener("click", toggleMonitor);
   // A preview belongs to one exact set of choices. Submitted operations are
@@ -2509,6 +2522,10 @@
     $("cleanupPermissions").classList.remove("hidden");
     $("cleanupTriggerBtn").disabled = !data.confirm_token || !(data.selected_count > 0);
     $("cleanupRefreshBtn").textContent = "刷新清单";
+    $("cleanupNextStep").textContent = data.selected_count > 0
+      ? "已选择可清理项。请核对清单，确认后才会执行。"
+      : data.categories.length ? "请在第 2 步选择要清理的类别，勾选预览范围不会授权删除。"
+      : partial ? "部分范围无法核实。目前没有可确认清理的项目。" : "所选范围内没有可清理项。";
   }
 
   async function refreshCleanupPreview(reset = false) {
@@ -2518,6 +2535,7 @@
     if (reset) clearCleanupChoices();
     cleanupMessage("");
     cleanupBadge("正在读取清单…");
+    $("cleanupNextStep").textContent = "正在生成本次清单，尚未执行清理。";
     $("cleanupRefreshBtn").disabled = true;
     const generation = cleanupGeneration;
     const options = cleanupOptions();
@@ -2531,6 +2549,8 @@
       revokePreview(data);
       clearCleanupChoices();
       cleanupBadge(message, "warn");
+      $("cleanupRefreshBtn").textContent = "重新预览";
+      $("cleanupNextStep").textContent = "本次清单不可用，请点击「重新预览」。";
     };
     if (!data || data.error) return fail(data?.error || "无法读取清单，请重新预览");
     if (!data.supported) return fail("当前平台不支持本机数据清理");
@@ -2581,14 +2601,20 @@
     $("cleanupCancelBtn").focus();
   }
 
-  function discardCleanupPreview() {
+  function discardCleanupPreview(reason = "expired") {
     invalidateCleanupPreview();
     clearCleanupChoices();
-    cleanupBadge("清单已失效，请重新预览");
+    const expired = reason === "expired";
+    cleanupBadge(expired ? "清单已失效，请重新预览" : "尚未预览");
+    $("cleanupRefreshBtn").textContent = expired ? "重新预览" : "预览可清理项";
+    $("cleanupNextStep").textContent = expired
+      ? "预览已过期。请点击「重新预览」并重新选择类别，未执行删除。"
+      : "点击「预览可清理项」查看本机清单。";
   }
 
   function setCleanupOperation(operation) {
     cleanupOperation = operation;
+    $("cleanupNextStep").textContent = operation ? "本次操作已提交，请等待结果。" : "查看本次结果。如要再次清理，请重新预览。";
     for (const id of [...cleanupScopes, "cleanupRefreshBtn"]) $(id).disabled = !!operation;
     $("cleanupProgress").classList.toggle("hidden", !operation);
     $("cleanupStopBtn").disabled = false;
@@ -2653,20 +2679,50 @@
     return trackCleanup("execute");
   }
 
+  function isCleanupLink() {
+    return typeof location !== "undefined" && location?.hash === "#cleanupCard";
+  }
+
+  function clearCleanupLink() {
+    if (isCleanupLink() && typeof history !== "undefined") {
+      history.replaceState(history.state, "", location.pathname + location.search);
+    }
+  }
+
   function closeCleanupPanel() {
-    if (!cleanupOperation) discardCleanupPreview();
+    if (!cleanupOperation) discardCleanupPreview("closed");
+    clearCleanupLink();
     $("cleanupCard").classList.add("hidden");
     $("topCleanupBtn").setAttribute("aria-expanded", "false");
+    $("topCleanupBtn").focus?.();
   }
 
   function openCleanupPanel() {
     const card = $("cleanupCard");
     card.classList.remove("hidden");
     $("topCleanupBtn").setAttribute("aria-expanded", "true");
-    card.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    card.focus?.({ preventScroll: true });
+    card.scrollIntoView?.({ block: "start" });
+  }
+
+  function openCleanupOnly() {
+    if (cancelModeDialog && !cancelModeDialog()) return;
+    if (!scanConfig) {
+      cleanupOnly = true;
+      clearReport("尚未开始全面体检");
+      $("preflightNote").textContent = "打开清理面板不会启动全面体检。如需体检，请点击「立即全面扫描」。";
+      $("scanBtn").textContent = "立即全面扫描";
+    }
+    openCleanupPanel();
+  }
+
+  if ($("nmCleanupBtn")) $("nmCleanupBtn").addEventListener("click", openCleanupOnly);
+  if (typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("hashchange", () => { if (isCleanupLink()) openCleanupOnly(); });
   }
 
   if ($("topCleanupBtn")) $("topCleanupBtn").addEventListener("click", () => {
+    if (cancelModeDialog) return openCleanupOnly();
     if (!$("cleanupCard").classList.contains("hidden")) return closeCleanupPanel();
     openCleanupPanel();
     if (!cleanupOperation && !$("cleanupResultBox").textContent) refreshCleanupPreview(true);
@@ -2674,7 +2730,7 @@
   if ($("cleanupCloseBtn")) $("cleanupCloseBtn").addEventListener("click", closeCleanupPanel);
   if ($("cleanupRefreshBtn")) $("cleanupRefreshBtn").addEventListener("click", () => refreshCleanupPreview(true));
   if ($("cleanupTriggerBtn")) $("cleanupTriggerBtn").addEventListener("click", showCleanupConfirm);
-  if ($("cleanupCancelBtn")) $("cleanupCancelBtn").addEventListener("click", discardCleanupPreview);
+  if ($("cleanupCancelBtn")) $("cleanupCancelBtn").addEventListener("click", () => discardCleanupPreview("cancelled"));
   if ($("cleanupConfirmBtn")) $("cleanupConfirmBtn").addEventListener("click", executeClaudeCleanup);
   if ($("cleanupStatusBtn")) $("cleanupStatusBtn").addEventListener("click", () => trackCleanup("status"));
   if ($("cleanupStopBtn")) $("cleanupStopBtn").addEventListener("click", () => trackCleanup("cancel"));
@@ -2729,6 +2785,22 @@
       const confirmBtn = $("nmConfirm");
       let manual = false;
       let saving = false;
+      const controller = new AbortController();
+      const {signal} = controller;
+      const finish = (confirmed) => {
+        controller.abort();
+        cancelModeDialog = null;
+        modal.classList.add("hidden");
+        resolve(confirmed);
+      };
+      cancelModeDialog = () => {
+        if (saving) return false;
+        finish(false);
+        return true;
+      };
+      if ($("nmCleanupBtn")) $("nmCleanupBtn").disabled = false;
+      if (confirmBtn) confirmBtn.textContent = "确认并开始扫描";
+      modal.querySelector?.(".nm-dialog")?.scrollTo?.(0, 0);
       const select = (value) => {
         radios.forEach((r) => {
           r.checked = r.value === value;
@@ -2741,12 +2813,14 @@
         if (saving) return;
         manual = true;
         select(r.value);
-      }));
+      }, {signal}));
       prefsReady.then(() => {
+        if (signal.aborted) return;
         const cur = confirmedPreferences && confirmedPreferences.network_mode;
         if (!manual && !saving && cur && !radios.some((r) => r.checked)) select(cur);
       });
       requestLocalJson("/api/network/detect", {}, 8000).then((d) => {
+        if (signal.aborted) return;
         if (!["local_tun", "gateway"].includes(d.recommended) || d.verified === false) {
           if ($("nmDetect")) $("nmDetect").textContent = "未能确认网络模式。" + (d.reason || "请手动核实。");
           return;
@@ -2757,13 +2831,14 @@
         if ($("nmRecGateway")) $("nmRecGateway").classList.toggle("hidden", d.recommended !== "gateway");
         if (!manual && !saving) select(d.recommended);
       }).catch(() => {
-        if ($("nmDetect")) $("nmDetect").textContent = "自动识别失败，请根据实际情况手动选择。";
+        if (!signal.aborted && $("nmDetect")) $("nmDetect").textContent = "自动识别失败，请根据实际情况手动选择。";
       });
       if (confirmBtn) confirmBtn.addEventListener("click", async () => {
         const picked = radios.find((r) => r.checked);
         if (!picked || saving) return;
         const choice = picked.value;
         saving = true;
+        if ($("nmCleanupBtn")) $("nmCleanupBtn").disabled = true;
         manual = true;
         radios.forEach((r) => { r.disabled = true; });
         confirmBtn.disabled = true;
@@ -2775,6 +2850,7 @@
         }
         if (!latest || latest.network_mode !== choice) {
           saving = false;
+          if ($("nmCleanupBtn")) $("nmCleanupBtn").disabled = false;
           radios.forEach((r) => { r.disabled = false; });
           confirmBtn.disabled = false;
           confirmBtn.textContent = "保存失败，点击重试";
@@ -2785,13 +2861,13 @@
           if ($("nmRemember") && $("nmRemember").checked) localStorage.setItem(NM_REMEMBER_KEY, choice);
           else localStorage.removeItem(NM_REMEMBER_KEY);
         } catch (_) {}
-        modal.classList.add("hidden");
-        resolve();
-      });
+        finish(true);
+      }, {signal});
     });
   }
 
   if ($("nmReopenBtn")) $("nmReopenBtn").addEventListener("click", () => {
+    clearCleanupLink();
     try { localStorage.removeItem(NM_REMEMBER_KEY); } catch (_) {}
     if (typeof location !== "undefined" && location && typeof location.reload === "function") location.reload();
   });
@@ -2888,7 +2964,8 @@
   }
   renderProbeNotice();
   prefsReady = refreshPreferences();
-  networkModeGate = initNetworkModeGate();
+  if (isCleanupLink() && $("cleanupCard")) openCleanupOnly();
+  else networkModeGate = initNetworkModeGate();
   monitorPollTimer = setInterval(() => {
     refreshPreferences();
     refreshMonitorStatus();
@@ -2896,8 +2973,6 @@
     if (telemetryPollRound === 0) refreshTelemetry();
   }, 1000);
   refreshTelemetry();
-  // The tray deep link only reveals the panel. A preview is always user-initiated.
-  if (typeof location !== "undefined" && location?.hash === "#cleanupCard" && $("cleanupCard")) openCleanupPanel();
 
   // Boot
   initManualChecklist();

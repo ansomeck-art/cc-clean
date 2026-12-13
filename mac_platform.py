@@ -416,7 +416,7 @@ def _mac_privacy_checks(run_cmd_fn, read_location=None):
     for cid, title, source, args, states, severity in (
         ("auto_timezone", "自动设置时区", "mac_timezone_active",
          ["/usr/bin/defaults", "read", "/Library/Preferences/com.apple.timezone.auto", "Active"],
-         {"1": "on", "true": "on", "yes": "on", "0": "off", "false": "off", "no": "off"}, "high"),
+         {"1": "on", "true": "on", "yes": "on", "0": "off", "false": "off", "no": "off"}, "critical"),
         ("location_services", "系统定位服务", "core_location",
          None, None, "low"),
     ):
@@ -436,7 +436,8 @@ def _mac_privacy_checks(run_cmd_fn, read_location=None):
                           "本次已确认自动设置时区关闭。自动校时和系统定位单独判断。")
             else:
                 detail = "只读取系统定位总开关，不能据此判断具体应用的授权、位置读取或传输。"
-            item = check(cid, title, "WARN" if enabled else "PASS", observed, detail,
+            active_status = "FAIL" if cid == "auto_timezone" else "WARN"
+            item = check(cid, title, active_status if enabled else "PASS", observed, detail,
                          severity if enabled else "low")
         item.update(switch_state=state, source=source, reason_code=reason)
         checks.append(item)

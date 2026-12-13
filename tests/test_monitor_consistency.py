@@ -29,6 +29,19 @@ class ModeTests(unittest.TestCase):
             for cfg in server.NETWORK_MODES:
                 self.assertEqual(server.network_mode_consistency_check(cfg, mode)["status"], "UNVERIFIED")
 
+    def test_route_check_failure_is_not_proof_of_interface_outage(self):
+        trace = dict(ok=True, ip="192.0.2.9", loc="US", colo="DFW")
+        with patch.object(server, "_trace_neutral_cloudflare", return_value=trace), \
+             patch.object(server, "_check_tun_cross_platform", return_value=(False, [], [], [])), \
+             patch.object(server, "get_prefs", return_value={"network_mode": "local_tun"}), \
+             patch.object(server, "PULSE_HISTORY", deque(maxlen=500)), \
+             patch.object(server, "BASELINE_IP", None), patch.object(server, "_append_pulse_log"), \
+             patch.object(server.MONITOR, "protection", None):
+            event = server._run_pulse("US")["event"]
+        self.assertTrue(event["anomaly"])
+        self.assertIn("TUN 连接或路由未通过核验", event["anomaly_reasons"])
+        self.assertNotIn("TUN隧道离线", event["anomaly_reasons"])
+
     def test_plan_tracks_component_dispatch(self):
         for active in (False, True):
             plan = server.probe_plan(active)

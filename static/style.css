@@ -258,6 +258,27 @@ select:focus {
 /* Local data maintenance */
 .cleanup-card {
   margin-bottom: 18px;
+  scroll-margin-top: 12px;
+}
+.btn.cleanup-entry {
+  border: 1px solid #cf7829;
+  color: #8b390d;
+  background: #fff6e9;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.btn.cleanup-entry:hover { background: #ffebcd; }
+.btn.cleanup-entry:focus-visible, #cleanupCard:focus-visible {
+  outline: 3px solid #b45309;
+  outline-offset: 3px;
+}
+.nm-cleanup-note { display: inline-block; margin: 6px 0 12px 8px; color: var(--text-secondary); font-size: .84rem; }
+#nmCleanupBtn { margin-bottom: 12px; }
+#cleanupNextStep { margin: 8px 0 10px; }
+#cleanupTriggerBtn:disabled { cursor: not-allowed; }
+@media (max-width: 540px) {
+  .nm-cleanup-note { display: block; margin: 0 0 12px; }
+  .nm-dialog .nm-actions .btn { width: 100%; }
 }
 .cleanup-actions {
   display: flex;
@@ -1130,7 +1151,7 @@ select:focus {
 /* Network mode selection dialog (shown before the first scan) */
 .nm-overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, .55); display: flex; align-items: center; justify-content: center; z-index: 1000; padding: 1rem; }
 .nm-overlay.hidden { display: none; }
-.nm-dialog { background: var(--card, #fff); color: inherit; border-radius: 14px; max-width: 640px; width: 100%; padding: 1.5rem; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+.nm-dialog { max-height: calc(100vh - 2rem); max-height: calc(100dvh - 2rem); overflow-y: auto; overscroll-behavior: contain; background: var(--card, #fff); color: inherit; border-radius: 14px; max-width: 640px; width: 100%; padding: 1.5rem; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
 .nm-dialog h2 { margin: 0 0 .5rem; font-size: 1.2rem; }
 .nm-detect { margin: 0 0 1rem; padding: .6rem .8rem; border-radius: 8px; background: rgba(59,130,246,.1); font-size: .92rem; }
 .nm-options { display: grid; gap: .75rem; margin-bottom: 1rem; }

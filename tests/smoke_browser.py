@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT))
 DRIVER = """
 <script>
 const original = window.fetch.bind(window);
-let saved = false, requested=false, previews=0, unexpected=false;
+let saved = false, requested=false, previews=0, unexpected=false, scans=0, detections=0;
+const fromMenu = location.hash === "#cleanupCard";
 window.fetch = async (url, opts) => {
   const u = new URL(url,location.origin);
   if (u.origin !== location.origin) {
@@ -23,12 +24,14 @@ window.fetch = async (url, opts) => {
     if (requested && u.pathname === "/api/cleanup/preview") {
       previews++;
       return Response.json({supported:true,platform:"macos",summary:"fixture",selected_count:0,
-        groups:[], categories:[], manual_boundaries:[],process_state:"exited",retained_count:0,unverified_count:0});
+        groups:[], categories:[], manual_boundaries:[],process_state:"stopped",running_process_names:[],
+        retained_count:0,unverified_count:0});
     }
     unexpected=true;
     return Response.json({}, {status:409});
   }
-  if (u.pathname === "/api/network/detect") return Response.json({verified:false});
+  if (u.pathname === "/api/network/detect") { detections++; return Response.json({verified:false}); }
+  if (u.pathname === "/api/scan") scans++;
   if (!["/api/scan","/api/scan/evaluate","/api/scan/export","/api/prefs","/api/monitor/status","/api/headers"].includes(u.pathname))
     return Response.json({});
   if(u.pathname === "/api/scan/export") document.body.dataset.exporting = "1";
@@ -41,7 +44,8 @@ URL.createObjectURL = blob => {
     document.body.dataset.exporting = "3";
     const data = JSON.parse(raw);
     saved = data.phase === "FINAL" && data.privacy.states.permission === "record_allowed"
-      && data.privacy.states.transfer === "unknown" && data.preflight_gate.status !== "GO"
+      && data.privacy.states.transfer === "unknown" && data.preflight_gate.status === "BLOCK"
+      && data.deductions.some(row => row.id === "auto_timezone" && row.status === "FAIL" && row.points === 30)
       && !raw.includes("192.0.2.") && !raw.includes("scan_id");
   });
   return "#fixture";
@@ -49,8 +53,40 @@ URL.createObjectURL = blob => {
 HTMLAnchorElement.prototype.click = function() {};
 window.addEventListener("load", ()=>{
   const el = id=>document.getElementById(id);
-  let step=0;
+  const hidden = id => el(id).classList.contains("hidden");
+  const check = (condition, reason) => {
+    if (!condition) {
+      document.body.dataset.failure = reason;
+      throw Error(reason);
+    }
+  };
+  if (fromMenu) {
+    setTimeout(()=>{
+      check(!detections && !scans && !previews && !unexpected, "tray-auto-request");
+      check(hidden("networkModeModal") && !hidden("cleanupCard"), "tray-covered");
+      check(document.activeElement === el("cleanupCard"), "focus");
+      el("cleanupCloseBtn").click();
+      check(!location.hash && hidden("cleanupCard") && document.activeElement === el("topCleanupBtn"), "close");
+      location.hash = "cleanupCard";
+      setTimeout(()=>{
+        check(!hidden("cleanupCard") && !scans && !previews && !unexpected, "hash");
+        document.body.dataset.verified="yes";
+      },300);
+    },500);
+    return;
+  }
+  const rect=el("nmCleanupBtn").getBoundingClientRect();
+  check(!hidden("networkModeModal") && rect.top >= 0 && rect.bottom < innerHeight, "entry-clipped");
+  el("nmCleanupBtn").click();
+  check(!hidden("cleanupCard") && hidden("networkModeModal"), "entry");
+  let step=-1;
   const timer = setInterval(()=>{
+    if (step === -1) {
+      check(!previews && !scans && !unexpected, "entry-auto-request");
+      el("cleanupCloseBtn").click();
+      el("scanBtn").click();
+      step=0;
+    }
     if (!step && !el("nmConfirm").disabled) {
       document.querySelector('input[name=nmMode][value=local_tun]').click();
       el("nmConfirm").click(); step++;
@@ -59,7 +95,8 @@ window.addEventListener("load", ()=>{
       if (!el("privacyEvidence").textContent.includes("发现允许记录") ||
           !el("probeRows").textContent.includes("网页 · GeoJS") ||
           !el("probeRows").textContent.includes("超时") ||
-          el("preflightBadge").textContent.includes("通过")) throw Error("invalid report");
+          !el("preflightBadge").classList.contains("fail") ||
+          !el("preflightReasons").textContent.includes("自动设置时区")) throw Error("invalid report");
       el("exportBtn").click(); step++;
     } else if (step===2 && saved) {
       document.body.dataset.exporting = "4";
@@ -67,7 +104,8 @@ window.addEventListener("load", ()=>{
       el("topCleanupBtn").click();
       step++;
     } else if (step===3 && previews===1) {
-      if (!unexpected && !el("cleanupCard").classList.contains("hidden") && el("cleanupTriggerBtn").disabled) {
+      if (!unexpected && scans===1 && !hidden("cleanupCard") && el("cleanupTriggerBtn").disabled &&
+          el("cleanupBadge").textContent==="fixture" && el("cleanupNextStep").textContent.includes("没有可清理项")) {
         document.body.dataset.verified="yes"; clearInterval(timer);
       }
     }
@@ -93,7 +131,7 @@ def main():
         raw.update(target_permissions=server.privacy_evidence.desktop_permissions(root),
                    probe_scope=dict(server.probe_plan(False), component_attempts=1, conditional_started=False,
                                     results=[{"name":"test", "state":"timeout"}]))
-        raw["categories"]["os_system"]["checks"][0].update(switch_state="on", status="WARN")
+        raw["categories"]["os_system"]["checks"][0].update(switch_state="on", status="FAIL", severity="critical")
         static = server.RegionGuardHandler._send_static
 
         def send(handler, filename):
@@ -112,17 +150,18 @@ def main():
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             thread.start()
             try:
-                run = subprocess.run([chrome, "--headless", "--use-mock-keychain", "--no-first-run", "--no-default-browser-check",
-                    "--disable-background-networking", "--disable-sync", "--disable-component-update",
-                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--disable-extensions",
-                    "--user-data-dir=" + str(root / "browser"), "--virtual-time-budget=14000", "--dump-dom",
-                    f"http://127.0.0.1:{port}/"], timeout=45, capture_output=True)
-                if run.returncode or b'data-verified="yes"' not in run.stdout:
-                    import re
-                    step = re.search(rb'data-step="(\d+)"', run.stdout)
-                    print("milestones", re.findall(rb'data-(?:exporting|step)="[0-9]+"',run.stdout))
-                    raise AssertionError(f"Chromium exit {run.returncode}, step {step[1] if step else 'unavailable'}")
-                print("PASS real Chrome · manual mode, sampling, missing evidence, local grant, request rows, export blob, cleanup panel")
+                for fragment in ("", "#cleanupCard"):
+                    run = subprocess.run([chrome, "--headless", "--use-mock-keychain", "--no-first-run", "--no-default-browser-check",
+                        "--disable-background-networking", "--disable-sync", "--disable-component-update",
+                        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--disable-extensions",
+                        "--user-data-dir=" + str(root / "browser"), "--virtual-time-budget=14000", "--dump-dom",
+                        "--window-size=720,480", f"http://127.0.0.1:{port}/{fragment}"], timeout=45, capture_output=True)
+                    if run.returncode or b'data-verified="yes"' not in run.stdout:
+                        import re
+                        step = re.search(rb'data-step="(\d+)"', run.stdout)
+                        print("milestones", re.findall(rb'data-(?:exporting|step|failure)="[a-z0-9-]+"',run.stdout))
+                        raise AssertionError(f"Chromium exit {run.returncode}, step {step[1] if step else 'unavailable'}")
+                    print("PASS real Chrome", fragment or "first launch, resume scan, timezone block, export, preview")
             finally:
                 httpd.shutdown()
                 httpd.server_close()

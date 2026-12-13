@@ -11,7 +11,7 @@ import time
 from scan_diagnostics import current_scan_summary, HISTORICAL_LOG_IDS
 
 SCHEMA = 1
-RULES = "4.0"
+RULES = "4.1"
 TTL = 1800
 CAPACITY = 16
 
@@ -161,10 +161,11 @@ def compose(raw, gate_fn, samples=None, end="pending", evidence=()):
             row.update(_gap(key, "unavailable"))
         elif key in ("auto_timezone", "location_services"):
             state = row.get("switch_state")
-            if state not in ("on", "off") or row.get("status") != ("WARN" if state == "on" else "PASS"):
+            if key == "auto_timezone" and state == "on" and row.get("status") in ("FAIL", "WARN"):
+                # Accept the old collector's WARN only with an explicit positive reading.
+                row.update(status="FAIL", severity="critical")
+            elif state not in ("on", "off") or row.get("status") != ("WARN" if state == "on" else "PASS"):
                 row.update(status="UNVERIFIED", reason_code="conflict" if state in ("on", "off") else "unavailable")
-            elif key == "auto_timezone" and state == "on":
-                row["severity"] = "high"
     browser = _browser_checks(samples, end, has_reference)
     by_id.update((row["id"], row) for row in browser["checks"])
     gaps = []
