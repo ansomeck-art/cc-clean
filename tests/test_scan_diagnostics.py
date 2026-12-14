@@ -143,6 +143,17 @@ class HttpDurationDiagnosticsTests(unittest.TestCase):
             self.assertIn('未采集分阶段', result['detail'])
             self.assertNotIn('PRIVATE', json.dumps(result))
 
+    def test_longest_interval_requires_complete_ordered_single_request_timings(self):
+        profile = dict(http_code=200, dns_ms=2, connect_ready_ms=7.4, tls_ready_ms=2039.5,
+                       ttfb_ms=2464.4, total_ms=2464.4, local_overhead_ms=198.7, redirects=0)
+        full = self.row(2663.1, timing=profile)
+        self.assertIn("连接建立至 TLS 就绪（2032.1 ms）", proxy_latency_check([full])["observed"])
+        for change in (dict(redirects=1), dict(connect_ready_ms=0), dict(ttfb_ms=30)):
+            result = proxy_latency_check([full, self.row(2663.1, timing={**profile, **change})])
+            self.assertNotIn("耗时最长", result["observed"])
+            self.assertEqual(result["status"], "WARN")
+        self.assertNotIn("耗时最长", proxy_latency_check([full, self.row(3000)])["observed"])
+
     def test_timing_from_failed_row_does_not_explain_completed_samples(self):
         timing = dict(http_code=0, dns_ms=2, connect_ready_ms=0, tls_ready_ms=0,
                       ttfb_ms=0, total_ms=6000, local_overhead_ms=1, redirects=0)

@@ -24,6 +24,9 @@ def outcome(result, attempts=()):
             values = list(result["resolved"].values())
             good = sum(bool(v) and v != "ERR" for v in values)
             return ("completed" if good == len(values) else "partial") if good else "failed"
+        if (result.get("trace_state") == "missing" and result.get("reachable") is True
+                and result.get("trace_available") is False and result.get("ok") is False):
+            return "partial"
         if "ok" in result:
             success = result["ok"] is True
         elif error or result.get("status") in ("ERR", "ERROR"):

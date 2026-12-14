@@ -16,6 +16,73 @@ import server
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_blackbox_error_response_is_not_a_completed_check(self):
+        for payload, expected in (("Y\n", "Y"), ("N", "N"), ("E", ""), ("not-a-result", "")):
+            with patch.object(server, "curl_fetch", return_value=(True, payload, 10, "")):
+                self.assertEqual(server._query_blackbox("192.0.2.9"), expected)
+
+    def test_dnsbl_policy_server_errors_and_rate_limits_are_distinct(self):
+        ip = "192.0.2.9"
+        def lookup(codes, status=0):
+            def query(host, *_):
+                if host.endswith("zen.spamhaus.org"):
+                    return True, {"Status": status, "Answer": [{"type": 1, "data": x} for x in codes]}
+                return True, {"Status": 3}
+            with patch.object(server, "_doh_query", side_effect=query):
+                return server._query_dnsbl_doh(ip)
+        for codes, status in [(["127.255.255.254"], 0), ([], 2), (["not-an-address"], 0)]:
+            result = lookup(codes, status)
+            self.assertEqual(result["checked"], 3)
+            self.assertFalse(result["hits"])
+            check = server._blacklist_check(ip, result, {}, {})
+            self.assertEqual(check["status"], "INFO")
+            self.assertIn("3/4", check["observed"])
+            self.assertNotIn("未命中", check["detail"])
+        policy = lookup(["127.0.0.10"])
+        self.assertTrue(policy["pbl_listed"])
+        self.assertFalse(policy["hits"])
+        known = {"ip": ip, "blacklisted": {"blacklisted": False}, "mullvad_exit_ip": False}
+        check = server._blacklist_check(ip, policy, known, {"is_tor": False})
+        self.assertEqual(check["status"], "PASS")
+        self.assertIn("邮件发送策略", check["observed"])
+        hits = lookup(["127.0.0.2", "127.0.0.11"])
+        self.assertEqual(server._blacklist_check(ip, hits, {}, {})["status"], "FAIL")
+        self.assertEqual(server._blacklist_check(ip, {}, known, {"is_tor": True})["status"], "FAIL")
+        self.assertEqual(server._blacklist_check(ip, {}, dict(known, mullvad_exit_ip=True), {})["status"], "FAIL")
+        self.assertEqual(server._blacklist_check("192.0.2.10", {}, dict(known, mullvad_exit_ip=True), {})["status"], "INFO")
+
+    def test_component_timeout_rechecks_once_but_preserves_both_attempts(self):
+        probe = next(p for p in server.DEFAULT_COMPONENTS if p[0] == "hCaptcha JS")
+        for second, status in [((0, "200|", ""), "WARN"), ((0, "405|", ""), "WARN"),
+                               ((28, "000|", "timeout"), "FAIL"), ((0, "503|", ""), "FAIL")]:
+            with patch.object(server, "run_cmd", side_effect=[(28, "000|", "timeout"), second]) as run:
+                row = server._probe_third_party(*probe)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+            self.assertIn("-I", run.call_args.args[0])
+            self.assertIn("首次超时", row["note"])
+            self.assertEqual(row["status"], status)
+            summary = server._component_connectivity_check([row])
+            self.assertEqual(summary["status"], status)
+            self.assertIn("首次超时", summary["detail"])
+            if row["ok"]:
+                self.assertIn("复测有响应", summary["observed"])
+
+    def test_component_retry_scope_excludes_http_tls_teardown_and_optional_requests(self):
+        default = server.DEFAULT_COMPONENTS[0]
+        for spec, reply in [(default, (0, "403|", "")), (default, (0, "500|", "")),
+                            (default, (35, "000|", "tls")), (default, (28, "200|", "timeout")),
+                            (server.OPTIONAL_COMPONENTS[0], (28, "000|", "timeout")),
+                            (server.DEFAULT_COMPONENTS[-1], (28, "000|", "timeout"))]:
+            with patch.object(server, "run_cmd", return_value=reply) as run:
+                row = server._probe_third_party(*spec)
+            self.assertEqual(run.call_count, 1)
+            self.assertNotIn("retried_timeout", row)
+        with patch.object(server.SHUTDOWN_EVENT, "is_set", return_value=True), \
+                patch.object(server, "run_cmd", return_value=(124, "", "closing")) as run:
+            server._probe_third_party(*default)
+            self.assertEqual(run.call_count, 1)
+
     def test_payment_routes_require_live_transport_evidence_and_redact_nodes(self):
         secret = 'SECRET-NODE-NAME'
         proxies = {secret: {'type': 'Vless', 'server': 'SECRET-SERVER'},

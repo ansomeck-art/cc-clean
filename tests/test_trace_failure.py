@@ -41,6 +41,39 @@ class TraceFailureTests(unittest.TestCase):
         self.assertFalse(result['trace_available'])
         self.assertFalse(result['ok'])
 
+    def test_missing_trace_path_is_distinct_from_an_unknown_network_result(self):
+        rows = []
+        for domain in server.DOMAIN_CONSISTENCY_DOMAINS:
+            missing = domain in {"assets.claude.ai", "downloads.claude.ai"}
+            reply = (True, "<html>not found</html>" if missing else "ip=8.8.8.8\nloc=US\ncolo=IAD",
+                     100, "", {"http_code":404 if missing else 200, "redirects":0})
+            with patch.object(server, 'curl_trace_fetch', return_value=reply):
+                row = server._trace_domain(domain)
+                rows.append(row)
+            if missing:
+                self.assertEqual(row["trace_state"], "missing")
+                self.assertFalse(row["ok"])
+                self.assertTrue(row["reachable"])
+                self.assertIn("404", row["error"])
+                self.assertEqual(server.probe_results.outcome(row, ["completed"]), "partial")
+        check = server.domain_consistency_check(rows, "US")
+        self.assertEqual(check["status"], "INFO")
+        self.assertIn("9/11", check["observed"])
+        self.assertIn("HTTP 无 trace 2 域", check["observed"])
+        self.assertIn("404", check["detail"])
+        rows[1]["loc"] = "CN"
+        self.assertEqual(server.domain_consistency_check(rows, "US")["status"], "FAIL")
+
+    def test_redirects_errors_and_partial_payloads_are_not_missing_paths(self):
+        for code, redirects, body in [(403, 0, ""), (429, 0, ""), (503, 0, ""),
+                                      (404, 1, ""), (404, 0, "loc=US"), (404, 0, "ip=8.8.8.8\nloc=US")]:
+            with self.subTest(code=code, redirects=redirects, body=body), patch.object(server, 'curl_trace_fetch',
+                    return_value=(True, body, 20, '', {"http_code": code, "redirects": redirects})):
+                result = server._trace_domain('assets.claude.ai')
+                self.assertEqual(result["trace_state"], "unavailable")
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["ip"])
+
     def test_bad_partial_private_and_unknown_country_trace_fields_are_not_returned(self):
         for body in ('ip=PRIVATE-ADDRESS\nloc=CN\ncolo=PRIVATE-COLO',
                      'ip=8.8.8.8', 'loc=US', 'warp=off', 'http=http/2',

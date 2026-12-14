@@ -1243,6 +1243,12 @@ select:focus {
 #privacyEvidence strong { text-align:right; }
 .privacy-risk { color:var(--fail-ink); }
 #retryScanSubmit[hidden] { display:none; }
+#exitRecheckPanel:not([hidden]) {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px;
+  margin-top:12px; padding-top:12px; border-top:1px solid var(--border, #dde3ed);
+}
+#exitRecheckResult { flex:1 1 200px; font-size:13px; line-height:1.6; }
+#exitRecheckBtn[hidden] { display:none; }
 @media (max-width:800px) { .scan-verdicts { grid-template-columns:1fr; gap:0; } }
 
 .storage-notice, .probe-results {

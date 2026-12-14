@@ -104,6 +104,19 @@ async function open(h) {
   assert.doesNotMatch(source.slice(source.indexOf('async function runFullScan()'), source.indexOf('  // Event bindings')),
     /refreshCleanupPreview\(|\/api\/cleanup\//);
   {
+    const h = await harness();
+    h.respond = action => action === 'preview' ? preview(1, {
+      process_state:'stopped', running_process_names:[],
+      groups:[{title:'浏览器', items:[{label:'Safari ITP', unit:'records', count:2, disposition:'selected',
+        availability:'ready', availability_detail:'未见占用，执行前会复查 <test>'}]}]
+    }) : undefined;
+    await open(h);
+    assert.match(h.el('cleanupPreviewList').innerHTML, /执行前会复查 &lt;test&gt;/);
+    confirm(h);
+    assert.match(h.el('cleanupConfirmItems').textContent, /Safari ITP.*执行前会复查/);
+    assert.equal(h.count('execute'), 0);
+  }
+  {
     const h = await harness('#cleanupCard');
     h.el('scanBtn').fire();
     await tick();

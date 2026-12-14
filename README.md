@@ -1,6 +1,10 @@
 # Region Guard
 
-本地地区、网络和浏览器环境检查工具。以下说明适用于当前源码。当前构建版本为 3.7.0 build 21。文中的旧版本实测数据仅供追溯，本次验收范围见 [验收记录](docs/ACCEPTANCE.md)。
+本地地区、网络和浏览器环境检查工具。以下说明适用于当前源码。当前构建版本为 3.7.5 build 26。文中的旧版本实测数据仅供追溯，本次验收范围见 [验收记录](docs/ACCEPTANCE.md)。
+
+全面体检先核验出口，再启动其余联网任务。勾选「主动连测 Anthropic 域名」后，只有 claude.ai 出口核验超时且没有收到 HTTP 响应时，才会再试最多两次。连续超时或没有有效的出口信息会显示「未核实」，报告保留暂定状态。主动体检完成后可在「本次环境体检」中单独复测该出口。其他检查沿用原始采样时间，出口变化时需要重新全面扫描。菜单栏同步显示本轮出口状态，复测不会执行进程操作。
+
+体检分别显示网络类型、代理检测和综合名单状态。单独命中 [Blackbox v1](https://blackbox.ipinfo.app/) 会提示复核，无法据此认定代理或家宽。多个数据库对同一出口的时区标注不同时，页面列出各个参考值。默认关键组件首次超时且未收到 HTTP 响应时，最多再发一次相同的只读 HEAD 请求，两次结果均计入本轮报告。
 
 ## 如何理解本次报告
 
@@ -102,6 +106,8 @@ REGIONGUARD_BUILD_ARCH=universal2 ./build-macos-app.sh
 
 确认有效期为 5 分钟。调整范围、刷新、取消后需要重新核对清单。只有另行勾选时才会请求关联应用正常退出，请先保存工作。清理功能不会强制结束应用或系统服务。进程占用或无法核实时跳过相应写入。已执行的变更可能无法恢复，停止后续操作不会撤销之前的操作。
 
+Safari ITP 防追踪库在预览及执行前分别检查 Safari 进程、数据库及配套文件。其他应用正在使用 WebKit 时，未被占用的 Safari ITP 库仍可按确认清单处理。若 Safari 退出时改写了清单中的文件，请在退出后重新预览。数据库仍被占用或状态无法核实时会跳过该项，无需手动终止系统服务。
+
 清理后按复检结果显示完成、保留、失败、跳过和未核实的范围。服务重启或无法确认执行结果时请先预览复核，不要直接重试。以下日常检测的只读说明不包含用户主动确认的本机数据管理操作。
 
 ## 检测、进程保护与隐私边界
@@ -166,7 +172,7 @@ python3 tests/smoke_browser.py
 .venv-filter/bin/python tests/smoke_desktop_window.py
 .venv-filter/bin/python tests/smoke_fast_protection.py
 .venv-filter/bin/python tests/smoke_entrypoint.py
-.venv-filter/bin/python tests/smoke_packaged_macos.py --expected-version 3.7.0 --expected-build 21
+.venv-filter/bin/python tests/smoke_packaged_macos.py --expected-version 3.7.5 --expected-build 26
 ```
 
 单测使用临时目录、模拟系统命令/信号与 loopback HTTP，不请求外网、不改系统。快速保护冒烟测试读取真实内核并对故障状态做逻辑注入，只向其自己创建的可丢弃子进程发送实际终止信号，不终止真实 Claude、不改变网络。结果写入 `build/fast-protection-smoke.json`。Shell/真实包冒烟使用自身隔离状态目录，不改动用户正在运行的旧实例或偏好；会运行所构建的应用和真实浏览器，不切断系统网络。历史和本轮验收范围见 [验收记录](docs/ACCEPTANCE.md)。

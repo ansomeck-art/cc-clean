@@ -167,6 +167,12 @@ class MacWarningScopeTests(unittest.TestCase):
         self.assertIn('不能据此判定账号关联、地区风险或当前网络泄漏', result['detail'])
         self.assertIn('不读取 Cookie 值', result['detail'])
         self.assertNotIn('PRIVATE', json.dumps(result))
+        report = mac.mac_audit_claude_browser_residue(lambda *a, **kw: (0, '', ''), self.home, app_paths=[])
+        item = next(row for row in report['inventory'] if 'itp_domain_count' in row)
+        self.assertEqual(item['itp_domain_count'], 4)
+        self.assertFalse(item['incomplete'])
+        self.assertNotIn('PRIVATE', json.dumps(item))
+        self.assertNotIn('claude.ai', json.dumps(item))
         self.assertEqual(before, (origin.read_bytes(), itp.read_bytes(), history.read_bytes()))
 
     def test_safari_zero_or_unreadable_scope_never_becomes_green(self):

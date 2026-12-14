@@ -118,6 +118,27 @@ class TunObservationTests(unittest.TestCase):
         self.assertIs(result['tun_readable'], True)
         self.assertEqual(result['tun_ips'], [])
 
+    def test_scoped_ipv6_defaults_do_not_identify_a_global_tunnel(self):
+        scoped = 'Internet6:\nDestination Gateway Flags Netif Expire\ndefault fe80::%utun2 UGcIg utun2\n'
+        routes = self.physical_routes + scoped
+        info = self.collect(preferred=(0, self.preferred_physical, ''), routes=(0, routes, ''))
+        self.assertFalse(info["tun_up"])
+        self.assertTrue(info["tun_readable"])
+        self.assertEqual(info["scoped_tun_routes"], 1)
+        self.assertEqual(info["default_routes"], ["default -> en0"])
+        self.assertTrue(self.collect(routes=(0, routes, ""))["tun_up"])
+        for broad in (self.tun_routes, "default PRIVATE-GATEWAY UGSc utun2\n",
+                      "::/1 PRIVATE-GATEWAY UGSc utun2\n8000::/1 PRIVATE-GATEWAY UGSc utun2\n"):
+            with self.subTest(broad=broad):
+                self.assertTrue(self.collect(preferred=(0, self.preferred_physical, ""),
+                                routes=(0, routes+broad, ""))["tun_up"])
+
+    def test_an_unrelated_active_interface_does_not_validate_another_tunnel_route(self):
+        info = self.collect(preferred=(0, self.preferred_physical, ""),
+                            routes=(0, self.tun_routes.replace("utun2", "utun9"), ""))
+        self.assertFalse(info["tun_up"])
+        self.assertFalse(info["tun_readable"])
+
     def test_recognized_empty_route_table_is_distinct_from_unknown_command_output(self):
         result = self.collect(routes=(0, 'Routing tables\nInternet:\nDestination Gateway Flags Netif Expire\n', ''))
         self.assertIs(result['routes_readable'], True)

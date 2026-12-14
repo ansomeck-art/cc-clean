@@ -55,15 +55,22 @@ def status_view(snapshot):
                      or (source.get('id') == 'sentry_scope' and source.get('state') == 'observed')
                      or source.get('limited')) for source in sources) if isinstance(sources, list) else True
     armed = protection.get('enabled') and (protection.get('running') or protection.get('status') == 'error')
+    scan_exit = snapshot.get("scan_exit_state")
+    pulse_unknown = latest.get("exit_unverified_only") is True
     if not snapshot.get('running'):
         state, title = 'gray', '⚪ RG · 待机'
-    elif (armed and protection.get('status') in {'blocked', 'error'}) or snapshot.get('monitor_error') or latest.get('anomaly'):
+    elif ((armed and protection.get('status') in {'blocked', 'error'}) or snapshot.get('monitor_error')
+          or (latest.get('anomaly') and not pulse_unknown) or scan_exit == "mismatch"):
         state, title = 'red', '🔴 RG · 告警'
+    elif scan_exit in {"unverified", "review"} or pulse_unknown:
+        state, title = 'yellow', '🟡 RG · ' + target
     elif (armed and (protection.get('status') != 'safe' or telemetry.get('state') in {'observed', 'unknown', 'checking', 'stopped', 'missing'} or source_gap)) or traffic_gap or not latest or latest.get('wake_detected') or latest.get('latency_ms', 0) > 1200:
         state, title = 'yellow', '🟡 RG · ' + target
+    elif scan_exit == "recovered":
+        state, title = 'blue', '🔵 RG · ' + target
     else:
         state, title = 'green', '🟢 RG · ' + target
-    label = {'gray': '已暂停', 'red': '告警', 'yellow': '复核中', 'green': '正常'}[state]
+    label = {'gray': '已暂停', 'red': '告警', 'yellow': '复核中', 'green': '正常', 'blue':'复测恢复'}[state]
     if state == 'yellow' and telemetry.get('state') == 'missing':
         label = '文件未验证'
     elif state == 'yellow' and source_gap:
@@ -71,6 +78,11 @@ def status_view(snapshot):
     elif state == 'yellow' and traffic_gap:
         label = '连接待观察'
     status = f"后台守护: {label} · {target} ({latest.get('ip', '-')} / {latest.get('colo', '-')} · {latest.get('latency_ms', 0)}ms)"
+    if pulse_unknown:
+        status += " · 心跳出口未核实"
+    if scan_exit:
+        status += {"unverified": " · 体检出口未核实", "review": " · 体检机房待复核",
+                   "mismatch": " · 体检出口或机房异常", "recovered": " · 体检出口复测恢复"}.get(scan_exit, "")
     tunnels = latest.get('utun_ips') or []
     tunnel = ' / '.join(tunnels[:3]) if tunnels else '未确认'
     if armed:

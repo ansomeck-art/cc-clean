@@ -13,8 +13,8 @@ import tempfile
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '3.7.0'
-BUILD = '21'
+VERSION = '3.7.5'
+BUILD = '26'
 ARTIFACTS = {'macos': 'RegionGuard-macOS.dmg', 'windows': 'RegionGuard.exe'}
 PE_MACHINES = {0x014C: 'x86', 0x8664: 'x86_64', 0xAA64: 'arm64'}
 

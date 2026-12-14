@@ -11,7 +11,7 @@ import time
 from scan_diagnostics import current_scan_summary, HISTORICAL_LOG_IDS
 
 SCHEMA = 1
-RULES = "4.1"
+RULES = "4.4"
 TTL = 1800
 CAPACITY = 16
 
@@ -22,7 +22,8 @@ BROWSER = {
     "browser_ipv6_direct": ("浏览器 IPv6 对照", {"unavailable_local": "pass", "consistent": "info", "different": "critical"}),
     "browser_accept_lang": ("浏览器请求语言", {"consistent": "pass", "observed": "info", "secondary": "low", "conflict": "fail"}),
     "browser_nav_lang": ("浏览器脚本语言", {"consistent": "pass", "secondary": "low", "conflict": "fail"}),
-    "browser_timezone": ("浏览器时区", {"consistent": "pass", "offset": "critical", "region": "fail", "clock": "high", "difference": "low"}),
+    "browser_timezone": ("浏览器时区", {"consistent": "pass", "mixed_sources": "info", "offset": "critical",
+                                    "region": "fail", "clock": "high", "difference": "low"}),
     "browser_webrtc": ("浏览器 WebRTC 对照", {"consistent": "pass", "lan": "low", "different": "critical"}),
     "browser_geolocation": ("本地体检页定位权限", {"granted": "critical", "denied": "pass", "prompt": "info"}),
     "browser_intl_format": ("浏览器格式", {"consistent": "pass", "difference": "low"}),
@@ -42,7 +43,13 @@ LABELS = {"cf_trace": "后端出口", "network_mode_consistency": "网络模式"
 REQUIRED = ("cf_trace", "network_mode_consistency", "auto_timezone", "location_services",
             "browser_ip_match", "browser_ipv6_direct", "browser_accept_lang", "browser_nav_lang",
             "browser_timezone", "browser_webrtc", "browser_geolocation")
-GAPS = {"pending": "等待浏览器采样", "timeout": "采样超时", "missing": "缺少结果",
+WEBRTC_GAPS = {"rtc_unsupported": "当前窗口未提供 WebRTC 接口",
+               "rtc_timeout": "WebRTC 候选采集超时",
+               "rtc_failed": "WebRTC 候选采集未完成",
+               "rtc_empty": "采集已结束，未获得可对照的公网候选地址"}
+GAPS = {**WEBRTC_GAPS, "exit_timeout": "出口核验超时", "exit_http": "HTTP 响应未提供有效出口",
+        "exit_unknown": "出口信息未核实", "exit_changed": "出口参考发生变化，请重新全面扫描",
+        "pending": "等待浏览器采样", "timeout": "采样超时", "missing": "缺少结果",
         "unavailable": "无法读取或核对", "conflict": "证据冲突", "failed": "采样中断"}
 BROWSER_BLOCK = {"browser_ip_match", "browser_ipv6_direct", "browser_webrtc", "browser_geolocation",
                  "browser_accept_lang", "browser_nav_lang"}
@@ -82,6 +89,8 @@ def _browser_checks(samples, end, has_reference):
             continue
         if reading is None:
             checks.append(_gap(key, "missing" if end == "complete" else end))
+        elif key == "browser_webrtc" and reading in WEBRTC_GAPS:
+            checks.append(_gap(key, reading))
         elif reading == "unknown" or (key in ("browser_ip_match", "browser_webrtc") and not has_reference):
             checks.append(_gap(key, "unavailable"))
         else:
@@ -94,6 +103,8 @@ def _validate(samples, end):
     if end not in ("complete", "timeout", "failed") or not isinstance(samples, dict):
         raise ValueError("invalid browser sample")
     for key, value in samples.items():
+        if key == "browser_webrtc" and isinstance(value, str) and value in WEBRTC_GAPS:
+            continue
         if key not in BROWSER or not isinstance(value, str) or (value != "unknown" and value not in BROWSER[key][1]):
             raise ValueError("unsupported observation")
 
@@ -172,7 +183,7 @@ def compose(raw, gate_fn, samples=None, end="pending", evidence=()):
     for key in REQUIRED:
         row = by_id[key]
         if (row.get("status") not in ("PASS", "FAIL", "WARN", "INFO")
-                or (key == "cf_trace" and not has_reference)
+                or (key == "cf_trace" and (not has_reference or row.get("requires_full_scan")))
                 or (key == "network_mode_consistency" and row.get("status") == "INFO")):
             code = row.get("reason_code")
             gaps.append(dict(id=key, title=LABELS[key], reason=code if code in GAPS else "unavailable"))
@@ -281,6 +292,61 @@ class Snapshots:
     def discard(self, sid):
         with self.lock:
             self.items.pop(sid, None)
+
+    def exit_state(self, target):
+        """Only a bounded display state leaves the snapshot store. No guard actions."""
+        with self.lock:
+            for item in reversed(self.items.values()):
+                config = item["meta"]["config"]
+                if "final" not in item or config["target"] != target:
+                    continue
+                if item["expires"] <= self.clock():
+                    break
+                checks = item["final"]["categories"].get("ip_reputation", {}).get("checks", [])
+                row = next((c for c in checks if c["id"] == "cf_trace"), {})
+                if row.get("status") == "FAIL":
+                    return "mismatch"
+                if row.get("status") == "UNVERIFIED" or row.get("requires_full_scan"):
+                    return "unverified"
+                if row.get("status") == "WARN":
+                    return "review"
+                if row.get("recovered"):
+                    return "recovered"
+                break
+        return ""
+
+    def recheck_exit(self, identity, revision, refresh, gate_fn):
+        """Recheck one opted-in final snapshot. Never hold the lock during HTTP."""
+        if (not isinstance(identity, dict) or set(identity) != {"scan_id", "window_id", "schema_version", "rules_version"}
+                or type(identity.get("scan_id")) is not str or type(identity.get("schema_version")) is not int):
+            raise ValueError("invalid recheck identity")
+        sid = identity["scan_id"]
+        with self.lock:
+            item = self._get(sid, revision)
+            if ("final" not in item or item.get("rechecking")
+                    or item["meta"]["config"].get("probe_anthropic") is not True
+                    or any(item["meta"][key] != value for key, value in identity.items())):
+                raise Conflict()
+            raw = deepcopy(item["raw"])
+            request = deepcopy(item["request"])
+            item["rechecking"] = True
+        try:
+            refresh(raw)
+            # Old submissions and exports must never silently return a different score.
+            new_sid = secrets.token_hex(16)
+            meta = dict(item["meta"], scan_id=new_sid)
+            raw.update(meta)
+            request["scan_id"] = new_sid
+            final = compose(raw, gate_fn, request["samples"], request["sample_state"])
+            with self.lock:
+                if self._get(sid, revision) is not item:
+                    raise Conflict()
+                self.items.pop(sid)
+                self.items[new_sid] = dict(raw=raw, final=final, meta=meta, request=request, expires=item["expires"])
+                return final
+        finally:
+            with self.lock:
+                item.pop("rechecking", None)
 
     def reserve(self, window, config):
         if not re.fullmatch(r"[a-zA-Z0-9_-]{8,80}", window):

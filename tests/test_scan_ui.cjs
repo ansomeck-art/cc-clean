@@ -107,9 +107,58 @@ function page(input, request) {
       rows.push({id:"browser_geolocation",observed:"prompt", detail:"private data"});
     };
     globalThis.ui = {runFullScan, exportReport, applyPreferences, submitSamples, collectWithDeadline, browserSamples,
+      displayReport, renderClaudeInventory, compareTimezoneSources, recheckExit, webRtcCheck, runWebRtcProbe,
       getReport:()=>lastReport};`;
   vm.runInNewContext(source.replace(boot, inject),context);
-  return {ui:context.ui, el, downloads};
+  return {ui:context.ui, el, downloads, context};
+}
+
+async function testWebRtc() {
+  const {ui, context} = page(fixtures[0]);
+  const blank = {supported:true, complete:true, srflx:[], host:[], mdns:[], relay:[]};
+  const sample = (values, hasReference=true) => {
+    const check = ui.webRtcCheck({...blank, ...values}, ip => ip === "192.0.2.7", hasReference);
+    assert.doesNotMatch(JSON.stringify(check), /192\.0\.2\.|192\.168\./);
+    return ui.browserSamples([check]).browser_webrtc;
+  };
+  context.window = {};
+  assert.equal(sample(await ui.runWebRtcProbe()), "rtc_unsupported");
+  assert.equal(sample({}), "rtc_empty");
+  assert.equal(sample({complete:false, finish:"failed"}), "rtc_failed");
+  assert.equal(sample({srflx:["192.0.2.7"]}, false), "unknown");
+  assert.equal(sample({host:["192.168.0.1"]}), "lan");
+  assert.equal(sample({srflx:["192.0.2.8"], complete:false, finish:"timeout"}), "different");
+  let closed = 0;
+  class Peer {
+    createDataChannel() {}
+    createOffer() {return Promise.resolve({});}
+    setLocalDescription() {
+      this.onicecandidate({candidate:{candidate:"candidate:1 1 udp 111 192.0.2.7 4200 typ srflx"}});
+      this.iceGatheringState = "complete";
+      this.onicegatheringstatechange();
+      this.onicecandidate({candidate:null});
+    }
+    close() { closed++; }
+  }
+  context.window.RTCPeerConnection = Peer;
+  assert.equal(sample(await ui.runWebRtcProbe()), "consistent");
+  assert.equal(closed, 1);
+  context.window.RTCPeerConnection = class extends Peer {
+    setLocalDescription() { this.onicecandidate({candidate:null}); }
+  };
+  assert.equal(sample(await ui.runWebRtcProbe()), "rtc_empty");
+  assert.equal(closed, 2);
+  let timer, cleared = false;
+  context.setTimeout = (fn, ms) => {assert.equal(ms, 10000); timer=fn; return 123;};
+  context.clearTimeout = id => {cleared = id === 123;};
+  context.window.RTCPeerConnection = class extends Peer {
+    createOffer() {return new Promise(() => {});}
+  };
+  const pending = ui.runWebRtcProbe();
+  timer();
+  assert.equal(sample(await pending), "rtc_timeout");
+  assert.equal(closed, 3);
+  assert.equal(cleared, true);
 }
 
 // Exercise the same production renderer and download path for E01–E18.
@@ -194,6 +243,77 @@ async function checkMatrix() {
 }
 
 (async () => {
+  const activeScan = structuredClone(fixtures[0]);
+  for (const report of activeScan.slice(1,3)) {
+    report.config.probe_anthropic = true;
+    report.categories.ip_reputation = {title:"IP",checks:[
+      {id:"cf_trace",title:"出口",status:"UNVERIFIED",observed:"超时",severity:"low"}]};
+  }
+  const exitRequests = [];
+  const manual = page(activeScan, (url, options, respond) => {
+    if (url === "/api/scan/evaluate") return respond(activeScan[2]);
+    if (url === "/api/scan/recheck-exit") {
+      exitRequests.push(JSON.parse(options.body));
+      const revised = structuredClone(activeScan[2]);
+      revised.scan_id = "fresh";
+      revised.exit_recheck_at = "2026-12-14T02:20:00";
+      Object.assign(revised.categories.ip_reputation.checks[0], {status:"INFO",observed:"单项复测成功"});
+      return respond(revised);
+    }
+    return respond(activeScan[1]);
+  });
+  manual.el("probeAnthropicToggle").checked = true;
+  await manual.ui.runFullScan();
+  assert.equal(manual.el("exitRecheckPanel").hidden, false);
+  assert.equal(manual.el("egressBadge").textContent, "出口待核实");
+  await Promise.all([manual.ui.recheckExit(),manual.ui.recheckExit()]);
+  assert.equal(exitRequests.length, 1);
+  assert.deepEqual(Object.keys(exitRequests[0]).sort(),["rules_version","scan_id","schema_version","window_id"]);
+  assert.equal(manual.ui.getReport().scan_id, "fresh");
+  assert.match(manual.el("exitRecheckResult").textContent, /单项复测成功/);
+  assert.equal(manual.el("exportBtn").disabled, false);
+  manual.el("probeAnthropicToggle").checked = false;
+  await manual.ui.recheckExit();
+  assert.equal(exitRequests.length, 1);
+  await testWebRtc();
+  const inventory = page(fixtures[0]);
+  const ny = "America/New_York", chi = "America/Chicago", den = "America/Denver";
+  const compare = (zones, domestic=true) => inventory.ui.compareTimezoneSources(
+    {timezone:zones[0], timezone_candidates:zones}, chi, [ny, chi, den], domestic);
+  assert.equal(compare([ny,chi]).status, "INFO");
+  assert.equal(compare([chi,ny]).status, "INFO");
+  assert.equal(compare([ny,chi]).label, ny+"、"+chi);
+  assert.equal(compare([ny,chi],false).status, "WARN");
+  assert.equal(compare([ny,chi,"Europe/London"]).status, "WARN");
+  assert.equal(compare([ny,den]).status, "WARN");
+  assert.equal(compare([ny]).status, "WARN");
+  assert.equal(compare([chi]).status, "PASS");
+  assert.equal(inventory.ui.browserSamples([{id:"browser_timezone",status:"INFO"}]).browser_timezone, "mixed_sources");
+  const badge = inventory.el("inventoryBadge");
+  const show = rows => inventory.ui.renderClaudeInventory({claude_file_inventory: rows});
+  const safari = {status:"INFO", itp_domain_count:2};
+  show([...Array(17).fill({status:"PASS"}), {status:"INFO"}, safari]);
+  assert.equal(badge.className, "badge info");
+  assert.match(badge.textContent, /19 项.*2 项提示.*17 项通过.*Safari.*2 个域名/);
+  assert.doesNotMatch(badge.textContent, /全部干净/);
+  show([{...safari, incomplete:true}, {status:"UNKNOWN"}]);
+  assert.match(badge.textContent, /2 项未核实.*至少/);
+  show([{status:"FAIL"}, {status:"WARN"}, safari]);
+  assert.equal(badge.className, "badge fail");
+  assert.match(badge.textContent, /1 项高危.*1 项警告.*1 项提示/);
+  show([{status:"PASS"}]);
+  assert.equal(badge.className, "badge pass");
+  assert.equal(badge.textContent, "已查 1 项 · 1 项通过");
+  show([]);
+  assert.equal(badge.className, "badge info");
+  assert.equal(badge.textContent, "清单未核实");
+  const example = structuredClone(fixtures[0][2]);
+  const zone = {id:"browser_timezone", title:"浏览器时区", status:"WARN", severity:"low", observed:"difference"};
+  example.browser_live.checks = [zone];
+  example.deductions = [{...zone, category:"浏览器", points:2}];
+  inventory.ui.displayReport(example, [{...zone, observed:"浏览器 Chicago · IP 参考 New York <test>"}]);
+  assert.match(inventory.el("deductionBody").innerHTML, /Chicago .*New York &lt;test&gt;/);
+  assert.equal(example.deductions[0].observed, "difference");
   await checkMatrix();
   for (const input of fixtures) {
     const [name,,result,share] = input;

@@ -91,6 +91,19 @@ class WarningHistoryTests(unittest.TestCase):
         self.assertEqual(result['status'], 'INFO')
         self.assertIn('零计数不证明账号安全', result['detail'])
 
+    def test_confirmed_missing_files_have_no_historical_errors_to_grade(self):
+        src = self.source()
+        src.update(state="missing", file_count=0, reason_codes=[])
+        telemetry = dict(state="missing", sources=[src])
+        result = self.check(telemetry)
+        self.assertEqual(result["status"], "INFO")
+        self.assertIn("未发现日志文件", result["observed"])
+        self.assertNotIn("权限拒绝 0", result["observed"])
+        for extra in (dict(limited=True), dict(file_count=1), dict(state="unknown"),
+                      dict(diagnostics={"permission_denied": 2}), dict(reason_codes=["telemetry_file_stale"])):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.check(dict(telemetry, sources=[dict(src, **extra)]))["status"], "WARN")
+
     def test_legacy_partial_counts_remain_supported_and_private_values_never_escape(self):
         result = self.check({'sources': [{'id': 'claude_logs', 'diagnostics': {
             'permission_denied': 2, 'http_forbidden_unknown': 1, 'PRIVATE-ID': 'PRIVATE-TOKEN'}}]})

@@ -380,7 +380,8 @@ class ClaudeCleanerTests(unittest.TestCase):
             self.assertEqual(keep.read_text(), "protected")
             self.assertNotIn(str(self.home), json.dumps(response))
 
-    def test_safari_surgical_cleanup_preserves_other_sites_and_clears_audit(self):
+    @patch.object(claude_cleaner, "_mac_path_busy", return_value=False)
+    def test_safari_surgical_cleanup_preserves_other_sites_and_clears_audit(self, _busy):
         wk_base = self.home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData"
         # Unified storage buckets: one risk (claude.ai), one bystander (github.com)
         claude_bucket = wk_base / "Default/aaaa1111/aaaa1111"

@@ -376,6 +376,17 @@ class ReverseReportGuardsTests(unittest.TestCase):
 
     # ── Module 9: Zero-Touch Stealth Pulse & Default Scan (0 Anthropic/CN echo probes) ──
 
+    def test_timezone_reference_must_belong_to_the_measured_exit(self):
+        exit_ip = "192.0.2.1"
+        rows = [dict(status="OK", ip="192.0.2.2", timezone="America/New_York"),
+                dict(status="ERR", ip=exit_ip, timezone="America/New_York"),
+                dict(status="OK", ip=exit_ip, timezone="-05:00")]
+        self.assertEqual(server._egress_timezones(rows, exit_ip), [])
+        rows.append(dict(status="OK", ip=exit_ip, timezone="America/Chicago"))
+        self.assertEqual(server._egress_timezones(rows, exit_ip), ["America/Chicago"])
+        rows.extend([rows[-1], dict(status="OK", ip=exit_ip, timezone="America/New_York")])
+        self.assertEqual(server._egress_timezones(rows, exit_ip), ["America/Chicago", "America/New_York"])
+
     def test_zero_touch_stealth_pulse_and_scan_never_contact_anthropic(self):
         forbidden_substrings = (
             "claude.ai",
@@ -464,7 +475,7 @@ class ReverseReportGuardsTests(unittest.TestCase):
              patch.object(server, "_ntp_probe", return_value={"ok": True, "drift_sec": 0.01}), \
              patch.object(server, "_query_whois", return_value={"countries": ["US"], "org_names": ["ISP"], "netname": "NET", "geofeed": ""}), \
              patch.object(server, "_query_rdns", return_value=""), \
-             patch.object(server, "_query_dnsbl_doh", return_value={"checked": 4, "hits": [], "pbl_residential": False, "spamhaus_ratelimited": False}):
+             patch.object(server, "_query_dnsbl_doh", return_value={"checked": 4, "hits": [], "pbl_listed": False, "spamhaus_ratelimited": False}):
             full_rep = server._run_full_scan("US")
         self.assertTrue(full_rep["stealth_mode"])
         self.assertFalse(full_rep["probe_anthropic"])

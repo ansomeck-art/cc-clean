@@ -21,7 +21,7 @@
   let pulseJumpCount = 0;
   let pulseWakeCount = 0;
   let prefsReady = Promise.resolve();
-  const SCAN_RULES = "4.1";
+  const SCAN_RULES = "4.4";
   let networkModeGate = Promise.resolve();
   let cancelModeDialog = null;
   let cleanupOnly = false;
@@ -248,7 +248,7 @@
 
   function badgeHtml(status) {
     const st = String(status || "INFO").toUpperCase();
-    const cls = st === "PASS" ? "pass" : st === "WARN" ? "warn" : st === "FAIL" ? "fail" : st === "ERR" ? "err" : "info";
+    const cls = st === "PASS" ? "pass" : ["WARN","UNVERIFIED"].includes(st) ? "warn" : st === "FAIL" ? "fail" : st === "ERR" ? "err" : "info";
     return `<span class="badge ${cls}">${st === "UNVERIFIED" ? "未核实" : escapeHtml(st)}</span>`;
   }
 
@@ -278,10 +278,12 @@
       const mdns = new Set();
       const relay = new Set();
       let pc = null;
+      let timer = null;
 
       const done = (complete = false, finish = "failed") => {
         if (finished) return;
         finished = true;
+        if (timer !== null) clearTimeout(timer);
         try {
           if (pc) pc.close();
         } catch (_) {}
@@ -302,12 +304,16 @@
           ],
         });
         pc.createDataChannel("rg-probe");
+        pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === "complete") done(true, "completed");
+        };
         pc.onicecandidate = (evt) => {
-          if (!evt || !evt.candidate) {
-            done(true);
+          if (finished || !evt) return;
+          if (evt.candidate === null) {
+            done(true, "completed");
             return;
           }
-          const cand = evt.candidate.candidate || "";
+          const cand = evt.candidate?.candidate || "";
           const parts = cand.split(/\s+/);
           const addr = parts[4] || "";
           const typIdx = parts.indexOf("typ");
@@ -323,14 +329,34 @@
             host.add(addr);
           }
         };
+        timer = setTimeout(() => done(false, "timeout"), 10000);
         pc.createOffer()
-          .then((offer) => pc.setLocalDescription(offer))
+          .then((offer) => finished ? undefined : pc.setLocalDescription(offer))
           .catch(() => done());
-        setTimeout(() => done(false, "timeout"), 3500);
       } catch (_) {
         done();
       }
     });
+  }
+
+  function webRtcCheck(rtc, isTrustedEgressIp, hasReference) {
+    const base = {id:"browser_webrtc", title:"浏览器 WebRTC ICE 实测", severity:"low",
+      observed:`公网反射候选 ${rtc.srflx.length} 个 · 本机候选 ${rtc.host.length} 个 · mDNS ${rtc.mdns.length} 个`,
+      fix_advice:"", fix_cmd:""};
+    const gap = (reason_code) => ({...base, status:"UNVERIFIED", reason_code});
+    if (!rtc.supported) return gap("rtc_unsupported");
+    if (!hasReference) return gap("unknown");
+    const publicLeaks = rtc.srflx.filter((ip) => !isTrustedEgressIp(ip));
+    if (publicLeaks.length) {
+      return {...base, status:"FAIL", severity:"critical",
+        detail:`有 ${publicLeaks.length} 个公网反射候选与本次出口对照不同，无法由此识别原始地址。`};
+    }
+    if (!rtc.complete) return gap(rtc.finish === "timeout" ? "rtc_timeout" : "rtc_failed");
+    if (rtc.host.some(isPrivateLanIp)) {
+      return {...base, status:"WARN", detail:"本次浏览器采样包含未混淆的局域网地址。"};
+    }
+    if (!rtc.srflx.length) return gap("rtc_empty");
+    return {...base, status:"PASS", detail:"本次采集到的公网反射候选与已核验的出口对照一致。"};
   }
 
   function applyPlatformUi(report) {
@@ -471,6 +497,18 @@
     const groups = [...left, ...Array(missing).fill("0"), ...right];
     if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return s;
     return groups.map((g) => g.padStart(4, "0")).join(":");
+  }
+
+  function compareTimezoneSources(summary, jsTz, targetZones, domesticSplit) {
+    const first = summary?.timezone || "";
+    const zones = new Set([first, ...(Array.isArray(summary?.timezone_candidates)
+      ? summary.timezone_candidates : [])].filter(Boolean));
+    const label = [...zones].join("、") || "未知";
+    if (domesticSplit && zones.size > 1 && zones.has(jsTz) &&
+        [...zones].every(zone => targetZones.includes(zone))) {
+      return {status:"INFO", label};
+    }
+    return {status: first && first !== jsTz ? "WARN" : "PASS", label};
   }
 
   async function runBrowserLiveAudit(targetCode, backendReport, checks = [], tasks = []) {
@@ -682,15 +720,21 @@
     const matchTargetTz = jsTz
       ? (targetCfg.timezones.includes(jsTz) && !isRestrictedTz)
       : (targetCfg.jsOffsets.includes(jsOffset) && !isRestrictedTz);
-    const matchIpTz = !egressTz || jsTz === egressTz;
 
-    const srvUtcMs = Number(hdrs.server_utc_ms || 0);
+    const srvUtcMs = hdrs.server_utc_ms;
     const clientMidMs = (clientBeforeMs + clientAfterMs) / 2;
-    const browserClockDriftSec = srvUtcMs ? Math.round((clientMidMs - srvUtcMs) / 100) / 10 : 0;
+    const browserClockDriftSec = Number.isFinite(srvUtcMs) && srvUtcMs > 0
+      ? Math.round((clientMidMs - srvUtcMs) / 100) / 10 : null;
+    const clockReading = browserClockDriftSec === null ? "未核实" : `${browserClockDriftSec} 秒`;
+    const splitTimezones = backendReport?.categories?.ip_reputation?.checks?.some(
+      row => row.id === "ip_reputation_signals" && row.weak_signals?.includes("domestic_timezone_variation")
+    );
+    const reference = compareTimezoneSources(backendReport?.egress_summary, jsTz, targetCfg.timezones, splitTimezones);
 
     let tzStatus = "PASS";
     let tzSev = "low";
-    let tzDetail = `浏览器时区 ${jsTz}（offset=${jsOffset}）与目标地区及出口 IP 时区 (${egressTz || "-"}) 一致。`;
+    let tzDetail = `浏览器时区 ${jsTz} 符合目标预设。` + (egressTz
+      ? "与选用的 IP 时区参考值一致。" : "未获取到 IP 时区参考值。");
     let tzFix = "";
     if (tzSpoofBroken) {
       tzStatus = "FAIL";
@@ -706,23 +750,28 @@
       tzFix = isWin
         ? "修改 Windows 系统时区为目标地区后务必完整重启浏览器与电脑，否则已打开的浏览器进程会继续缓存旧时区！"
         : "修改系统时区为目标地区后务必完整重启浏览器与 Mac，否则已打开的浏览器进程会继续缓存旧时区！";
-    } else if (Math.abs(browserClockDriftSec) > 5) {
+    } else if (browserClockDriftSec !== null && Math.abs(browserClockDriftSec) > 5) {
       tzStatus = "WARN";
       tzSev = "high";
-      tzDetail = `浏览器 JS 时钟与本机后端 UTC 偏差 ${browserClockDriftSec}s（可能存在时钟劫持插件）。`;
-      tzFix = "关闭可能修改浏览器 Date API 的扩展。";
-    } else if (!matchIpTz) {
+      tzDetail = `浏览器与本机监测服务的读数相差 ${browserClockDriftSec} 秒。`;
+      tzFix = "请复测浏览器和本机服务的时间读数。";
+    } else if (reference.status === "INFO") {
+      tzStatus = "INFO";
+      tzDetail = `浏览器时区 ${jsTz} 符合目标预设，且有同一出口的数据库支持。无需根据单一来源调整系统时区。`;
+    } else if (reference.status === "WARN") {
       tzStatus = "WARN";
       tzSev = "low";
-      tzDetail = `浏览器时区 (${jsTz}) 符合目标预设，但与当前出口 IP 所在时区 (${egressTz}) 不同。`;
-      tzFix = "确认节点城市与系统时区是否匹配。";
+      tzDetail = `浏览器时区 ${jsTz} 符合目标预设，与选用的 IP 时区参考值 ${egressTz} 不同。`;
+      tzFix = "按实际需要设置系统时区。切换时区无法校正时钟偏差。";
     }
+    if (splitTimezones) tzDetail += "多个数据库对同一出口的时区标注有分歧。";
+    tzDetail += "外部授时偏差请查看「本机 UTC 时钟同步误差」。";
     checks.push({
       id: "browser_timezone",
       title: "浏览器 JS 时区、偏移防穿帮与出口 IP 时区对齐",
       status: jsTz ? tzStatus : "UNVERIFIED",
       severity: tzSev,
-      observed: `JS=${jsTz} (offset=${jsOffset}) | IP=${egressTz || "未知"} | 时钟差=${browserClockDriftSec}s`,
+      observed: `浏览器 ${jsTz || "未知"} (offset=${jsOffset}) | IP 参考 ${reference.label}${splitTimezones ? "（来源有分歧）" : ""} | 浏览器与本机服务时差 ${clockReading}`,
       detail: tzDetail,
       fix_advice: tzFix,
       fix_cmd: "",
@@ -732,50 +781,7 @@
     if (tasks[4]) tasks[4].state = "pending";
     const rtc = await runWebRtcProbe();
     if (tasks[4]) tasks[4].state = !rtc.supported ? "skipped" : rtc.complete ? "completed" : rtc.finish || "failed";
-    let rtcStatus = "PASS";
-    let rtcSev = "low";
-    let rtcObs = "无公网 srflx 泄漏";
-    let rtcDetail = "本次 WebRTC 样本未见不同地址。";
-    let rtcFix = "";
-    if (!rtc.supported) {
-      rtcStatus = "UNVERIFIED";
-      rtcObs = "浏览器已禁用 RTCPeerConnection";
-      rtcDetail = "本地页无法使用 WebRTC API，未核实。";
-    } else {
-      const publicLeaks = rtc.srflx.filter((ip) => !isTrustedEgressIp(ip));
-      const lanHosts = rtc.host.filter((ip) => isPrivateLanIp(ip));
-      rtcObs = `srflx=[${rtc.srflx.join(", ") || "无"}] | host=[${rtc.host.join(", ") || "无"}] | mDNS=${rtc.mdns.length}`;
-      if (publicLeaks.length > 0) {
-        rtcStatus = "FAIL";
-        rtcSev = "critical";
-        rtcDetail = `WebRTC 暴露了与已核验代理出口 (${Array.from(trustedProxyIps).length ? [egressIp, egressIpv6].filter(Boolean).join(" / ") : egressIp}) 不同的公网 IP: ${publicLeaks.join(", ")}。这表明本次地址不一致，无法据此确认哪个是原始公网 IP。`;
-        rtcFix = "在浏览器安装 WebRTC 防泄漏设置/扩展，或将 WebRTC ICE 策略限制为 disable_non_proxied_udp。";
-      } else if (lanHosts.length > 0) {
-        rtcStatus = "WARN";
-        rtcDetail = `未见公网 IP 泄漏，但暴露了未混淆的局域网内网 IP (${lanHosts.join(", ")})。`;
-        rtcFix = "建议开启浏览器的 mDNS 本地 IP 混淆或禁用非代理 UDP。";
-      } else if (rtc.srflx.length > 0 && trustedProxyIps.size > 0 && rtc.srflx.every((ip) => isTrustedEgressIp(ip))) {
-        rtcStatus = "PASS";
-        const hasV6 = rtc.srflx.some((ip) => ip.includes(":"));
-        rtcDetail = hasV6
-          ? `WebRTC srflx 双栈出口 (${rtc.srflx.join(", ")}) 均与本次出口对照一致。`
-          : `WebRTC srflx 出口 (${rtc.srflx.join(", ")}) 与代理 TCP 出口完全一致。`;
-      } else {
-        rtcStatus = "PASS";
-        rtcDetail = "本次采样未观察到公网反射候选地址，无法推断其他连接。";
-      }
-    }
-    if (!rtc.complete && rtcStatus !== "FAIL") rtcStatus = "UNVERIFIED";
-    checks.push({
-      id: "browser_webrtc",
-      title: "浏览器 WebRTC ICE 实测防泄漏",
-      status: rtcStatus,
-      severity: rtcSev,
-      observed: rtcObs,
-      detail: rtcDetail,
-      fix_advice: rtcFix,
-      fix_cmd: "",
-    });
+    checks.push(webRtcCheck(rtc, isTrustedEgressIp, Boolean(egressIp)));
 
     // 5. Geolocation Permission State
     let geoState = "unknown";
@@ -1170,9 +1176,11 @@
         browser_ipv6_direct: { PASS: "unavailable_local", INFO: "consistent", FAIL: "different" },
         browser_accept_lang: { PASS: "consistent", WARN: "secondary", INFO: "observed", FAIL: "conflict" },
         browser_nav_lang: { PASS: "consistent", WARN: "secondary", FAIL: "conflict" },
-        browser_timezone: { PASS: "consistent", WARN: c.severity === "high" ? "clock" : "difference",
+        browser_timezone: { PASS: "consistent", INFO: "mixed_sources", WARN: c.severity === "high" ? "clock" : "difference",
           FAIL: c.severity === "critical" ? "offset" : "region" },
-        browser_webrtc: { PASS: "consistent", WARN: "lan", FAIL: "different" },
+        browser_webrtc: { PASS: "consistent", WARN: "lan", FAIL: "different",
+          UNVERIFIED: ["rtc_unsupported", "rtc_empty", "rtc_failed", "rtc_timeout"].includes(c.reason_code)
+            ? c.reason_code : "unknown" },
         browser_intl_format: { PASS: "consistent", WARN: "difference" },
         browser_us_preferences: { PASS: "consistent", WARN: "difference" },
         browser_speech_voices: { PASS: "consistent", INFO: "unavailable", WARN: "difference" },
@@ -1240,10 +1248,14 @@
        "claude_startup_proxy", "claude_oauth_ban_signature"].includes(check.id));
   }
 
-  function renderSummary(report) {
+  function renderSummary(report, browser) {
     const {counts, redline_count: criticalFail, historical_counts: historicalCounts,
       overall_score: score, total_penalty: penalty, grade, provisional, verdict} = report;
-    const viewRow = (d) => ({...d, pts: d.points, catTitle: d.category, critical: d.severity === "critical" && d.status === "FAIL"});
+    const timezone = browser?.checks?.find(row => row.id === "browser_timezone");
+    const viewRow = (d) => ({
+      ...d, pts: d.points, catTitle: d.category, critical: d.severity === "critical" && d.status === "FAIL",
+      observed: d.id === "browser_timezone" && timezone?.status === d.status ? timezone.observed : d.observed
+    });
     const deductions = report.deductions.map(viewRow);
     const historyEntries = report.historical_findings.map(viewRow);
     const historyNote = historyEntries.length
@@ -1319,14 +1331,19 @@
     $("egressIp").textContent = eg.ip || "--";
     const targetCode = report.target ? report.target.code : "SG";
     const badge = $("egressBadge");
-    if (eg.loc && eg.loc === targetCode) {
+    const exit = exitCheck(report);
+    if (!eg.loc || exit?.status === "UNVERIFIED" || exit?.requires_full_scan) {
+      badge.className = "badge warn";
+      badge.textContent = exit?.requires_full_scan ? "需重新全面扫描" : "出口待核实";
+    } else if (eg.loc === targetCode && exit?.status !== "FAIL") {
       badge.className = "badge pass";
       badge.textContent = `CF: ${eg.loc} / ${eg.colo || "-"}`;
     } else {
       badge.className = "badge fail";
       badge.textContent = `CF: ${eg.loc || "?"} / ${eg.colo || "-"}`;
     }
-    $("egressMeta").textContent = `${eg.asn || "未知 ASN"} · 时区: ${eg.timezone || "-"} · rDNS: ${eg.rdns || "无"}`;
+    const zoneLabel = eg.timezone_candidates?.join("、") || eg.timezone || "-";
+    $("egressMeta").textContent = `${eg.asn || "未知 ASN"} · 时区参考 ${zoneLabel} · rDNS: ${eg.rdns || "无"}`;
 
     $("scanTimestamp").textContent = (report.timestamp || "").replace("T", " ");
     $("scanDuration").textContent = `后端耗时 ${report.duration_ms || 0} ms · 目标: ${report.target ? report.target.name : targetCode}`;
@@ -1339,7 +1356,8 @@
       ` · 机构=<span class="mono">${escapeHtml(eg.whois_orgs || "-")}</span>` +
       ` · Geofeed=<span class="mono">${escapeHtml(eg.geofeed || "无")}</span>` +
       ` · rDNS=<span class="mono">${escapeHtml(eg.rdns || "无")}</span>` +
-      ` · IP类型=<span class="mono">${escapeHtml(eg.proxy_type || "-")}</span>` +
+      ` · 网络类型参考=<span class="mono">${escapeHtml(eg.proxy_type || "-")}</span>` +
+      (eg.network_type_source ? `（${escapeHtml(eg.network_type_source)}）` : "") +
       ` · 滥用分=<span class="mono">${escapeHtml(eg.abuser_score || "-")}</span>`;
 
     const rows = report.geoip_matrix || [];
@@ -1377,7 +1395,7 @@
     const domainHtml = rows
       .map((r) => {
         const isCnProbe = r.colo === "CN-test";
-        let st = "ERR";
+        let st = r.trace_state === "unavailable" ? "UNVERIFIED" : "ERR";
         if (r.ok === true && (!r.trace_state || r.trace_state === "verified")) {
           if (isCnProbe) {
             st = r.ip === (report.egress_summary && report.egress_summary.ip) ? "PASS" : "INFO";
@@ -1427,27 +1445,33 @@
   }
 
   function renderClaudeInventory(report) {
-    const rows = report.claude_file_inventory || [];
+    const rows = Array.isArray(report.claude_file_inventory) ? report.claude_file_inventory : [];
     const tbody = $("inventoryBody");
     const badge = $("inventoryBadge");
     if (!tbody) return;
     if (!rows.length) {
+      if (badge) {
+        badge.className = "badge info";
+        badge.textContent = "清单未核实";
+      }
       tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">暂无文件清单数据</td></tr>`;
       return;
     }
-    const failCnt = rows.filter((r) => r.status === "FAIL").length;
-    const warnCnt = rows.filter((r) => r.status === "WARN").length;
     if (badge) {
-      if (failCnt > 0) {
-        badge.className = "badge fail";
-        badge.textContent = `已扫 ${rows.length} 项 · ${failCnt} 项高危残留 / ${warnCnt} 项警告`;
-      } else if (warnCnt > 0) {
-        badge.className = "badge warn";
-        badge.textContent = `已扫 ${rows.length} 项 · ${warnCnt} 项警告`;
-      } else {
-        badge.className = "badge pass";
-        badge.textContent = `已扫 ${rows.length} 项 · 全部干净`;
+      const counts = {FAIL: 0, WARN: 0, INFO: 0, PASS: 0, UNVERIFIED: 0};
+      for (const row of rows) {
+        const status = Object.hasOwnProperty.call(counts, row.status) ? row.status : "UNVERIFIED";
+        counts[row.incomplete && (status === "INFO" || status === "PASS") ? "UNVERIFIED" : status]++;
       }
+      const parts = [`已查 ${rows.length} 项`];
+      for (const [key, label] of [["FAIL", "高危"], ["WARN", "警告"], ["UNVERIFIED", "未核实"], ["INFO", "提示"], ["PASS", "通过"]]) {
+        if (counts[key]) parts.push(`${counts[key]} 项${label}`);
+      }
+      const safari = rows.find(row => Number.isSafeInteger(row.itp_domain_count) && row.itp_domain_count > 0);
+      if (safari) parts.push(`Safari 防跟踪记录${safari.incomplete ? "至少" : ""}涉及 ${safari.itp_domain_count} 个域名`);
+      badge.className = "badge " + (counts.FAIL ? "fail" : counts.WARN ? "warn" :
+        counts.UNVERIFIED || counts.INFO ? "info" : "pass");
+      badge.textContent = parts.join(" · ");
     }
     tbody.innerHTML = rows
       .map((r) => {
@@ -1548,6 +1572,8 @@
     if (expiryTimer !== null) clearTimeout(expiryTimer);
     expiryTimer = null;
     pendingSubmission = lastReport = browserCategory = scanConfig = null;
+    lastBrowserLog = [];
+    if ($("exitRecheckPanel")) $("exitRecheckPanel").hidden = true;
     renderProbeNotice();
     $("exportBtn").disabled = true;
     if ($("probeResults")) $("probeResults").hidden = true;
@@ -1585,7 +1611,7 @@
     return { scan_id, window_id, schema_version, rules_version };
   }
 
-  function checkSnapshot(report, phase) {
+  function checkSnapshot(report, phase, isRecheck = false) {
     const c = report.config;
     const coverage = report.coverage;
     const gate = report.preflight_gate;
@@ -1605,15 +1631,62 @@
         !Array.isArray(report.historical_findings) || !Array.isArray(report.browser_live?.checks) ||
         !Object.hasOwnProperty.call(report, "overall_score") || !Object.hasOwnProperty.call(report, "grade") ||
         !Number.isFinite(report.expires_at) || Date.now() >= report.expires_at * 1000 ||
-        (lastReport && lastReport.scan_id !== report.scan_id)) {
+        (lastReport && (isRecheck
+          ? lastReport.scan_id === report.scan_id || lastReport.window_id !== report.window_id ||
+            lastReport.expires_at !== report.expires_at
+          : lastReport.scan_id !== report.scan_id))) {
       throw Object.assign(new Error("报告版本不兼容或已失效"), {status: 409});
+    }
+  }
+
+  let lastBrowserLog = [];
+  function exitCheck(report) {
+    return report?.categories?.ip_reputation?.checks?.find(row => row.id === "cf_trace");
+  }
+
+  function renderExitRecheck(report) {
+    const panel = $("exitRecheckPanel"), button = $("exitRecheckBtn");
+    if (!panel || !button) return;
+    const check = exitCheck(report);
+    panel.hidden = !check || report.phase !== "FINAL" || report.config?.probe_anthropic !== true;
+    if (panel.hidden) return;
+    button.disabled = false;
+    button.hidden = Boolean(check.requires_full_scan);
+    const timestamp = report.exit_recheck_at?.replace("T", " ");
+    const prefix = timestamp ? `单项复测 ${timestamp} · 其他检查保留原采样时间。` : "";
+    $("exitRecheckResult").textContent = prefix + (check.requires_full_scan
+      ? "出口参考有变化，请重新全面扫描。" : check.observed);
+  }
+
+  async function recheckExit() {
+    const old = lastReport, generation = scanGeneration, button = $("exitRecheckBtn");
+    if (!button || button.disabled || old?.phase !== "FINAL" || !old.config?.probe_anthropic ||
+        !$("probeAnthropicToggle")?.checked || !exitCheck(old) || exitCheck(old).requires_full_scan) return;
+    button.disabled = $("exportBtn").disabled = $("scanBtn").disabled = true;
+    $("exitRecheckResult").textContent = "正在单独核验 claude.ai 出口，超时后最多再试两次…";
+    try {
+      const report = await requestLocalJson("/api/scan/recheck-exit",
+        {method:"POST", headers:postHeaders, body:JSON.stringify(scanIdentity(old))}, 48000);
+      if (generation !== scanGeneration || old !== lastReport) return;
+      checkSnapshot(report, "FINAL", true);
+      displayReport(report, browserCategory?.checks || []);
+      activeScanError = "";
+      renderAlerts();
+    } catch (err) {
+      if (generation !== scanGeneration) return;
+      invalidateReport("复测结果未确认，请重新全面扫描");
+    } finally {
+      if (generation === scanGeneration) {
+        button.disabled = $("exportBtn").disabled = $("scanBtn").disabled = false;
+      }
     }
   }
 
   function displayReport(report, localChecks = []) {
     lastReport = report;
     renderProbeNotice(report);
-    renderProbeResults(report);
+    renderProbeResults(report, lastBrowserLog);
+    renderExitRecheck(report);
     const local = new Map(localChecks.map((row) => [row.id, row]));
     browserCategory = { title: report.browser_live.title, checks: report.browser_live.checks.map((row) => {
       const detail = local.get(row.id);
@@ -1622,7 +1695,7 @@
     }) };
     applyPlatformUi(report);
     renderPreflightGate(report);
-    renderSummary(report);
+    renderSummary(report, browserCategory);
     renderGeoipMatrix(report);
     renderDomainMatrix(report);
     renderClaudeInventory(report);
@@ -1639,8 +1712,8 @@
         {method: "POST", headers: postHeaders, body: job.body}, 8000);
       if (job.generation !== scanGeneration) return;
       checkSnapshot(report, "FINAL");
+      lastBrowserLog = job.browserLog;
       displayReport(report, job.checks);
-      renderProbeResults(report, job.browserLog);
       pendingSubmission = null;
       activeScanError = "";
       $("exportBtn").disabled = false;
@@ -1682,7 +1755,7 @@
     const prefs = confirmedPreferences || {};
     scanConfig = {target, network_mode: prefs.network_mode, revision: prefs.scan_revision, probe_anthropic: active};
     btn.disabled = true;
-    btn.textContent = "正在全面扫描...";
+    btn.textContent = active ? "优先核验 claude.ai 出口…" : "正在全面扫描...";
     activeScanError = "";
     renderAlerts();
     try {
@@ -1690,7 +1763,7 @@
       if (windowId) headers["X-Scan-Window"] = windowId;
       if (prefs.scan_revision != null) headers["X-Scan-Revision"] = String(prefs.scan_revision);
       const report = await requestLocalJson(`/api/scan?target=${encodeURIComponent(target)}${active ? "&probe_anthropic=1" : ""}`,
-        {headers}, 120000);
+        {headers}, active ? 165000 : 120000);
       if (generation !== scanGeneration) return;
       checkSnapshot(report, "PENDING");
       displayReport(report);
@@ -1743,8 +1816,8 @@
       .slice()
       .reverse()
       .map((ev) => {
-        const st = ev.anomaly ? "FAIL" : "PASS";
-        const rowCls = ev.anomaly ? "row-danger" : "";
+        const st = ev.exit_unverified_only ? "UNVERIFIED" : ev.anomaly ? "FAIL" : "PASS";
+        const rowCls = ev.exit_unverified_only ? "row-conflict" : ev.anomaly ? "row-danger" : "";
         const tunTxt = ev.network_mode === "gateway" ? "网关模式" : (ev.utun_up ? "已核实" : "连接或路由未核实");
         const reasonTxt = ev.anomaly_reasons && ev.anomaly_reasons.length ? ev.anomaly_reasons.join("；") : "正常";
         return `<tr class="${rowCls}">
@@ -2107,11 +2180,19 @@
         const guard = data.protection;
         const telemetry = localTelemetryView(guard);
         const protecting = guard && guard.supported && guard.enabled;
-        badge.className = `badge ${protecting && ["blocked", "error"].includes(guard.status) || telemetry.state === "risk" ? "fail"
-          : protecting && guard.running && guard.status === "safe" ? "info" : "warn"}`;
+        const exitState = data.scan_exit_state;
+        const exitLabel = {mismatch:"出口或机房异常", review:"机房待复核", unverified:"出口未核实",
+          recovered:"出口复测恢复"}[exitState];
+        const alarm = (protecting && ["blocked", "error"].includes(guard.status)) ||
+          telemetry.state === "risk" || exitState === "mismatch" || data.monitor_error ||
+          (data.latest?.anomaly && !data.latest.exit_unverified_only);
+        const review = ["unverified", "review"].includes(exitState) || data.latest?.exit_unverified_only ||
+          data.latest?.latency_ms > 1200 || data.latest?.wake_detected;
+        badge.className = `badge ${alarm ? "fail" : !review && protecting && guard.running && guard.status === "safe" ? "info" : "warn"}`;
         const cadence = guard && guard.enabled && guard.running
           ? `本地 ${guard.poll_interval_ms}ms / 公网 ${data.interval_sec || 30}s` : `公网 ${data.interval_sec || 30}s`;
-        badge.textContent = `后台监控中 (${data.target || "US"} · ${cadence} · 关网页继续运行)`;
+        badge.textContent = `后台监控中 (${data.target || "US"} · ${cadence} · 关网页继续运行)` +
+          (exitLabel ? " · 体检" + exitLabel : "");
       }
     } else {
       btn.textContent = "开启后台持续监控";
@@ -2421,6 +2502,7 @@
     return runFullScan();
   });
   $("exportBtn").addEventListener("click", exportReport);
+  if ($("exitRecheckBtn")) $("exitRecheckBtn").addEventListener("click", recheckExit);
   $("monitorToggleBtn").addEventListener("click", toggleMonitor);
   // A preview belongs to one exact set of choices. Submitted operations are
   // tracked separately so an interrupted request can only be queried or stopped.
@@ -2534,7 +2616,8 @@
         const amount = Number.isInteger(item.count) && item.count >= 0 ? item.count + unit : "数量未知";
         const state = item.availability === "busy" ? "已选 · 占用中" :
           item.availability === "unknown" ? "已选 · 占用待核实" : disposition[item.disposition] || "未核实";
-        return `<li><strong>${state}</strong> · ${escapeHtml(item.label)} · ${amount}</li>`;
+        const detail = item.availability_detail ? " · " + escapeHtml(item.availability_detail) : "";
+        return `<li><strong>${state}</strong> · ${escapeHtml(item.label)} · ${amount}${detail}</li>`;
       }).join("");
       return `<div class="cleanup-group"><div class="cleanup-group-head">${escapeHtml(group.title)}</div><ul>${rows}</ul></div>`;
     }).join("");
@@ -2658,7 +2741,8 @@
       for (const item of group.items) {
         if (item.disposition !== "selected") continue;
         const amount = Number.isSafeInteger(item.count) ? item.count + (cleanupUnitLabels[item.unit] || "项") : "数量未知";
-        const note = item.availability === "busy" ? "（占用中，仍被占用将跳过）" :
+        const note = item.availability_detail ? `（${item.availability_detail}）` :
+          item.availability === "busy" ? "（占用中，仍被占用将跳过）" :
           item.availability === "unknown" ? "（占用状态待核实）" : "";
         items.push(`• ${item.label} · ${amount}${note}`);
       }

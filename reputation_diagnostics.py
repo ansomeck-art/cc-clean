@@ -10,7 +10,7 @@ import re
 
 SOURCE_IDS = ("proxycheck", "ip_api", "ipapi_is", "ip2location", "blackbox", "cloudflare_warp")
 SOURCE_LABELS = dict(proxycheck="proxycheck.io", ip_api="ip-api.com", ipapi_is="ipapi.is",
-                     ip2location="IP2Location", blackbox="IPinfo blackbox", cloudflare_warp="Cloudflare WARP")
+                     ip2location="IP2Location", blackbox="Blackbox (ipinfo.app)", cloudflare_warp="Cloudflare WARP")
 NETWORK_TYPES = ("business", "residential", "wireless", "mobile", "hosting", "isp", "unknown", "other")
 MAX_GEOIP_ROWS = 32
 _FOOTER = "第三方分类不是 Cloudflare、Stripe 或 Anthropic 当前封禁、拒绝或内部风控结论。"
@@ -60,7 +60,14 @@ def _combined(values):
     return True if any(value is True for value in values) else False if all(value is False for value in values) else None
 
 
-def _sources(proxycheck, ipapi, ipapi_is, ip2location, blackbox, warp):
+def blackbox_listing(raw):
+    """The /lookup v1 flag covers multiple lists and never identifies the category."""
+    if type(raw) is not str or len(raw) > 8:
+        return "unknown"
+    return {"Y": "listed", "N": "not_listed"}.get(raw.strip(), "unknown")
+
+
+def _sources(proxycheck, ipapi, ipapi_is, ip2location, warp):
     rows = {key: _source(key) for key in SOURCE_IDS}
     if _available(proxycheck):
         value = proxycheck.get("proxy")
@@ -88,9 +95,6 @@ def _sources(proxycheck, ipapi, ipapi_is, ip2location, blackbox, warp):
         # Accept the existing normalized field or the provider's original boolean.
         proxy = _bool(ip2location.get("proxy")) if "proxy" in ip2location else _bool(ip2location.get("is_proxy"))
         rows["ip2location"].update(proxy=_vote(proxy), assessment=_vote(proxy))
-    if type(blackbox) is str and len(blackbox) <= 8 and blackbox.strip().upper() in ("Y", "N"):
-        proxy = blackbox.strip().upper() == "Y"
-        rows["blackbox"].update(proxy=_vote(proxy), assessment=_vote(proxy))
     if type(warp) is str and len(warp) <= 16 and warp.strip().lower() in ("on", "plus", "off"):
         vpn = warp.strip().lower() != "off"
         # off excludes WARP only, not unrelated proxy/VPN services.
@@ -123,8 +127,9 @@ def build_reputation_diagnostics(*, proxycheck=None, ipapi=None, ipapi_is=None, 
                                  asn_hosting=False, registration_mismatch=False, privacy_company_signal=False):
     """Return a make_check-ready projection plus fixed source/weak-signal evidence.
 
-    The historical hard-marker policy is retained for explicit proxycheck/IPinfo
-    blackbox/ipapi.is/WARP markers. A positive ip-api/IP2Location marker remains
+    The hard-marker policy is retained for explicit proxycheck/ipapi.is/WARP
+    markers. A Blackbox v1 listing is a separate, unclassified warning.
+    A positive ip-api/IP2Location marker remains
     WARN, including disagreement with a negative source. Hosting alone is WARN,
     not a proxy vote. Weak heuristics never create WARN or FAIL by themselves.
 
@@ -132,14 +137,15 @@ def build_reputation_diagnostics(*, proxycheck=None, ipapi=None, ipapi_is=None, 
     the legacy empty-string query result should be passed as ``unknown``. Pass
     ``warp=None`` if its public trace failed, instead of assuming ``off``.
     """
-    sources = _sources(proxycheck, ipapi, ipapi_is, ip2location, blackbox, warp)
+    sources = _sources(proxycheck, ipapi, ipapi_is, ip2location, warp)
+    listing = blackbox_listing(blackbox)
     positive = [row["id"] for row in sources if row["assessment"] == "positive"]
     negative = [row["id"] for row in sources if row["assessment"] == "negative"]
-    unknown = [row["id"] for row in sources if row["assessment"] == "unknown"]
+    unknown = [row["id"] for row in sources if row["id"] != "blackbox" and row["assessment"] == "unknown"]
     hosting = [row["id"] for row in sources if row["hosting"] == "positive"]
     abuse = [row["id"] for row in sources if row["abuse"] == "positive"]
     tor = [row["id"] for row in sources if row["tor"] == "positive"]
-    hard = [key for key in ("proxycheck", "blackbox", "ipapi_is", "cloudflare_warp") if key in positive]
+    hard = [key for key in ("proxycheck", "ipapi_is", "cloudflare_warp") if key in positive]
     countries, timezones, limited = _geoip(geoip_rows)
     weak = []
     if any(row["network_type"] == "business" for row in sources):
@@ -160,6 +166,8 @@ def build_reputation_diagnostics(*, proxycheck=None, ipapi=None, ipapi_is=None, 
             weak.append(code)
 
     codes = []
+    if listing == "listed":
+        codes.append("blackbox_listed")
     if positive:
         codes.append("third_party_proxy_positive")
     if positive and negative:
@@ -172,9 +180,9 @@ def build_reputation_diagnostics(*, proxycheck=None, ipapi=None, ipapi_is=None, 
         codes.append("third_party_tor_positive")
     if hard or abuse or tor:
         status, severity = "FAIL", "critical" if abuse or tor else "high"
-    elif positive or hosting:
+    elif positive or hosting or listing == "listed":
         status, severity = "WARN", "low"
-    elif negative and not unknown:
+    elif negative and not unknown and listing == "not_listed":
         status, severity = "PASS", "low"
     else:
         status, severity = "INFO", "low"
@@ -183,14 +191,29 @@ def build_reputation_diagnostics(*, proxycheck=None, ipapi=None, ipapi_is=None, 
     parts = []
     for names, label in ((positive, "代理/VPN/Tor 肯定来源"), (negative, "否定来源"), (unknown, "未知来源")):
         parts.append(label + "：" + ("、".join(SOURCE_LABELS[key] for key in names) if names else "无"))
+    parts.append({
+        "listed": "Blackbox (ipinfo.app) v1 命中综合名单，未提供类别，结果最长可缓存 30 天",
+        "not_listed": "Blackbox v1 未命中综合名单",
+        "unknown": "Blackbox v1 综合名单未核实",
+    }[listing])
+    residential = [SOURCE_LABELS[r["id"]] for r in sources if r["network_type"] == "residential"]
+    if residential:
+        parts.append("、".join(residential) + " 将网络类型标为住宅宽带，实际用途需单独判断")
     if abuse:
         observed = "ipapi.is 报告滥用标记；这是第三方信誉标签"
     elif tor:
         observed = "第三方报告 Tor 出口标记"
     elif positive and negative:
-        observed = "第三方来源意见冲突；保留肯定标记，未把否定来源写成风险来源"
+        marked = "、".join(SOURCE_LABELS[key] for key in positive)
+        observed = (f"来源有分歧 · {marked} 标记为代理或 VPN · "
+                    f"{len(negative)} 家未标记 · {len(unknown)} 家未核实")
     elif positive:
-        observed = "第三方报告代理/VPN/Tor 标记"
+        observed = "、".join(SOURCE_LABELS[key] for key in positive) + " 报告代理/VPN/Tor 标记"
+    elif listing == "listed":
+        observed = (f"Blackbox 命中综合名单，类别未知 · 代理检测 {len(negative)} 家未标记 · "
+                    f"{len(unknown)} 家未核实")
+        if hosting:
+            observed += " · 另有托管标记"
     elif hosting:
         observed = "第三方报告托管/数据中心分类；未据此认定代理"
     elif negative:
@@ -203,7 +226,9 @@ def build_reputation_diagnostics(*, proxycheck=None, ipapi=None, ipapi_is=None, 
         parts.append("滥用标记肯定来源：" + "、".join(SOURCE_LABELS[key] for key in abuse))
     parts.extend(_WEAK_LABELS[code] for code in weak)
     parts.append(_FOOTER)
-    if status in ("WARN", "FAIL"):
+    if listing == "listed" and not (positive or hosting or abuse or tor):
+        advice = "仅凭此记录无法确定代理、VPN 或家宽属性。可向名单提供方核实类别与更新时间。"
+    elif status in ("WARN", "FAIL"):
         advice = "保留来源分歧，核对肯定标记的来源及更新时间；实际访问限制以服务方明确响应为准。"
     elif status == "INFO":
         advice = "待检测来源可用后再核验；缺少结果不等于已确认安全。"
@@ -212,7 +237,8 @@ def build_reputation_diagnostics(*, proxycheck=None, ipapi=None, ipapi_is=None, 
     return dict(id="ip_reputation_signals", title="IP 网络类型与第三方信誉线索", status=status,
                 severity=severity, observed=observed, detail="；".join(parts), fix_advice=advice, fix_cmd="",
                 reason_codes=codes, sources=sources, weak_signals=weak,
-                evidence=dict(positive_source_ids=positive, negative_source_ids=negative, unknown_source_ids=unknown,
+                evidence=dict(blackbox_listing=listing, positive_source_ids=positive,
+                              negative_source_ids=negative, unknown_source_ids=unknown,
                               hosting_source_ids=hosting, abuse_source_ids=abuse, hard_source_ids=hard,
                               source_conflict=bool(positive and negative), countries_observed=len(countries),
                               timezone_variants=len(timezones)),

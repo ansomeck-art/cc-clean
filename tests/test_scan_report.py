@@ -44,6 +44,27 @@ def snapshot(store, window="windowAAA", raw=None):
 
 
 class TestReport(unittest.TestCase):
+    def test_webrtc_gaps_are_distinct_and_never_count_as_verified(self):
+        for reason, description in reports.WEBRTC_GAPS.items():
+            with self.subTest(reason=reason):
+                result = compose(raw_scan(), observations(browser_webrtc=reason))
+                self.check_result(result, 100, "S", "INCOMPLETE")
+                self.assertEqual(result["coverage"]["gaps"][0]["reason"], reason)
+                rtc = next(c for c in result["browser_live"]["checks"] if c["id"] == "browser_webrtc")
+                self.assertEqual((rtc["status"], rtc["observed"]), ("UNVERIFIED", description))
+        for invalid in (dict(browser_ip_match="rtc_timeout"), dict(browser_webrtc="rtc_other"),
+                        dict(browser_webrtc=["rtc_empty"])):
+            with self.assertRaises(ValueError):
+                compose(raw_scan(), observations(**invalid))
+
+    def test_mixed_timezone_sources_are_informational_but_clock_and_region_still_score(self):
+        for reading, expected in (("mixed_sources", "INFO"), ("difference", "WARN"),
+                                  ("clock", "WARN"), ("offset", "FAIL"), ("region", "FAIL")):
+            result = compose(raw_scan(), observations(browser_timezone=reading))
+            zone = next(c for c in result["browser_live"]["checks"] if c["id"] == "browser_timezone")
+            self.assertEqual(zone["status"], expected)
+            self.assertEqual(bool(result["deductions"]), expected != "INFO")
+
     def check_result(self, report, score, grade, gate):
         self.assertEqual((report["overall_score"], report["grade"], report["preflight_gate"]["status"]),
                          (score, grade, gate))

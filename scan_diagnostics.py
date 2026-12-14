@@ -136,6 +136,21 @@ def proxy_latency_check(domain_rows):
     peak = max(durations)
     observed = "完整 HTTP 平均 %.1f ms（峰值 %.1f ms）；有效耗时 %d/%d 项" % (
         avg, peak, len(durations), len(domain_rows))
+    # Subtract consecutive curl timestamps only for complete, single-hop
+    # measurements. Redirects and missing phases make the intervals ambiguous.
+    if avg > 1200 and len(profiles) == len(durations) and all(
+            p["redirects"] == 0 and 0 < p["dns_ms"] <= p["connect_ready_ms"] <= p["tls_ready_ms"]
+            <= p["ttfb_ms"] <= p["total_ms"] for p in profiles):
+        stages = (
+            ("DNS 解析", averages["dns_ms"]),
+            ("连接建立", averages["connect_ready_ms"] - averages["dns_ms"]),
+            ("连接建立至 TLS 就绪", averages["tls_ready_ms"] - averages["connect_ready_ms"]),
+            ("TLS 就绪至首字节", averages["ttfb_ms"] - averages["tls_ready_ms"]),
+            ("首字节至传输结束", averages["total_ms"] - averages["ttfb_ms"]),
+            ("本地启动和调度", averages["local_overhead_ms"]),
+        )
+        label, duration = max(stages, key=lambda pair: pair[1])
+        observed += f" · 平均耗时最长的阶段为{label}（{duration:.1f} ms）"
     if missing:
         limitation += "另有 %d 项未完成或耗时未知，均值仅代表有效样本。" % missing
     if avg > 2500:
@@ -486,6 +501,7 @@ def domain_consistency_check(domain_rows, target_code):
     seen = set()
     verified = set()
     no_trace = set()
+    missing_paths = set()
     unknown_domains = set()
     country_mismatch = set()
     addresses, countries = set(), set()
@@ -535,6 +551,8 @@ def domain_consistency_check(domain_rows, target_code):
                          and row.get("trace_available") is False)
         if state_valid and state != "verified" and missing_flags and absent_fields and absent_flags:
             no_trace.add(domain)
+            if row.get("probe_error_kind") == "trace_not_found":
+                missing_paths.add(domain)
         else:
             unknown_count += 1
             unknown_domains.add(domain)
@@ -566,9 +584,14 @@ def domain_consistency_check(domain_rows, target_code):
         return _check("domain_consistency", title, "WARN", observed, detail,
                       "保留未知，核对公开探测的连通性；本项不自动重试或更改代理配置。", "high")
     if no_trace:
+        paths = ("出口查询路径返回 HTTP 404 的域名为 " + "、".join(sorted(missing_paths)) + "。"
+                 if missing_paths else "")
+        comparison = ("已取得的有效样本中未发现差异。" if len(verified) >= 2
+                      else "可核验的域名不足两个，无法比较出口。")
         return _check("domain_consistency", title, "INFO", observed,
-                      "HTTP 可达但未提供 trace，以下域名出口未知：" + "、".join(sorted(no_trace)) +
-                      "。已返回有效 trace 的样本未发现差异，不能据此声称全部域名已核验。")
+                      paths + ("其他未提供 trace 的域名为 " + "、".join(sorted(no_trace - missing_paths)) + "。"
+                               if no_trace - missing_paths else "") +
+                      "这些域名已响应，但出口仍未知。" + comparison)
     return _check("domain_consistency", title, "PASS", observed,
                   "固定 11 个域名均返回有效 trace，本批样本的公网出口及国家一致，且国家与目标一致。"
                   "该结果不代表所有 Claude 流量或未来连接的覆盖证明。")

@@ -56,7 +56,8 @@ class ReputationDiagnosticsTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 result = diagnose(**kwargs)
                 self.assertEqual(result["status"], "INFO")
-                self.assertEqual(result["counts"]["unknown"], len(SOURCE_IDS))
+                self.assertEqual(result["counts"]["unknown"], len(SOURCE_IDS) - 1)
+                self.assertNotIn("blackbox", result["evidence"]["unknown_source_ids"])
                 self.assertEqual(result["counts"]["positive"], 0)
 
     def test_hosting_only_warn_is_not_a_proxy_hit(self):
@@ -83,7 +84,7 @@ class ReputationDiagnosticsTests(unittest.TestCase):
 
     def test_explicit_existing_hard_proxy_markers_keep_fail_policy(self):
         for kwargs, source_id in (({"proxycheck": {"proxy": "yes", "type": "VPN"}}, "proxycheck"),
-                                  ({"blackbox": "Y"}, "blackbox"), ({"warp": "on"}, "cloudflare_warp"),
+                                  ({"warp": "on"}, "cloudflare_warp"),
                                   ({"warp": "plus"}, "cloudflare_warp"),
                                   ({"ipapi_is": {"status": "OK", "is_proxy": True}}, "ipapi_is"),
                                   ({"ipapi_is": {"status": "OK", "is_vpn": True}}, "ipapi_is")):
@@ -120,6 +121,47 @@ class ReputationDiagnosticsTests(unittest.TestCase):
         result = diagnose(proxycheck={"proxy": "yes"}, ipapi={"status": "OK", "proxy": False})
         self.assertEqual(result["status"], "FAIL")
         self.assertTrue(result["evidence"]["source_conflict"])
+
+    def test_blackbox_listing_with_three_negative_proxy_results_is_an_independent_warning(self):
+        result = diagnose(blackbox="Y", proxycheck={"proxy": "no", "type": "Residential"},
+                          ipapi={"status": "OK", "proxy": False},
+                          ip2location={"status": "OK", "proxy": False}, warp="off")
+        self.assertEqual((result["status"], result["severity"]), ("WARN", "low"))
+        self.assertEqual(result["evidence"]["blackbox_listing"], "listed")
+        self.assertIn("blackbox_listed", result["reason_codes"])
+        self.assertNotIn("third_party_proxy_positive", result["reason_codes"])
+        self.assertFalse(result["evidence"]["source_conflict"])
+        self.assertFalse(result["evidence"]["positive_source_ids"])
+        self.assertFalse(result["evidence"]["hard_source_ids"])
+        self.assertEqual(row(result, "blackbox")["proxy"], "unknown")
+        self.assertIn("Blackbox", result["observed"])
+        self.assertIn("住宅", result["detail"])
+        self.assertIn("3 家未标记", result["observed"])
+        self.assertIn("2 家未核实", result["observed"])
+
+    def test_blackbox_non_hit_and_failures_cannot_clear_proxy_or_imply_conflict(self):
+        for raw, listing in [("N", "not_listed"), ("E", "unknown"), ("", "unknown"),
+                             ("YSECRET", "unknown"), (True, "unknown"), (None, "unknown")]:
+            with self.subTest(raw=raw):
+                result = diagnose(blackbox=raw)
+                self.assertEqual(result["status"], "INFO")
+                self.assertEqual(result["evidence"]["blackbox_listing"], listing)
+                self.assertFalse(result["evidence"]["negative_source_ids"])
+                self.assertNotIn("YSECRET", str(result))
+                flagged = diagnose(blackbox=raw, proxycheck={"proxy": "yes"})
+                self.assertFalse(flagged["evidence"]["source_conflict"])
+                self.assertEqual(flagged["status"], "FAIL")
+
+    def test_blackbox_does_not_mask_explicit_positive_or_invent_proxy_plus_hosting(self):
+        result = diagnose(blackbox="Y", proxycheck={"proxy": "yes"}, ipapi={"proxy": False})
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["evidence"]["positive_source_ids"], ["proxycheck"])
+        self.assertIn("proxycheck.io", result["observed"])
+        self.assertIn("Blackbox", result["detail"])
+        self.assertTrue(result["evidence"]["source_conflict"])
+        self.assertNotIn("third_party_proxy_positive", diagnose(
+            blackbox="Y", ipapi={"hosting": True})["reason_codes"])
+        self.assertEqual(diagnose(blackbox="Y")["status"], "WARN")
 
     def test_ip2location_positive_remains_warn(self):
         for field in ("proxy", "is_proxy"):

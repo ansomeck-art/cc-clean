@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -202,6 +203,146 @@ class CleanupSafety(unittest.TestCase):
                 preview = self.preview()
             self.assertEqual(preview["groups"][0]["items"][0]["availability"], expected)
             self.assertTrue(self.cache.exists())
+
+    def itp_fixture(self, safari=False, quit_allowed=False):
+        path = self.home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Default/ResourceLoadStatistics/observations.db"
+        path.parent.mkdir(parents=True)
+        db = sqlite3.connect(str(path))
+        try:
+            db.execute("CREATE TABLE ObservedDomains (domainID INTEGER PRIMARY KEY, registrableDomain TEXT)")
+            db.executemany("INSERT INTO ObservedDomains VALUES (?,?)",
+                           [(1, "claude.ai"), (2, "anthropic.com"), (3, "keep.example")])
+            db.commit()
+        finally:
+            db.close()
+        apps = ["com.apple.WebKit.Networking", "cookied"]
+        if safari:
+            apps.append("Safari")
+        quit_requests = []
+        uid = getattr(os, "getuid", lambda: 0)()
+
+        def runner(cmd, timeout):
+            if cmd[0] == "/bin/ps":
+                lines = [f"{914001 + i} {uid} /test/{name}" for i, name in enumerate(apps)]
+                return 0, "\n".join(lines), ""
+            if cmd[0] == "/usr/bin/osascript":
+                quit_requests.append(cmd[-1])
+                apps.remove("Safari")
+            return 0, "", ""
+
+        self.options.update(include_browsers=True, authorized=["browser"], allow_quit=quit_allowed, run_cmd_fn=runner)
+        return path, apps, quit_requests
+
+    def test_itp_quit_does_not_require_stopping_unrelated_webkit(self):
+        path, apps, requests = self.itp_fixture(safari=True, quit_allowed=True)
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            preview = self.preview()
+            self.assertEqual(preview["running_process_names"], ["Safari"])
+            self.assertEqual(preview["groups"][0]["items"][0]["availability"], "busy")
+            result = self.execute(preview)
+        self.assertEqual(result["status"], "DONE", result)
+        self.assertEqual(result["units"]["records"], 2)
+        self.assertEqual(result["exited_apps"], ["Safari"])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(apps, ["com.apple.WebKit.Networking", "cookied"])
+        db = sqlite3.connect(str(path))
+        try:
+            self.assertEqual(db.execute("SELECT domainID FROM ObservedDomains").fetchall(), [(3,)])
+        finally:
+            db.close()
+
+    def test_itp_rechecks_occupancy_and_refuses_unknown_or_reopened_browser(self):
+        path, apps, requests = self.itp_fixture()
+        before = path.read_bytes()
+        for state, label in ((True, "占用"), (None, "无法核实")):
+            with self.subTest(state=state), patch.object(cleaner, "_mac_path_busy", return_value=False) as check:
+                preview = self.preview()
+                row = preview["groups"][0]["items"][0]
+                self.assertEqual(row["availability"], "ready")
+                self.assertIn("执行前", row["availability_detail"])
+                check.return_value = state
+                result = self.execute(preview)
+                self.assertEqual(result["status"], "SKIPPED")
+                self.assertIn(label, result["failed_items"][0]["reason"])
+                self.assertNotIn(str(self.home), str(result))
+                self.assertEqual(path.read_bytes(), before)
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            preview = self.preview()
+            apps.append("Safari")
+            self.assertEqual(self.execute(preview)["status"], "RECONFIRM")
+            self.assertEqual(self.execute(self.preview())["status"], "SKIPPED")
+        self.assertEqual(requests, [])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_itp_shared_processes_still_block_other_storage(self):
+        path, _, _ = self.itp_fixture()
+        origin = path.parent.parent / "A/B/origin"
+        self.touch(origin).write_bytes(b"\x00https\x00claude.ai\x00")
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            result = self.execute(self.preview())
+        self.assertEqual(result["status"], "PARTIAL_SKIPPED")
+        self.assertEqual(result["units"]["records"], 2)
+        self.assertTrue(origin.exists())
+
+    def test_itp_release_after_quit_rechecks_the_database_and_browser(self):
+        path, apps, _ = self.itp_fixture(safari=True, quit_allowed=True)
+        before = path.read_bytes()
+        observations = iter([True, False])
+
+        def releasing(_path):
+            busy = next(observations)
+            if not busy:
+                apps.append("Safari")
+            return busy
+
+        with patch.object(cleaner, "_mac_path_busy", side_effect=releasing):
+            result = self.execute(self.preview())
+        self.assertEqual(result["status"], "SKIPPED")
+        self.assertIn("Safari", result["failed_items"][0]["reason"])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_itp_busy_sqlite_and_changed_selection_are_preserved(self):
+        path, _, _ = self.itp_fixture()
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            db = sqlite3.connect(str(path))
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                result = self.execute(self.preview())
+                self.assertEqual(result["status"], "SKIPPED")
+                self.assertIn("占用", result["failed_items"][0]["reason"])
+            finally:
+                db.close()
+            item = dict(_real_path=path, _browser_procs=("Safari",), _sqlite_op="safari_itp", record_count=1)
+            before = path.read_bytes()
+            self.assertEqual(cleaner._execute_browser_sqlite_clean(item, [self.home]), (False, "itp_changed"))
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_itp_sidecar_occupancy_and_invalid_links_do_not_allow_writes(self):
+        path, _, _ = self.itp_fixture()
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            side = Path(str(path) + suffix)
+            if suffix:
+                self.touch(side)
+            with self.subTest(suffix=suffix), patch.object(cleaner, "_mac_path_busy", side_effect=lambda p: p == side):
+                self.assertEqual(cleaner._itp_availability(path)[0], "busy")
+            if suffix:
+                side.unlink()
+        try:
+            Path(str(path) + "-shm").symlink_to(path)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            self.assertEqual(cleaner._itp_availability(path)[0], "unknown")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS file reference check")
+    def test_itp_native_reference_check_on_disposable_database(self):
+        path, _, _ = self.itp_fixture()
+        with path.open("rb"):
+            self.assertIs(cleaner._mac_path_busy(path), True)
+            self.assertEqual(self.execute(self.preview())["status"], "SKIPPED")
+        self.assertIs(cleaner._mac_path_busy(path), False)
+        self.assertIsNone(cleaner._mac_path_busy(path.parent / "missing.db"))
+        self.assertEqual(self.execute(self.preview())["status"], "DONE")
 
     def test_safari_denied_format_error_and_empty(self):
         self.options.update(include_browsers=True)

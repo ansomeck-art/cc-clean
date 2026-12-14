@@ -435,6 +435,52 @@ def _delete_batches(cursor, statement, values):
         cursor.execute(statement.replace("{ids}", ",".join("?" for _ in batch)), batch)
 
 
+def _is_safari_itp(item):
+    # Orion shares the SQL operation but has its own browser and storage.
+    return item.get("_sqlite_op") == "safari_itp" and "Safari" in item.get("_browser_procs", ())
+
+
+def _mac_path_busy(path: Path) -> Optional[bool]:
+    """Darwin proc_listpidspath returns bytes, or -1 on error. Never expose PIDs."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes as c
+    try:
+        lookup = c.CDLL("/usr/lib/libproc.dylib").proc_listpidspath
+        lookup.argtypes = [c.c_uint32, c.c_uint32, c.c_char_p, c.c_uint32, c.c_void_p, c.c_int]
+        lookup.restype = c.c_int
+        pids = (c.c_int * 256)()
+        # PROC_ALL_PIDS, exact file, including event-only references.
+        size = lookup(1, 0, os.fsencode(path), 0, pids, c.sizeof(pids))
+        if 0 <= size <= c.sizeof(pids) and size % c.sizeof(c.c_int) == 0:
+            return size > 0
+    except (AttributeError, OSError, ValueError, c.ArgumentError):
+        pass
+    return None
+
+
+def _itp_availability(path: Path) -> Tuple[str, str]:
+    unknown = ("unknown", "无法核实 Safari 防追踪库的占用状态，将保留该项，请重新预览")
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        part = Path(str(path) + suffix)
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            if suffix:
+                continue
+            return unknown
+        except OSError:
+            return unknown
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return unknown
+        busy = _mac_path_busy(part)
+        if busy is None:
+            return unknown
+        if busy:
+            return "busy", "Safari 防追踪库或其配套文件仍被占用，请稍后重新预览"
+    return "ready", "防追踪库及配套文件未见占用，执行前会复查"
+
+
 def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
     db_path: Path = item["_real_path"]
     op: str = item["_sqlite_op"]
@@ -443,13 +489,17 @@ def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[
     if not _is_within_boundary(db_path, allowed_roots):
         return False, "boundary_rejected"
     try:
-        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=rw", uri=True, timeout=4)
+        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=rw", uri=True,
+                               timeout=0 if _is_safari_itp(item) else 4)
         try:
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.cursor()
             if op == "safari_itp":
                 rows = cur.execute("SELECT domainID, registrableDomain FROM ObservedDomains").fetchall()
                 bad_ids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                if _is_safari_itp(item) and len(bad_ids) != item.get("record_count"):
+                    conn.rollback()
+                    return False, "itp_changed"
                 if bad_ids:
                     tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
                     for tbl in tables:
@@ -769,7 +819,9 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                         "record_count": icnt,
                         "_real_path": itp_db,
                         "_sqlite_op": "safari_itp",
-                        "_browser_procs": procs,
+                        # WebKit networking and cookied are shared across apps.
+                        # Check the database itself in addition to the Safari GUI.
+                        "_browser_procs": ("Safari",) if label_prefix == "Safari" else procs,
                     })
 
     # Safari Cookies.binarycookies
@@ -1460,7 +1512,7 @@ def _browser_uncertain(item, gaps):
             or ("orion" in gaps and "Orion" in owners))
 
 
-def _inventory(scope, runner):
+def _inventory(scope, runner, *, preview=False):
     plat, home, tmp, opts = scope
     cli, keychain, browsers, auth, _ = opts
     roots = _roots(plat, home, tmp)
@@ -1527,6 +1579,11 @@ def _inventory(scope, runner):
         if entry["disposition"] == "selected":
             row["availability"] = ("unknown" if running is None else
                                    "busy" if active & entry["_owners"] else "ready")
+            if preview and _is_safari_itp(entry):
+                if row["availability"] == "ready":
+                    row["availability"], row["availability_detail"] = _itp_availability(entry["_real_path"])
+                elif row["availability"] == "busy":
+                    row["availability_detail"] = "Safari 正在运行，退出后仍需复查数据库占用"
     manifest = sorted(repr((_key(i), i["_stamp"], i["_category"], i["disposition"], i["count"],
                             sorted(i["_owners"]))) for i in items)
     digest = hashlib.sha256(repr((manifest, sorted(gaps))).encode()).digest()
@@ -1568,7 +1625,7 @@ def preview_cleanup(include_cli=None, include_keychain=None, include_browsers=No
                     platform_name=None, run_cmd_fn=None):
     scope = _scope(include_cli, include_keychain, include_browsers, authorized, allow_quit,
                    home, tmpdir, platform_name)
-    public, selected, digest, running, _, _ = _inventory(scope, run_cmd_fn or _default_run_cmd)
+    public, selected, digest, running, _, _ = _inventory(scope, run_cmd_fn or _default_run_cmd, preview=True)
     public["expires_in_sec"] = confirmations.TTL
     public["confirm_token"] = (confirmations.issue(scope, _bind(digest, running)) if selected else None)
     return public
@@ -1630,10 +1687,17 @@ def _execute(ticket, runner):
         return stop("清单或进程已变化，未执行，请重新预览")
     if ticket.cancel.is_set():
         return stop("已取消，未执行")
+    release_until = 0
     if running and opts[-1]:
         owners = {n for i in selected for n in i["_owners"]}
         requested = _request_exit(plat, {p: n for p, n in running.items() if n in owners}, runner, ticket.cancel)
         if requested:
+            if "Safari" in requested and any(_is_safari_itp(i) for i in selected):
+                # A normal quit can return while Safari is still releasing its files.
+                release_until = time.monotonic() + 2
+                while time.monotonic() < release_until and _processes(plat, {"Safari"}, runner):
+                    if ticket.cancel.wait(0.15):
+                        break
             _, _, new_digest, current, _, _ = _inventory(scope, runner)
             if current is not None:
                 exited.extend(sorted(requested - set(current.values())))
@@ -1650,11 +1714,29 @@ def _execute(ticket, runner):
             break
         current = _processes(plat, item["_owners"], runner)
         if current is None or running is None or current:
+            reason = ("进程状态未知" if current is None or running is None else
+                      "Safari 仍在运行，请退出后重新预览" if _is_safari_itp(item) else "应用或后台服务仍在运行")
             counts["skipped"] += 1
-            problems.append(dict(label=item["label"], reason="进程状态未知" if current is None or running is None else "应用或后台服务仍在运行"))
+            problems.append(dict(label=item["label"], reason=reason))
             continue
         try:
             same = _stamp(item, roots) == item["_stamp"]
+            if same and _is_safari_itp(item):
+                state, detail = _itp_availability(item["_real_path"])
+                while state == "busy" and time.monotonic() < release_until and not ticket.cancel.wait(0.15):
+                    state, detail = _itp_availability(item["_real_path"])
+                if state != "ready":
+                    counts["skipped"] += 1
+                    problems.append(dict(label=item["label"], reason=detail))
+                    continue
+                # The file and the foreground process can both change while waiting.
+                current = _processes(plat, item["_owners"], runner)
+                if current is None or current:
+                    counts["skipped"] += 1
+                    reason = "Safari 已重新启动，请退出后重新预览" if current else "无法确认 Safari 是否已退出，请重新预览"
+                    problems.append(dict(label=item["label"], reason=reason))
+                    continue
+                same = _stamp(item, roots) == item["_stamp"]
         except (ValueError, OSError):
             same = False
         if not same or ticket.cancel.is_set():
@@ -1668,9 +1750,12 @@ def _execute(ticket, runner):
         if ok and reason != "already_absent":
             pending.append(item)
         else:
-            key = ("skipped" if reason == "busy" else "unverified" if reason in {
+            key = ("skipped" if reason in {"busy", "itp_changed"} else "unverified" if reason in {
                 "already_absent", "permission_denied", "执行异常，结果未知"} else "failed")
             counts[key] += 1
+            if _is_safari_itp(item):
+                reason = {"busy": "Safari 防追踪库正被占用，请稍后重新预览",
+                          "itp_changed": "防追踪库中的记录已变化，请重新预览"}.get(reason, reason)
             problems.append(dict(label=item["label"], reason=reason))
     if pending:
         # Compare each effect to fresh reads, never infer success from an empty failed scan.

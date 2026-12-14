@@ -186,23 +186,34 @@ def mac_check_tun_details(run_cmd_fn):
                 pass
     interfaces_readable = bool(if_rc == 0 and interface_count)
     defaults = []
+    routed_tuns = set()
+    scoped_tun_routes = 0
     route_format_known = False
     broad_route_unknown = False
     for line in routes.splitlines():
         cols = line.split()
         if cols and cols[0] == "Destination" and "Gateway" in cols and "Netif" in cols:
             route_format_known = True
-        if cols and cols[0] in {"default", "::/0", "0/1", "128.0/1", "0.0.0.0/1", "128.0.0.0/1"}:
+        if cols and cols[0] in {"default", "::/0", "0.0.0.0/0", "0/1", "128.0/1",
+                               "0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}:
             interfaces = [c for c in cols[2:] if re.fullmatch(r"(?:en|utun|bridge|vmnet)\d+", c)]
-            if interfaces:
+            if interfaces and len(cols) >= 4:
                 route_format_known = True
+                if interfaces[0].startswith("utun"):
+                    # Darwin netstat uses I for RTF_IFSCOPE. An interface-scoped
+                    # default alone does not establish a system-wide route.
+                    if "I" in cols[2]:
+                        scoped_tun_routes += 1
+                        continue
+                    routed_tuns.add(interfaces[0])
                 defaults.append(cols[0] + " -> " + interfaces[0])
             else:
                 broad_route_unknown = True
     routes_readable = bool(route_rc == 0 and route_format_known and not broad_route_unknown)
-    routed = any("utun" in line for line in defaults)
     physical_primary = any(not iface.startswith("utun") for iface in primaries.values())
-    tun_up = bool(utuns and (routed or any(i.startswith("utun") for i in primaries.values())))
+    tun_up = bool(set(utuns).intersection(routed_tuns.union(primaries.values())))
+    if utuns and routed_tuns.difference(utuns):
+        routes_readable = False
     # A positive active-interface + routing observation survives failure of
     # the other routing source.  A negative result requires all three reads;
     # existing bool/tuple callers remain compatible and new callers can use
@@ -226,6 +237,7 @@ def mac_check_tun_details(run_cmd_fn):
         checks.append(check("mac_vm_bridge", "Cowork / 虚拟机桥接接口", "INFO", " / ".join(bridges),
                             "VM 启动失败可能记录 lam_vm_startup_failed 与 vpn_active；请保留严格路由并自行审阅 VM 兼容性。"))
     return dict(tun_up=tun_up, tun_ips=utuns, default_routes=defaults, global_v6=global_v6,
+                scoped_tun_routes=scoped_tun_routes,
                 primary_interfaces=primaries, checks=checks, tun_readable=tun_readable,
                 interfaces_readable=interfaces_readable, routes_readable=routes_readable,
                 preferred_route_readable=preferred_route_readable)
@@ -930,9 +942,13 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     home = _home(home)
     checks, inventory = [], []
     cdir = home / "Library/Application Support/Claude"
-    def inv(name, path, purpose, observed, status="WARN", module="Claude Desktop"):
+    def inv(name, path, purpose, observed, status="WARN", module="Claude Desktop", *, safari_metadata=None):
         # Paths are fixed templates only, never user profile names or discovered filenames.
-        inventory.append(dict(module=module, name=name, path=path, purpose=purpose, observed=observed, status=status))
+        item = dict(module=module, name=name, path=path, purpose=purpose, observed=observed, status=status)
+        if safari_metadata is not None:
+            item["itp_domain_count"] = len(safari_metadata["itp_domains"])
+            item["incomplete"] = any(safari_metadata[k] for k in ("denied", "errors", "limited"))
+        inventory.append(item)
     versions, version_error = [], False
     for app in (app_paths if app_paths is not None else (Path("/Applications/Claude.app"), home / "Applications/Claude.app")):
         try:
@@ -1155,7 +1171,9 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
             inv("Claude Code " + name, "~/" + name, "只检查路径存在性", "未知", "INFO", "Claude Code")
     safari = scan_safari(home)
     checks.append(check("safari_residue", "Safari 全 Profile 与 ITP / 历史域名", safari["status"], safari["observed"], safari["detail"]))
-    inv("Safari Default / Custom Profiles", "~/Library/Containers/com.apple.Safari/.../WebsiteData/{Default,Custom/*}", "所有配置档的 origin / ITP 域名", safari["observed"], safari["status"], "Safari & 浏览器")
+    inv("Safari Default / Custom Profiles", "~/Library/Containers/com.apple.Safari/.../WebsiteData/{Default,Custom/*}",
+        "ITP 记录防跟踪域名，无法据此判断登录状态", safari["observed"], safari["status"],
+        "Safari & 浏览器", safari_metadata=safari)
     for name, relative in (
         ("Chrome", "Google/Chrome"), ("Canary", "Google/Chrome Canary"), ("Arc", "Arc"),
         ("Brave", "BraveSoftware/Brave-Browser"), ("Edge", "Microsoft Edge"),

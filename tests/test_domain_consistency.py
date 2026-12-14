@@ -78,7 +78,10 @@ class DomainConsistencyTests(unittest.TestCase):
 
     def test_all_http_missing_trace_is_info_not_false_fail(self):
         rows = [self.missing(domain) for domain in DOMAIN_CONSISTENCY_DOMAINS]
-        self.assertEqual(self.check(rows)['status'], 'INFO')
+        for count in (0, 1):
+            result = self.check(self.rows()[:count] + rows[count:])
+            self.assertEqual(result['status'], 'INFO')
+            self.assertIn('无法比较出口', result['detail'])
 
     def test_legacy_missing_trace_with_default_fields_is_info(self):
         rows = self.rows()

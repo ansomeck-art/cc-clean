@@ -50,7 +50,7 @@ import secrets
 from scan_diagnostics import (DOMAIN_CONSISTENCY_DOMAINS, domain_consistency_check, edns_check,
                               mac_killswitch_check, proxy_latency_check,
                               geoip_consistency_check)
-from reputation_diagnostics import build_reputation_diagnostics
+from reputation_diagnostics import blackbox_listing, build_reputation_diagnostics
 from probe_timing import TIMING_MARKER, parse_curl_timing
 from audit_common import count_log_tail, safe_parse_clash_yaml, safe_parse_surge_conf, inspect_telemetry
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -760,7 +760,7 @@ def _query_ripe_prefix(ip: str) -> Dict[str, Any]:
 
 def _query_blackbox(ip: str) -> str:
     ok, body, _, _ = curl_fetch(f"https://blackbox.ipinfo.app/lookup/{urllib.parse.quote(ip)}", timeout=5)
-    return body.strip() if ok else ""
+    return body.strip() if ok and blackbox_listing(body) != "unknown" else ""
 
 
 def _query_proxycheck(ip: str) -> Dict[str, Any]:
@@ -771,18 +771,32 @@ def _query_proxycheck(ip: str) -> Dict[str, Any]:
     return {}
 
 
+def _same_egress_ip(address, egress_ip):
+    if type(address) is not str or type(egress_ip) is not str:
+        return False
+    try:
+        return ipaddress.ip_address(address) == ipaddress.ip_address(egress_ip)
+    except (ValueError, TypeError):
+        return False
+
+
 def _reputation_geoip_for_egress(row, egress_ip):
     """A provider result for another destination cannot vote on this exit."""
-    if not isinstance(row, dict) or row.get('status') != 'OK':
-        return {'status': 'ERR'}
-    if type(row.get('ip')) is not str or type(egress_ip) is not str:
-        return {'status': 'ERR'}
-    try:
-        if ipaddress.ip_address(row.get('ip')) == ipaddress.ip_address(egress_ip):
-            return row
-    except (ValueError, TypeError):
-        pass
+    if isinstance(row, dict) and row.get("status") == "OK" and _same_egress_ip(row.get("ip"), egress_ip):
+        return row
     return {'status': 'ERR'}
+
+
+def _egress_timezones(geoip_rows, egress_ip):
+    """Keep all distinct same-address named zones, preserving provider priority."""
+    zones = []
+    for row in geoip_rows:
+        zone = _reputation_geoip_for_egress(row, egress_ip).get("timezone")
+        if (isinstance(zone, str) and len(zone) <= 128
+                and re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){1,3}", zone)):
+            if zone not in zones:
+                zones.append(zone)
+    return zones
 
 
 def _query_whois(ip: str) -> Dict[str, Any]:
@@ -901,7 +915,7 @@ def _query_rdns(ip: str) -> str:
 
 def _query_dnsbl_doh(ip: str) -> Dict[str, Any]:
     if not re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", ip):
-        return {"checked": 0, "hits": [], "pbl_residential": False, "spamhaus_ratelimited": False}
+        return {"checked": 0, "hits": [], "pbl_listed": False, "spamhaus_ratelimited": False}
     rev = ".".join(reversed(ip.split(".")))
     zones = [
         "zen.spamhaus.org",
@@ -911,41 +925,77 @@ def _query_dnsbl_doh(ip: str) -> Dict[str, Any]:
     ]
     hits: List[str] = []
     checked = 0
-    pbl_res = False
+    pbl_listed = False
     sh_ratelimit = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as subpool:
         futs = {z: subpool.submit(_doh_query, f"{rev}.{z}", "A", 5) for z in zones}
         for z, fut in futs.items():
             ok, data = fut.result()
-            if not ok:
+            if not ok or type(data.get("Status")) is not int or data["Status"] not in (0, 3):
                 continue
-            checked += 1
+            answers = data.get("Answer", [])
+            if not isinstance(answers, list) or data.get("TC"):
+                continue
             ans_ips = [
                 str(a.get("data", "")).strip()
-                for a in (data.get("Answer") or [])
+                for a in answers
                 if isinstance(a, dict) and a.get("type") == 1 and a.get("data")
             ]
-            if not ans_ips:
-                continue
+            # A blocked resolver or malformed answer provides no negative evidence.
+            codes = [a for a in ans_ips if re.fullmatch(r"127[.]0[.]0[.][0-9]{1,3}", a)
+                     and 0 < int(a.rsplit(".", 1)[1]) <= 255]
+            if not answers or (data["Status"] == 0 and len(codes) == len(answers)):
+                checked += 1
             if z == "zen.spamhaus.org":
                 if any(a.startswith("127.255.255.") for a in ans_ips):
                     sh_ratelimit = True
-                    continue
-                if any(a in {"127.0.0.10", "127.0.0.11"} for a in ans_ips):
-                    pbl_res = True
-                real_sh = [a for a in ans_ips if a.startswith("127.0.0.") and a not in {"127.0.0.10", "127.0.0.11"}]
-                if real_sh:
-                    hits.append(f"{z}({','.join(real_sh)})")
-            else:
-                real_hits = [a for a in ans_ips if a.startswith("127.0.0.")]
-                if real_hits:
-                    hits.append(f"{z}({','.join(real_hits)})")
+                policy = {"127.0.0.10", "127.0.0.11"}
+                pbl_listed = any(a in policy for a in codes)
+                codes = [a for a in codes if a not in policy]
+            if codes:
+                hits.append(f"{z}({','.join(codes)})")
     return {
         "checked": checked,
         "hits": hits,
-        "pbl_residential": pbl_res,
+        "pbl_listed": pbl_listed,
         "spamhaus_ratelimited": sh_ratelimit,
     }
+
+
+def _blacklist_check(egress_ip, dnsbl, mullvad, same_ip_is):
+    """Count only completed lookups for this exit, with policy-only PBL separate."""
+    if not isinstance(mullvad, dict) or not _same_egress_ip(mullvad.get("ip"), egress_ip):
+        mullvad = {}
+    block = mullvad.get("blacklisted")
+    listed = block.get("blacklisted") if isinstance(block, dict) else None
+    vpn = mullvad.get("mullvad_exit_ip")
+    tor = same_ip_is.get("is_tor")
+    checked = dnsbl.get("checked", 0)
+    notes = [f"DNSBL 已核验 {checked}/4"]
+    if dnsbl.get("pbl_listed"):
+        notes.append("Spamhaus PBL 为邮件发送策略，不能据此确定家宽属性")
+    if dnsbl.get("spamhaus_ratelimited"):
+        notes.append("Spamhaus 查询受限或出错，未核实")
+    mullvad_ok = type(listed) is bool and type(vpn) is bool
+    notes.append("Mullvad 已核实" if mullvad_ok else "Mullvad 未核实")
+    notes.append("Tor 已核实" if type(tor) is bool else "Tor 未核实")
+    hits = list(dnsbl.get("hits") or [])
+    if listed is True:
+        hits.append("Mullvad 黑名单")
+    if vpn is True:
+        hits.append("Mullvad VPN 出口")
+    if tor is True:
+        hits.append("Tor 出口")
+    key = "ip_dnsbl"
+    title = "IP 滥用黑名单与 VPN/Tor 出口 (DNSBL + Mullvad + ipapi.is)"
+    coverage = " · ".join(notes)
+    if hits:
+        return make_check(key, title, "FAIL", "命中 " + "、".join(hits), coverage,
+                          "请向对应名单提供方核实命中原因和记录时间。", severity="critical")
+    complete = checked == 4 and not dnsbl.get("spamhaus_ratelimited") and mullvad_ok and tor is False
+    return make_check(key, title, "PASS" if complete else "INFO", coverage,
+                      "仅统计同一出口的有效结果。未核实的来源不计入结论。"
+                      if not complete else "已核实的来源未报告滥用、VPN 出口或 Tor 标记。")
 
 
 def _query_mullvad() -> Dict[str, Any]:
@@ -972,6 +1022,13 @@ def _probe_third_party(name: str, url: str, category: str = "risk") -> Dict[str,
     cmd = _curl_base_cmd(8) + ["-o", os.devnull, "-w", "%{http_code}|%{redirect_url}", "-I", url]
     t0 = time.monotonic()
     rc, out, err = run_cmd(cmd, timeout=10, env=_network_env())
+    # Retry only a timed-out, read-only default HEAD with no HTTP reply.
+    # Both attempts stay in this task's transport ledger.
+    retry = (rc in (28, 124) and out.partition("|")[0].strip() in ("", "000")
+             and category == "critical" and (name, url, category) in DEFAULT_COMPONENTS
+             and not SHUTDOWN_EVENT.is_set())
+    if retry:
+        rc, out, err = run_cmd(cmd, timeout=10, env=_network_env())
     ms = round((time.monotonic() - t0) * 1000.0, 1)
     parts = out.strip().split("|", 1)
     code_str = parts[0] if parts else ""
@@ -988,6 +1045,10 @@ def _probe_third_party(name: str, url: str, category: str = "risk") -> Dict[str,
         "ok": ok,
         "error": "" if ok else (err.strip() or f"HTTP {code_str or rc}"),
     }
+    if retry:
+        result.update(retried_timeout=True, status="WARN" if ok else "FAIL",
+                      note="首次超时，复测收到 HTTP 响应。耗时包含两次请求。" if ok
+                      else "首次超时，复测仍异常。耗时包含两次请求。")
     if category == "legacy" and not ok:
         # Fake-IP resolves even retired names locally. Check public DNS before
         # attributing a legacy host's TLS failure to the user's payment route.
@@ -998,6 +1059,28 @@ def _probe_third_party(name: str, url: str, category: str = "risk") -> Dict[str,
                       note="公共 DNS 返回 NXDOMAIN；旧版辅助域名，不计为支付故障" if retired
                       else "旧版辅助域名不可达；未确认停用，保留排查提示")
     return result
+
+
+def _component_connectivity_check(probes):
+    rows = [row for row in probes if row["category"] != "legacy"]
+    critical = [r["name"] for r in rows if not r["ok"] and r["category"] == "critical"]
+    telemetry = [r["name"] for r in rows if not r["ok"] and r["category"] == "telemetry"]
+    recovered = [r["name"] for r in rows if r.get("retried_timeout") and r["ok"]]
+    notes = []
+    if critical:
+        notes.append(f"关键接口异常 {len(critical)} 项 ({', '.join(critical)})")
+    if telemetry:
+        notes.append(f"遥测/客服接口异常 ({', '.join(telemetry)})")
+    if recovered:
+        notes.append("首次超时，复测有响应 (" + ", ".join(recovered) + ")")
+    status = "FAIL" if critical else "WARN" if notes else "PASS" if rows else "INFO"
+    observed = " · ".join(notes) or (f"{len(rows)}/{len(rows)} 第三方支付与验证接口可达" if rows else "未核实接口")
+    summary = " · ".join(
+        f"{r['name']} {'首次超时后复测 ' if r.get('retried_timeout') else ''}"
+        f"{r['http_code'] or 'ERR'} ({r['latency_ms']} ms)" for r in rows)
+    return make_check("third_party_endpoints", "第三方支付 / 人机验证接口连通性", status, observed,
+                      summary + "。只读 HEAD 探测仅检查连通性。4xx 代表收到响应，登录、验证和支付结果仍未知。",
+                      "请检查网络稳定性并稍后复查。" if notes else "")
 
 
 def _probe_claude_edge_redirect() -> Dict[str, Any]:
@@ -1097,6 +1180,18 @@ def service_response_check(telemetry):
                 and source.get('state') in (None, 'safe', 'observed', 'risk')
                 and telemetry.get('state') in (None, 'safe', 'observed', 'risk'))
     total = sum(counts.values())
+    # The observer can positively report an empty file set. Permission
+    # failures, stale snapshots and any retained events still use the path below.
+    if (len(matches) == 1 and source.get("state") == "missing"
+            and telemetry.get("state") in ("missing", "safe", "observed")
+            and type(source.get("file_count")) is int and source["file_count"] == 0
+            and source.get("limited") is False and not reason_codes and not top_codes
+            and valid_counts and all(type(values.get(k)) is int and values[k] == 0 for k in DIAGNOSTIC_KEYS)):
+        result = make_check("service_response_diagnostics", "Claude 历史日志窗口：服务拒绝与网络错误分类",
+                            "INFO", "未发现日志文件，暂无历史记录可核验",
+                            "日志缺失无法说明当前请求是否成功，也无法据此判断账号状态。")
+        result["evidence_scope"] = "historical"
+        return result
     prefix = '历史日志分类计数（非当前故障）：' if observed else '日志观察未获验证；仅保留有效历史分类计数：'
     scope = '观察范围存在裁限，未覆盖完整日志历史。' if source.get('limited') is True else '仅覆盖本次观察已检查的日志字节。'
     legacy = '旧版来源未提供观察状态，当前服务状态仍未获验证。' if matches and source.get('state') is None else ''
@@ -1185,11 +1280,11 @@ def _ntp_probe(host: str = "", port: int = 123) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Category 2: Domain Split-Routing, DNS/EDNS, IPv6, UDP/STUN, Clock, Routes
 # ---------------------------------------------------------------------------
-def _trace_domain(domain: str, ipv4_only: bool = False) -> Dict[str, Any]:
+def _trace_domain(domain: str, ipv4_only: bool = False, *, timeout: int = 6) -> Dict[str, Any]:
     ok, body, ms, err, timing = (
-        curl_trace_fetch(f"https://{domain}/cdn-cgi/trace", timeout=6, ipv4_only=True)
+        curl_trace_fetch(f"https://{domain}/cdn-cgi/trace", timeout=timeout, ipv4_only=True)
         if ipv4_only
-        else curl_trace_fetch(f"https://{domain}/cdn-cgi/trace", timeout=6)
+        else curl_trace_fetch(f"https://{domain}/cdn-cgi/trace", timeout=timeout)
     )
     if not ok:
         error_kind, error_label = 'unavailable', '请求未完成；出口未核验'
@@ -1199,7 +1294,7 @@ def _trace_domain(domain: str, ipv4_only: bool = False) -> Dict[str, Any]:
             error_kind, error_label = 'tls_error', 'TLS 连接未完成；出口未核验'
         else:
             codes = classify_http(error=err).get('reason_codes', [])
-            if 'network_timeout' in codes:
+            if 'network_timeout' in codes or err == "timeout":
                 error_kind, error_label = 'network_timeout', '请求超时；出口未核验'
             elif 'network_error' in codes:
                 error_kind, error_label = 'network_error', '网络连接失败；出口未核验'
@@ -1219,7 +1314,19 @@ def _trace_domain(domain: str, ipv4_only: bool = False) -> Dict[str, Any]:
             "timing": timing,
             "error": error_label,
         }
+    code = (timing or {}).get("http_code")
     parsed = parse_cf_trace(body)
+    trace_keys = {'ip', 'loc', 'colo', 'http', 'tls', 'warp', 'gateway', 'sni'}
+    if code == 404 and timing.get("redirects") == 0 and not trace_keys.intersection(parsed):
+        return dict(domain=domain, ip="", loc="", colo="", latency_ms=ms, ok=False, reachable=True,
+                    trace_available=False, trace_state="missing", probe_source="regionguard",
+                    probe_error_kind="trace_not_found", timing=timing,
+                    error="HTTP 404，未提供出口查询路径，出口未核实")
+    if code is not None and not 200 <= code < 300:
+        return dict(domain=domain, ip="", loc="", colo="", warp="unknown", latency_ms=ms,
+                    ok=False, reachable=True, trace_available=False, trace_state="unavailable",
+                    probe_source="regionguard", probe_error_kind="http_error", timing=timing,
+                    error=f"HTTP {code}，未取得有效出口信息")
     try:
         address = ipaddress.ip_address(parsed.get("ip", ""))
         if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
@@ -1231,7 +1338,6 @@ def _trace_domain(domain: str, ipv4_only: bool = False) -> Dict[str, Any]:
                                parsed.get("loc") not in {'XX', 'ZZ'})
     except ValueError:
         trace_available = False
-    trace_keys = {'ip', 'loc', 'colo', 'http', 'tls', 'warp', 'gateway', 'sni'}
     trace_state = 'verified' if trace_available else ('invalid' if trace_keys.intersection(parsed) else 'missing')
     return {
         "domain": domain,
@@ -1253,6 +1359,22 @@ def _trace_domain(domain: str, ipv4_only: bool = False) -> Dict[str, Any]:
         "error": "" if trace_available else ('HTTP 可达，但响应中的 trace 字段无效或不完整；出口未核验'
                                                if trace_state == 'invalid' else 'HTTP 可达，但未提供 Cloudflare trace，出口未核验'),
     }
+
+
+def _trace_active_exit():
+    """One foreground check. Retry only transport timeouts at the same endpoint."""
+    attempts = []
+    for delay, limit in ((0, 6), (1, 10), (2, 15)):
+        if delay and SHUTDOWN_EVENT.wait(delay):
+            break
+        result = _trace_domain("claude.ai", timeout=limit)
+        timing = result.get("timing") or {}
+        kind = result.get("probe_error_kind") or result["trace_state"]
+        attempts.append(dict(limit_sec=limit, latency_ms=result["latency_ms"], outcome=kind,
+                             http_code=timing.get("http_code") or 0))
+        if kind != "network_timeout" or timing.get("http_code"):
+            break
+    return dict(result, trace_attempts=attempts)
 
 
 def _trace_neutral_cloudflare() -> Dict[str, Any]:
@@ -1646,6 +1768,130 @@ def probe_plan(active):
     }
 
 
+def _trace_geoip_row(primary_trace, stealth_mode):
+    cf_source_label = "Cloudflare (公共边缘)" if stealth_mode else "Cloudflare (claude.ai)"
+    cf_warp = primary_trace.get("warp", "unknown")
+    return {
+        "source": cf_source_label,
+        "ip": primary_trace.get("ip", ""),
+        "country": primary_trace.get("loc", ""),
+        "city": f"colo={primary_trace.get('colo', '')}",
+        "region": "",
+        "timezone": "",
+        "org": f"{primary_trace.get('http', '')} / {primary_trace.get('tls', '')}" + (f" / WARP={cf_warp}" if cf_warp in {"on", "plus"} else ""),
+        "proxy": True if cf_warp in {"on", "plus"} else (False if cf_warp == "off" else None),
+        "latency_ms": primary_trace.get("latency_ms", 0),
+        "status": "OK" if primary_trace.get("ok") else "ERR",
+        "error": primary_trace.get("error", ""),
+    }
+
+
+def _exit_check(trace, target, neutral=False):
+    label = "公共边缘 · 零触碰模式" if neutral else "claude.ai"
+    title = f"Cloudflare 入口归属与接入机房 ({label})"
+    attempts = trace.get("trace_attempts") or []
+    labels = {"verified": "已核实", "network_timeout": "超时", "certificate_error": "证书错误",
+              "tls_error": "TLS 失败", "network_error": "连接失败", "invalid": "字段无效",
+              "missing": "无出口字段", "http_error": "HTTP 异常", "trace_not_found": "HTTP 404"}
+    history = " · ".join(
+        f"第{i}次 {labels.get(a['outcome'], '未完成')} {a['latency_ms']/1000:.2f} 秒"
+        for i, a in enumerate(attempts, 1))
+    loc, colo = trace.get("loc"), trace.get("colo")
+    if not trace.get("ok") or not loc or not trace.get("ip"):
+        reason = trace.get("probe_error_kind")
+        observation = trace.get("error") or "未获取到有效出口信息"
+        if reason == "network_timeout" and len(attempts) > 1:
+            observation = f"连续 {len(attempts)} 次超时，出口未核实"
+        row = make_check("cf_trace", title, "UNVERIFIED", observation,
+                         "本次未取得可核验的国家和出口地址，地区判断暂缺。",
+                         "请在网络稳定后重新核验。")
+        row["reason_code"] = {"network_timeout": "exit_timeout", "http_error": "exit_http",
+                              "trace_not_found": "exit_http"}.get(
+            reason, "exit_unknown")
+    else:
+        expected = target.get("expected_colos") or []
+        observed = f"国家 {loc} · 接入机房 {colo or '未知'}"
+        if loc != target["code"]:
+            row = make_check("cf_trace", title, "FAIL", observed,
+                             f"实测国家 {loc} 与目标 {target['code']} 不同。",
+                             severity="critical" if loc in RESTRICTED_COUNTRIES else "high")
+        elif colo in RESTRICTED_COLOS:
+            row = make_check("cf_trace", title, "FAIL", observed,
+                             "出口国家与目标一致，但接入机房位于受限地区。")
+        elif expected and colo and colo not in expected:
+            row = make_check("cf_trace", title, "WARN", observed,
+                             "出口国家符合目标，接入机房不在该地区常用机房列表中。")
+        elif len(attempts) > 1:
+            row = make_check("cf_trace", title, "INFO", "超时后复测成功 · " + observed,
+                             "本次出口核验已恢复。首次超时仍记录在本次报告中。")
+        else:
+            row = make_check("cf_trace", title, "PASS", observed, "本次出口国家符合目标地区。")
+    if history:
+        row["detail"] += " " + history
+    if len(attempts) > 1 and trace.get("ok"):
+        row["recovered"] = True
+    return row
+
+
+def _refresh_exit(raw):
+    """Refresh only the opted-in reference. Preserve the other samples and their age."""
+    rows = raw["domain_matrix"]
+    ip_checks = raw["categories"]["ip_reputation"]["checks"]
+    routing = raw["categories"]["routing_leaks"]["checks"]
+    old = next((c for c in ip_checks if c["id"] == "cf_trace"), None)
+    if (not old or old.get("requires_full_scan") or not raw.get("probe_anthropic")
+            or not rows or rows[0].get("domain") != "claude.ai"):
+        raise scan_report.Conflict()
+    # No address or URL is accepted from the browser.
+    trace = _trace_active_exit()
+    check = _exit_check(trace, raw["target"])
+    summary = raw["egress_summary"]
+    original = rows[0]
+    changed = trace["ok"] and (
+        not _same_egress_ip(trace["ip"], summary.get("ip"))
+        or (original.get("loc") and original["loc"] != trace["loc"])
+        or (original.get("warp") != trace.get("warp") and
+            {trace.get("warp"), original.get("warp")}.intersection({"on", "plus"})))
+    stamp = now_iso()
+    raw["exit_recheck_at"] = stamp
+    ledger = raw["probe_scope"]["results"]
+    steps = ["completed" if a["outcome"] == "verified" else
+             "timeout" if a["outcome"] == "network_timeout" else "failed" for a in trace["trace_attempts"]]
+    ledger.append(dict(name="Claude · 单项复测", attempts=steps,
+                       state="partial" if len(steps) > 1 and trace["ok"] else steps[-1]))
+    if old["status"] == "FAIL" and check["status"] != "FAIL":
+        old.update(requires_full_scan=True, reason_code="exit_changed",
+                   detail=old["detail"] + " 单项复测：" + check["observed"] + "。原异常保留，请重新全面扫描。")
+        return
+    if changed:
+        # A sample from another exit cannot validate a previously collected report.
+        if check["status"] != "FAIL":
+            check.update(status="UNVERIFIED", observed="出口参考发生变化，请重新全面扫描")
+        check.update(requires_full_scan=True, reason_code="exit_changed",
+                     detail=check["detail"] + " 本次结果不能与原出口的检查合并。")
+        ip_checks[ip_checks.index(old)] = check
+        return
+    if old["status"] == "UNVERIFIED" and check["status"] == "PASS":
+        check.update(status="INFO", recovered=True, observed="单项复测成功 · " + check["observed"])
+    rows[0] = trace
+    summary.update(loc=trace.get("loc", ""), colo=trace.get("colo", ""))
+    geo = _trace_geoip_row(trace, False)
+    target = raw["target"]["code"]
+    geo["match"] = ("ERR" if not trace["ok"] else "PASS" if trace["loc"] == target
+                    else "FAIL" if trace["loc"] in RESTRICTED_COUNTRIES else "WARN")
+    raw["geoip_matrix"][0] = geo
+    domain_rows = rows[:len(DOMAIN_CONSISTENCY_DOMAINS)]
+    for replacement, group in (
+            (check, ip_checks),
+            (geoip_consistency_check(raw["geoip_matrix"], summary.get("ip"), target), ip_checks),
+            (domain_consistency_check(domain_rows, target), routing),
+            (proxy_latency_check(domain_rows), routing)):
+        for i, current in enumerate(group):
+            if current["id"] == replacement["id"]:
+                group[i] = replacement
+                break
+
+
 def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_mode=None) -> Dict[str, Any]:
     t0 = time.monotonic()
     target_code = target_code.upper()
@@ -1657,12 +1903,14 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
 
     cf_domains = ["one.one.one.one"] if stealth_mode else list(DOMAIN_CONSISTENCY_DOMAINS)
 
-    payment_observer = PaymentRouteObserver().start() if IS_MACOS else None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=44) as pool:
-        # Phase A: immediate parallel launch
+    # Bound concurrent handshakes during the initial and IP-dependent bursts.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        # Finish the reference request before this scan launches the rest of its
+        # network traffic. Background monitoring remains fully independent.
         ledger = probe_results.Ledger(pool)
-        f_primary = (ledger.submit("Cloudflare · 出口", _trace_neutral_cloudflare) if stealth_mode
-                     else ledger.submit("Claude · 出口", _trace_domain, "claude.ai"))
+        primary_trace = (ledger.submit("Cloudflare · 出口", _trace_neutral_cloudflare) if stealth_mode
+                         else ledger.submit("Claude · 出口", _trace_active_exit)).result()
+        payment_observer = PaymentRouteObserver().start() if IS_MACOS else None
         f_ipinfo = ledger.submit("IPinfo", _query_geoip_ipinfo)
         f_ipapi = ledger.submit("IP-API", _query_geoip_ipapi)
         f_ifconfig = ledger.submit("ifconfig", _query_geoip_ifconfig)
@@ -1711,7 +1959,6 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
         f_cn1 = ledger.submit("myip.ipip.net", None if stealth_mode else _check_cn_ip_url, "myip.ipip.net", "https://myip.ipip.net")
         f_cn2 = ledger.submit("ip.3322.net", None if stealth_mode else _check_cn_ip_url, "ip.3322.net", "http://ip.3322.net")
 
-        primary_trace = f_primary.result()
         ipinfo_self = f_ipinfo.result()
         ipapi_self = f_ipapi.result()
         ifconfig_res = f_ifconfig.result()
@@ -1851,7 +2098,7 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
         whois_info = dict(ip_futures["whois"].result()) if "whois" in ip_futures else {}
         rdap_info = ip_futures["rdap"].result() if "rdap" in ip_futures else {}
         rdns = ip_futures["rdns"].result() if "rdns" in ip_futures else ""
-        dnsbl_res = ip_futures["dnsbl"].result() if "dnsbl" in ip_futures else {"checked": 0, "hits": [], "pbl_residential": False, "spamhaus_ratelimited": False}
+        dnsbl_res = ip_futures["dnsbl"].result() if "dnsbl" in ip_futures else {"checked": 0, "hits": [], "pbl_listed": False, "spamhaus_ratelimited": False}
 
         if rdap_info:
             w_countries = list(whois_info.get("countries") or [])
@@ -1875,25 +2122,7 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
     # Build Category 1: ip_reputation
     # -----------------------------------------------------------------------
     cf_warp = str(primary_trace.get("warp", "unknown") or "unknown").lower()
-    cf_source_label = "Cloudflare (公共边缘)" if stealth_mode else "Cloudflare (claude.ai)"
-    cf_check_title = (
-        "Cloudflare 入口归属与接入机房 (公共边缘 · 零触碰模式)"
-        if stealth_mode
-        else "Cloudflare 入口归属与接入机房 (claude.ai)"
-    )
-    cf_row = {
-        "source": cf_source_label,
-        "ip": primary_trace.get("ip", ""),
-        "country": primary_trace.get("loc", ""),
-        "city": f"colo={primary_trace.get('colo', '')}",
-        "region": "",
-        "timezone": "",
-        "org": f"{primary_trace.get('http', '')} / {primary_trace.get('tls', '')}" + (f" / WARP={cf_warp}" if cf_warp in {"on", "plus"} else ""),
-        "proxy": True if cf_warp in {"on", "plus"} else (False if cf_warp == "off" else None),
-        "latency_ms": primary_trace.get("latency_ms", 0),
-        "status": "OK" if primary_trace.get("ok") else "ERR",
-        "error": primary_trace.get("error", ""),
-    }
+    cf_row = _trace_geoip_row(primary_trace, stealth_mode)
     geoip_matrix = [
         cf_row,
         ipinfo_res,
@@ -1925,66 +2154,7 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
     ip_checks: List[Dict[str, str]] = []
     cf_loc = primary_trace.get("loc", "").upper()
     cf_colo = primary_trace.get("colo", "").upper()
-    expected_colos = set(target_cfg.get("expected_colos") or [])
-    if not primary_trace.get("ok"):
-        ip_checks.append(
-            make_check(
-                "cf_trace",
-                cf_check_title,
-                "FAIL",
-                primary_trace.get("error", "请求失败"),
-                "无法连接 Cloudflare 边缘 trace 接口，请检查代理连通性。",
-                "检查代理客户端节点是否可用" + ("，并确认已开启 TUN 模式。" if IS_WINDOWS else "。"),
-            )
-        )
-    elif cf_loc == target_cfg["code"]:
-        if cf_colo in RESTRICTED_COLOS:
-            ip_checks.append(
-                make_check(
-                    "cf_trace",
-                    cf_check_title,
-                    "FAIL",
-                    f"IP={egress_ip} | loc={cf_loc} | colo={cf_colo} (受限区域机房!)",
-                    f"Cloudflare 识别国家为 {cf_loc}，但实际 BGP 接入机房为受限/高敏地区 PoP ({cf_colo})！极易在跨境广播路由或节点中转异常时触发风控。",
-                    f"更换实际落地接入 {target_cfg['name']} 本土机房（{', '.join(sorted(expected_colos)[:4])}）的原生节点。",
-                    severity="high",
-                )
-            )
-        elif expected_colos and cf_colo and cf_colo not in expected_colos:
-            ip_checks.append(
-                make_check(
-                    "cf_trace",
-                    cf_check_title,
-                    "WARN",
-                    f"IP={egress_ip} | loc={cf_loc} | colo={cf_colo} (跨区 PoP)",
-                    f"Cloudflare 识别国家与目标 {target_cfg['code']} 一致，但边缘接入机房 {cf_colo} 不在 {target_cfg['code']} 常见本土机房列表 ({', '.join(sorted(expected_colos)[:5])}) 内，常见于绕路/跨国广播段。",
-                    "若频繁弹人机盾或延迟高，建议更换本土直连机房节点。",
-                )
-            )
-        else:
-            ip_checks.append(
-                make_check(
-                    "cf_trace",
-                    cf_check_title,
-                    "PASS",
-                    f"IP={egress_ip} | loc={cf_loc} | colo={cf_colo}" + (f" | WARP={cf_warp}" if cf_warp in {"on", "plus"} else ""),
-                    f"Cloudflare 边缘识别国家码与本土机房均与目标地区 {target_cfg['code']} 一致。",
-                )
-            )
-    else:
-        cf_sev = "critical" if cf_loc in RESTRICTED_COUNTRIES else "high"
-        ip_checks.append(
-            make_check(
-                "cf_trace",
-                cf_check_title,
-                "FAIL",
-                f"IP={egress_ip} | loc={cf_loc or '?'} | colo={cf_colo or '?'}",
-                f"Cloudflare 将当前出口识别为 {cf_loc}，与目标 {target_cfg['code']} 不一致。",
-                f"在代理客户端更换出口为 {target_cfg['name']} 的节点。",
-                severity=cf_sev,
-            )
-        )
-
+    ip_checks.append(_exit_check(primary_trace, target_cfg, stealth_mode))
     ip_checks.append(geoip_consistency_check(geoip_matrix, egress_ip, target_cfg['code']))
 
     # Attribute proxy/hosting reports to their actual source. Allocation type,
@@ -2024,76 +2194,26 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
             "ip_reputation_signals", "IP 网络类型与第三方信誉线索", "INFO",
             "未获取到出口 IP，信誉未核验", "请先确认网络与代理连通性；未核验不代表已确认安全。"))
 
-    # DNSBL & Mullvad Abuse Blacklist Check
-    mullvad_bl = (mullvad_res.get("blacklisted") or {}) if isinstance(mullvad_res, dict) else {}
-    mullvad_is_bl = bool(mullvad_bl.get("blacklisted"))
-    mullvad_hits = [str(x) for x in (mullvad_bl.get("results") or [])]
-    mullvad_exit = bool(mullvad_res.get("mullvad_exit_ip"))
-    dnsbl_hits = list(dnsbl_res.get("hits") or [])
-    all_bl_hits = dnsbl_hits + ([f"Mullvad-BL({', '.join(mullvad_hits)})"] if mullvad_is_bl else [])
-    if mullvad_exit:
-        all_bl_hits.append("Mullvad 已知 VPN 出口节点")
-    if ipapi_is_res.get("is_tor"):
-        all_bl_hits.append("Tor 出口节点")
-
-    bl_notes: List[str] = []
-    if dnsbl_res.get("pbl_residential"):
-        bl_notes.append("Spamhaus PBL(动态住宅宽带特征)")
-    if dnsbl_res.get("spamhaus_ratelimited"):
-        bl_notes.append("Spamhaus 公共DNS限流跳过")
-    if mullvad_res:
-        bl_notes.append("Mullvad库已核验")
-    if ipapi_is_res.get("status") == "OK" and ipapi_is_res.get("abuser_score"):
-        bl_notes.append(f"ipapi.is={ipapi_is_res['abuser_score']}")
-
-    if all_bl_hits:
-        ip_checks.append(
-            make_check(
-                "ip_dnsbl",
-                "IP 滥用黑名单与高风险 VPN/Tor 池 (DNSBL + Mullvad + ipapi.is)",
-                "FAIL",
-                f"命中黑名单 {len(all_bl_hits)} 项: {', '.join(all_bl_hits)}",
-                "当前出口 IP 已被列入公共滥用/肉鸡黑名单、Tor 或公开商业 VPN 出口库，极易直接触发高风控拦截。",
-                "立即更换干净且不在公共黑名单中的代理节点。",
-                severity="critical",
-            )
-        )
-    elif dnsbl_res.get("checked", 0) == 0 and not mullvad_res and ipapi_is_res.get("status") != "OK":
-        ip_checks.append(
-            make_check(
-                "ip_dnsbl",
-                "IP 滥用黑名单与高风险 VPN/Tor 池 (DNSBL + Mullvad + ipapi.is)",
-                "INFO",
-                "黑名单库查询超时/不可达 (0 已核验)",
-                "当前无法访问公共 DNSBL / Mullvad / ipapi.is 接口，请确认代理联网后重试。",
-            )
-        )
-    else:
-        ip_checks.append(
-            make_check(
-                "ip_dnsbl",
-                "IP 滥用黑名单与高风险 VPN/Tor 池 (DNSBL + Mullvad + ipapi.is)",
-                "PASS",
-                f"已核验 {dnsbl_res.get('checked', 0)} 个 DNSBL 库" + (f" · {', '.join(bl_notes)}" if bl_notes else ""),
-                "未命中 DroneBL、Barracuda、UCEPROTECT、Spamhaus(非PBL)、Mullvad 与 Tor 黑名单。",
-            )
-        )
+    same_ip_is = _reputation_geoip_for_egress(ipapi_is_res, egress_ip)
+    ip_checks.append(_blacklist_check(egress_ip, dnsbl_res, mullvad_res, same_ip_is))
 
     # IP Timezone check against target
-    ip_tz = ipinfo_res.get("timezone") or ipapi_res.get("timezone") or ipapi_is_res.get("timezone") or geojs_res.get("timezone") or ""
+    ip_zones = _egress_timezones(geoip_matrix, egress_ip)
+    ip_tz = ip_zones[0] if ip_zones else ""
     if ip_tz:
-        tz_match = ip_tz in target_cfg["timezones"]
+        tz_match = all(zone in target_cfg["timezones"] for zone in ip_zones)
         ip_checks.append(
             make_check(
                 "ip_timezone",
                 "出口 IP 地理时区",
-                "PASS" if tz_match else "WARN",
-                ip_tz,
-                "出口 IP 所在时区与目标地区一致。" if tz_match else f"出口 IP 时区 {ip_tz} 与目标常用时区 {target_cfg['timezones']} 不完全一致。",
+                ("INFO" if len(ip_zones) > 1 else "PASS") if tz_match else "WARN",
+                "、".join(ip_zones),
+                "同一出口的时区参考值均符合目标地区。" if tz_match else "部分出口时区参考值超出目标地区范围。",
             )
         )
 
-    pc_or_is_type = proxycheck.get("type") or ipapi_is_res.get("company_type") or "未知"
+    pc_or_is_type = proxycheck.get("type") or same_ip_is.get("company_type") or "未知"
+    type_source = "proxycheck.io" if proxycheck.get("type") else ("ipapi.is" if same_ip_is.get("company_type") else "")
     egress_summary = {
         "ip": egress_ip,
         "ipv6": "",
@@ -2102,12 +2222,14 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
         "colo": cf_colo,
         "asn": asn_str,
         "timezone": ip_tz,
+        "timezone_candidates": ip_zones,
         "rdns": rdns or "无",
         "geofeed": geofeed or "无",
         "whois_countries": ", ".join(whois_countries) if whois_countries else "未知",
         "whois_orgs": ", ".join(org_names) if org_names else "未知",
         "proxy_type": pc_or_is_type,
-        "abuser_score": ipapi_is_res.get("abuser_score", "") or "-",
+        "network_type_source": type_source,
+        "abuser_score": same_ip_is.get("abuser_score", "") or "-",
     }
 
     # -----------------------------------------------------------------------
@@ -2301,42 +2423,7 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
     leak_checks.append(proxy_latency_check(domain_rows))
 
     tp_only = tp_results[1:]
-    crit_fail = [r for r in tp_only if not r["ok"] and r.get("category") == "critical"]
-    tele_fail = [r for r in tp_only if not r["ok"] and r.get("category") == "telemetry"]
-    required_tp = [r for r in tp_only if r.get("category") != "legacy"]
-    ok_tp_cnt = sum(1 for r in required_tp if r["ok"])
-    tp_summary = "；".join(f"{r['name']}:{r['http_code'] or 'ERR'}({r['latency_ms']}ms)" for r in tp_only)
-    if crit_fail:
-        leak_checks.append(
-            make_check(
-                "third_party_endpoints",
-                "第三方支付 / 人机验证接口连通性",
-                "FAIL",
-                f"关键接口异常 {len(crit_fail)} 项 ({', '.join(r['name'] for r in crit_fail)})",
-                f"{tp_summary}。必需资源不可达可能影响登录、支付或人机验证；探测结果不能判定实际交易是否获批。",
-                "检查节点链路质量或分流规则，确保 stripe.com、stripe.network、hcaptcha.com、challenges.cloudflare.com 畅通。",
-            )
-        )
-    elif tele_fail:
-        leak_checks.append(
-            make_check(
-                "third_party_endpoints",
-                "第三方支付 / 人机验证接口连通性",
-                "WARN",
-                f"遥测/客服接口异常 ({', '.join(r['name'] for r in tele_fail)})",
-                tp_summary,
-            )
-        )
-    else:
-        leak_checks.append(
-            make_check(
-                "third_party_endpoints",
-                "第三方支付 / 人机验证接口连通性",
-                "PASS",
-                f"{ok_tp_cnt}/{len(required_tp)} 第三方支付与验证接口可达",
-                tp_summary + "。只读 HTTP 探测（含无凭据根路径的 4xx 响应）仅验证服务响应，不代表支付成功；路由见支付分流项。",
-            )
-        )
+    leak_checks.append(_component_connectivity_check(tp_only))
 
     for row in tp_only:
         if row.get("category") == "legacy" and not row["ok"]:
@@ -2571,9 +2658,10 @@ def _run_full_scan(target_code: str, probe_anthropic: bool = False, *, network_m
                 "clock_drift",
                 "本机 UTC 时钟同步误差",
                 c_status,
-                f"偏差 {clock_res['drift_sec']:+.1f} 秒",
-                f"本机 {clock_res['local_utc']} vs 服务器 {clock_res['server_utc']}。",
-                "偏差超过 60 秒会影响 TLS/防重放校验，建议同步系统时间。" if c_status != "PASS" else "",
+                f"本机与外部时间估计相差 {clock_res['drift_sec']:+.1f} 秒",
+                f"本机 {clock_res['local_utc']}，外部 HTTP 日期 {clock_res['server_utc']}。"
+                "正值表示本机较快。网络延迟和响应头的秒级精度会影响估算。",
+                "请用其他时间来源复核。更改时区不会消除时钟偏差。" if c_status != "PASS" else "",
             )
         )
     else:
@@ -2728,11 +2816,13 @@ def detect_network_mode() -> Dict[str, Any]:
             if key in low and label not in clients:
                 clients.append(label)
     tun_up = None
+    scoped_tun_routes = 0
     try:
         if IS_WINDOWS and win_platform is not None:
             data = win_platform.win_check_tun_details()
         elif IS_MACOS:
             data = mac_platform.mac_check_tun_details(run_cmd)
+            scoped_tun_routes = data.get("scoped_tun_routes", 0)
         else:
             # The basic Linux adapter cannot distinguish empty output from command failure.
             data = {"tun_up": True} if _check_tun_cross_platform()[0] else {}
@@ -2750,6 +2840,9 @@ def detect_network_mode() -> Dict[str, Any]:
         reason, recommendation = "本机进程及网卡均有本地模式证据", "local_tun"
     else:
         reason, recommendation = "本次未见本机代理进程或 TUN，未核实路由器实际转发情况", "gateway"
+        if scoped_tun_routes:
+            reason = (f"未见本机代理进程或全局隧道路由。{scoped_tun_routes} 条隧道路由仅限指定接口，"
+                      "路由器实际转发情况未核实")
     return {
         "recommended": recommendation, "verified": bool(complete and not conflict),
         "process_state": process_state, "interface_state": "read" if tun_up is not None else "unavailable",
@@ -2858,7 +2951,10 @@ def build_preflight_gate(
     if eg_loc in RESTRICTED_COUNTRIES or (cf_chk.get("status") == "FAIL" and cf_chk.get("severity") == "critical"):
         add_block(f"当前出口归属受限地区 ({eg_loc or '受限区'})")
     elif cf_chk.get("status") == "FAIL":
-        add_caution(f"出口国家 ({eg_loc or '未知'}) 与当前所选目标地区不一致")
+        if eg_loc and (egress_summary or {}).get("colo") not in RESTRICTED_COLOS:
+            add_caution(f"出口国家 ({eg_loc}) 与当前所选目标地区不一致")
+        else:
+            add_caution("出口或接入机房异常，请查看实测结果")
 
     # 2. Hard network / route / DNS / IPv6 / UDP leaks
     for cid, label in (
@@ -3349,6 +3445,7 @@ def _run_pulse(target_code: str, wake_detected: bool = False) -> Dict[str, Any]:
             "changed_ip": changed_ip,
             "changed_loc": changed_loc,
             "wake_detected": wake_detected,
+            "exit_unverified_only": not ok and len(anomaly_reasons) == 1,
             "anomaly": bool(anomaly_reasons),
             "anomaly_reasons": anomaly_reasons,
             "error": trace.get("error", ""),
@@ -3605,6 +3702,7 @@ class MonitorController:
                     jump_count=sum(bool(e.get("changed_ip")) for e in items),
                     wake_count=sum(bool(e.get("wake_detected")) for e in items),
                     latest=latest, items=items, monitor_error=error, prefs=get_prefs(),
+                    scan_exit_state=_SNAPSHOTS.exit_state(target),
                     protection=self.protection.status() if self.protection is not None else None,
                     traffic=traffic, traffic_error=self._traffic_error)
 
@@ -3840,6 +3938,15 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, CLIENT_VERSION.mark_reviewed(body.get('expected_versions')))
                 except RuntimeError as exc:
                     self._send_json(409, {'error': str(exc)})
+            elif parsed.path == "/api/scan/recheck-exit":
+                try:
+                    result = _SNAPSHOTS.recheck_exit(self._read_json_body(), _SCAN_REVISION,
+                                                      _refresh_exit, build_preflight_gate)
+                except scan_report.Conflict:
+                    self._send_json(409, {"error": "单项复测不可用，请重新全面扫描"})
+                    return
+                MONITOR._emit()
+                self._send_json(200, result)
             elif parsed.path in ("/api/scan/evaluate", "/api/scan/export"):
                 body = self._read_json_body()
                 try:
@@ -3849,6 +3956,8 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                 except scan_report.Conflict:
                     self._send_json(409, {"error": "报告过期、版本不符或提交冲突，请重新扫描"})
                     return
+                if parsed.path.endswith("/evaluate"):
+                    MONITOR._emit()
                 self._send_json(200, result)
             elif parsed.path == "/api/history/clear":
                 try:
