@@ -176,14 +176,24 @@ class ReverseReportGuardsTests(unittest.TestCase):
         self.assertEqual(summary["historical_counts"]["FAIL"], 1)
         self.assertEqual(summary["overall_score"], 100)
 
-        # Repeated len=164 => WARN + tainted
+        # Repeated len=164 alone (common on Free accounts without Claude Code/Cowork) => INFO + not tainted
         main_log.write_text(
-            "authorize returned 403 error=permission_error len=164\n" * 3,
+            "authorize returned 403 error=permission_error len=164\n" * 4,
             encoding="utf-8",
         )
         res_164 = audit_common.inspect_oauth_authorize_ban_log(main_log)
-        self.assertTrue(res_164["tainted"])
-        self.assertEqual(res_164["check"]["status"], "WARN")
+        self.assertFalse(res_164["tainted"])
+        self.assertEqual(res_164["check"]["status"], "INFO")
+
+        # org_403 + involuntary_logout => WARN + tainted
+        main_log.write_text(
+            "[account] organization read returned 403\n"
+            "at the logout page (involuntary=1: yes)\n",
+            encoding="utf-8",
+        )
+        res_evict = audit_common.inspect_oauth_authorize_ban_log(main_log)
+        self.assertTrue(res_evict["tainted"])
+        self.assertEqual(res_evict["check"]["status"], "WARN")
 
         # Clean log => INFO + not tainted
         main_log.write_text("ordinary startup line\n", encoding="utf-8")

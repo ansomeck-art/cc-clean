@@ -792,8 +792,8 @@ def inspect_oauth_authorize_ban_log(main_log_path):
     tainted = bool(
         counts["explicit_ban"] > 0
         or counts["auth_403_123"] > 0
-        or counts["auth_403_164"] >= 3
         or counts["region_denied"] > 0
+        or (counts["org_403"] > 0 and counts["involuntary_logout"] > 0)
     )
     parts = []
     if counts["auth_403_123"]:
@@ -818,17 +818,22 @@ def inspect_oauth_authorize_ban_log(main_log_path):
             severity="high",
             advice="核对历史事件的时间与来源，当前状态需另行确认。",
         )
-    elif counts["auth_403_164"] or (counts["org_403"] and counts["involuntary_logout"]) or counts["region_denied"]:
+    elif (counts["org_403"] and counts["involuntary_logout"]) or counts["region_denied"]:
         chk = _make_hist(
             "WARN", prefix + "；".join(parts),
             "受检历史窗口中存在授权或地区拒绝相关特征。计数和响应长度不说明本次请求结果。",
             severity="high",
             advice="请结合事件时间查看历史记录。",
         )
+    elif counts["auth_403_164"]:
+        chk = _make_hist(
+            "INFO", prefix + "；".join(parts) + "（多见于未开通 Claude Code/Cowork 权限）",
+            "authorize 403(len=164) 常见于免费账号或未开通桌面端附加功能权限时的后台授权检查，不单独判定为封禁或设备绑定污染。",
+        )
     else:
         chk = _make_hist(
             "INFO", (prefix + "；".join(parts)) if parts else "历史日志未发现 OAuth 403 封禁特征",
-            "受检尾部窗口未命中 authorize 403(len=123/164) 或明确封禁特征；历史零计数不单独证明当前账号状态。",
+            "受检尾部窗口未命中 authorize 403(len=123) 或明确封禁特征；历史零计数不单独证明当前账号状态。",
         )
     return dict(exists=True, readable=True, limited=limited, tainted=tainted, counts=counts, check=chk)
 
