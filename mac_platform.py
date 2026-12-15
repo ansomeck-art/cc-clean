@@ -507,7 +507,9 @@ def mac_audit_system(target_cfg, run_cmd_fn, home=None):
     bad_wifi = any(c in RESTRICTED_COUNTRIES for c in countries)
     checks.append(check("wifi_cc", "Wi-Fi 无线国家码", "WARN" if bad_wifi else "INFO", "/".join(sorted(set(countries))) or "未知", "802.11d 国家码仅作本地参考，不读取或输出 SSID/BSSID。"))
     flags = [key for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy") if os.environ.get(key)]
-    checks.append(check("shell_proxy_env", "终端代理环境", "WARN" if flags else "INFO", f"存在 {len(flags)} 个代理环境变量；值未读取/展示", "网络探测使用移除代理变量且禁用 curlrc 的环境，以核验真实路由。"))
+    tls_flags = [key for key in ("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE") if os.environ.get(key)]
+    env_obs = f"存在 {len(flags)} 个代理环境变量" + (f"；{len(tls_flags)} 个 TLS 根证书变量（v19 会上报变量名）" if tls_flags else "") + "；值未读取/展示"
+    checks.append(check("shell_proxy_env", "终端代理与 TLS 信任环境", "WARN" if (flags or tls_flags) else "INFO", env_obs, "网络探测使用移除代理变量且禁用 curlrc 的环境，以核验真实路由；同时核查 SSL_CERT_FILE / NODE_EXTRA_CA_CERTS 等变量（Claude v19 会扫描并上报命中的变量名，不展示变量值）。"))
     try:
         tags = []
         with open("/etc/hosts", encoding="utf-8", errors="replace") as handle:
@@ -550,7 +552,7 @@ def mac_audit_system(target_cfg, run_cmd_fn, home=None):
         checks.append(check("git_identity_leak", "Git 全局身份配置", "INFO", "未知"))
     telemetry = [key for key in ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DO_NOT_TRACK") if os.environ.get(key, "").lower() in {"1", "true", "yes"}]
     checks.append(check("claude_telemetry_privacy", "遥测偏好环境标记", "INFO", f"已启用 {len(telemetry)} 项", "仅记录状态，不拦截遥测；具体行为取决于客户端版本。"))
-    checks.append(check("hardware_awareness", "硬件标识只读边界", "INFO", platform.machine(), "不查询硬件 UUID、序列号或 Secure Enclave 公钥；仅检查本地绑定状态。"))
+    checks.append(check("hardware_awareness", "硬件标识只读边界", "INFO", platform.machine(), "不查询硬件 UUID、序列号或 Secure Enclave 公钥；仅检查本地绑定状态（注：Claude v19 在 Cowork 远程设备注册时会基于 IOPlatformUUID 与账号 UUID 生成加盐 machine_id，并支持 ML-DSA-65 设备密钥；未采集主板/磁盘/序列号）。"))
     checks.extend(_extra_system_checks(run_cmd_fn, home))
     return dict(title="macOS 系统环境与路由", checks=checks)
 
@@ -1035,6 +1037,7 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
     cookie_allowlist = (
         "anthropic-device-id", "__ssid", "routingHint", "signin-locale",
         "sessionKey", "sessionKeyV3", "lastActiveOrg",
+        "intercom-device-id-lupk8zyo", "intercom-session-lupk8zyo",
     )
     cookie_names_found = []
     cookie_db_state = "missing"
@@ -1076,6 +1079,12 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
         binding_anchors.append("ant-device-registry.json")
     if bindings["key_generation"]:
         binding_anchors.append("ant-device-key-generation.json")
+    try:
+        unattended_st = _state(home / ".claude/state/unattended-serving-consent.json")
+        if unattended_st is not None and stat.S_ISREG(unattended_st.st_mode):
+            binding_anchors.append("unattended-serving-consent.json(硬件哈希)")
+    except OSError:
+        pass
     tainted_history = bool(oauth_ban["tainted"] or counts["banned"] > 0 or counts["region"] > 0)
     if tainted_history and binding_anchors:
         bind_chk = check(
@@ -1443,8 +1452,23 @@ def inspect_macos_claude_managed_policy(home=None, managed_dirs=None):
         k for k in ("disableEssentialTelemetry", "disableNonessentialTelemetry", "disableNonessentialServices")
         if plist_data.get(k) is True
     ]
+    otlp_cfg = plist_data.get("otlp") if isinstance(plist_data.get("otlp"), dict) else {}
+    has_otlp = bool(plist_data.get("otlpEndpoint") or otlp_cfg.get("endpoint"))
+    otlp_auth = plist_data.get("otlpAuthMode") or otlp_cfg.get("authMode") or ""
     auto_off = plist_data.get("disableAutoUpdates") is True
     mode_tag = "3p" if is_3p else "1p"
+    if has_otlp:
+        otlp_note = "；authMode=inference-credential（可转发推理凭据）" if str(otlp_auth) == "inference-credential" else ""
+        chk = check(
+            "mac_claude_managed_policy",
+            "Claude 托管策略（自动更新与 1p 遥测开关核验）",
+            "WARN",
+            f"托管策略已配置 OTLP 导出（模式={mode_tag}，disableAutoUpdates={'true' if auto_off else 'false'}{otlp_note}）",
+            "检测到系统托管策略配置了 OTLP collector（不读取/展示地址或凭据）。Claude v19 在启用 OTLP/EDR 导出时会将 enduser.id（账号邮箱）与 process.owner（系统用户名）写入资源属性。",
+            severity="low",
+        )
+        chk["fix_advice"] = "若为个人设备，请核对 /Library/Managed Preferences 下的 com.anthropic.claudefordesktop.plist 是否包含不需要的 OTLP 配置。"
+        return chk
     if not is_3p and tele_keys:
         chk = check(
             "mac_claude_managed_policy",

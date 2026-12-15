@@ -2086,7 +2086,7 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
                 names = {r[1] for r in rows}
                 tracked = [
                     n
-                    for n in ["anthropic-device-id", "hmt_id", "__ssid", "_fbp", "sessionKey", "sessionKeyV3", "routingHint", "signin-locale", "lastActiveOrg", "cf_clearance", "__cf_bm"]
+                    for n in ["anthropic-device-id", "hmt_id", "__ssid", "_fbp", "sessionKey", "sessionKeyV3", "routingHint", "signin-locale", "lastActiveOrg", "cf_clearance", "__cf_bm", "intercom-device-id-lupk8zyo", "intercom-session-lupk8zyo"]
                     if n in names
                 ]
                 for hn in ("anthropic-device-id", "__ssid", "routingHint", "signin-locale"):

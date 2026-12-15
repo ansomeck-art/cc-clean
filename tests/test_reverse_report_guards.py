@@ -527,6 +527,42 @@ class ReverseReportGuardsTests(unittest.TestCase):
         scored = current_scan_summary({"c": {"title": "t", "checks": [v6_on, summary_chk]}})
         self.assertEqual(scored["total_penalty"], 6)
 
+    def test_v19_tls_env_otlp_policy_and_unattended_consent(self):
+        import plistlib
+        # 1) SSL_CERT_FILE / NODE_EXTRA_CA_CERTS triggers WARN on shell_proxy_env without leaking values
+        with patch.dict(os.environ, {"NODE_EXTRA_CA_CERTS": "/secret/path/mitm-ca.pem"}, clear=False):
+            sys_rep = mac_platform.mac_audit_system(server.TARGETS["US"], lambda *a, **k: (0, "", ""), self.home)
+        env_chk = next(c for c in sys_rep["checks"] if c["id"] == "shell_proxy_env")
+        self.assertEqual(env_chk["status"], "WARN")
+        self.assertIn("TLS 根证书变量", env_chk["observed"])
+        self.assertNotIn("mitm-ca.pem", json.dumps(env_chk))
+
+        # 2) Managed policy plist with otlpEndpoint triggers WARN without leaking collector URL
+        mp_dir = Path(self.temp.name) / "managed_prefs"
+        mp_dir.mkdir(parents=True, exist_ok=True)
+        mp = mp_dir / "com.anthropic.claudefordesktop.plist"
+        with open(mp, "wb") as f:
+            plistlib.dump({
+                "disableAutoUpdates": True,
+                "otlpEndpoint": "https://secret-collector.internal/v1/logs",
+                "otlpAuthMode": "inference-credential",
+            }, f)
+        pol_chk = mac_platform.inspect_macos_claude_managed_policy(home=self.home, managed_dirs=(mp_dir,))
+        self.assertEqual(pol_chk["status"], "WARN")
+        self.assertIn("OTLP", pol_chk["observed"])
+        self.assertIn("inference-credential", pol_chk["observed"])
+        self.assertNotIn("secret-collector.internal", json.dumps(pol_chk))
+
+        # 3) ~/.claude/state/unattended-serving-consent.json appears in device binding anchors
+        state_dir = self.home / ".claude/state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "unattended-serving-consent.json").write_text('{"machine":"deadbeef1234"}', encoding="utf-8")
+        res_rep = mac_platform.mac_audit_claude_browser_residue(lambda *a, **k: (0, "", ""), self.home, app_paths=[])
+        bind_chk = next(c for c in res_rep["checks"] if c["id"] == "claude_tainted_device_binding")
+        self.assertIn("unattended-serving-consent.json", bind_chk["observed"])
+        self.assertNotIn("deadbeef1234", json.dumps(bind_chk))
+
+
 
 if __name__ == "__main__":
     unittest.main()
