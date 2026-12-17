@@ -96,7 +96,8 @@ class MacAuditTests(unittest.TestCase):
             return original(path)
         with patch.object(mac, '_state', side_effect=stat):
             result = mac.scan_safari(self.home)
-        self.assertIn(result['status'], ('INFO', 'WARN'))
+        self.assertEqual(result['status'], 'UNVERIFIED')
+        self.assertTrue(result['incomplete'])
         self.assertIn('TCC', result['observed'])
         self.assertIn('完全磁盘访问权限', result['detail'])
 

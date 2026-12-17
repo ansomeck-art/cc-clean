@@ -33,9 +33,9 @@ def active_report(trace):
     return raw
 
 
-def finalized(store, trace, active=True):
+def finalized(store, trace, active=True, window="windowABC"):
     cfg = dict(probe_anthropic=active, target="US", network_mode="gateway", revision=0)
-    sid = store.reserve("windowABC", cfg)
+    sid = store.reserve(window, cfg)
     report = store.attach(sid, active_report(trace), 0, server.build_preflight_gate)
     ident = {k:report[k] for k in ("scan_id", "window_id", "rules_version", "schema_version")}
     final = store.submit(dict(ident, samples=observations(), sample_state="complete"), 0, server.build_preflight_gate)
@@ -183,3 +183,112 @@ class ExitTests(unittest.TestCase):
         self.assertEqual(tray_app.status_view(dict(base, scan_exit_state="recovered"))["state"], "red")
         base["latest"]["exit_unverified_only"] = True
         self.assertEqual(tray_app.status_view(base)["state"], "yellow")
+
+    def test_multi_window_expired_recheck_does_not_hide_active_mismatch(self):
+        now = [0]
+        store = reports.Snapshots(lambda: now[0])
+        ok_trace = probe(OK)[0]
+        bad_trace = probe((True, "ip=8.8.8.8\nloc=JP\ncolo=NRT\nwarp=off", 50, "", {"http_code": 200}))[0]
+        ident_a, _ = finalized(store, ok_trace, window="windowAAA1")
+        now[0] = 300
+        ident_b, _ = finalized(store, bad_trace, window="windowBBB2")
+        self.assertEqual(store.exit_state("US"), "mismatch")
+        base = dict(running=True, target="US", latest={"ok": True})
+        self.assertEqual(tray_app.status_view(dict(base, scan_exit_state=store.exit_state("US")))["state"], "red")
+
+        now[0] = 1750
+        with patch.object(server, "curl_trace_fetch", return_value=OK):
+            store.recheck_exit(ident_a, 0, server._refresh_exit, server.build_preflight_gate)
+        now[0] = 1810  # Window A expired at 1800s; Window B still valid until 2100s
+        self.assertIsNotNone(store.submit(ident_b, 0, server.build_preflight_gate, export=True))
+        self.assertEqual(store.exit_state("US"), "mismatch")
+        self.assertEqual(tray_app.status_view(dict(base, scan_exit_state=store.exit_state("US")))["state"], "red")
+
+        now[0] = 2110  # Both expired
+        self.assertEqual(store.exit_state("US"), "")
+
+        # A newer valid normal report must still override an older active failure
+        now[0] = 3000
+        finalized(store, bad_trace, window="windowCCC3")
+        now[0] = 3100
+        finalized(store, ok_trace, window="windowDDD4")
+        self.assertEqual(store.exit_state("US"), "")
+
+    def test_recheck_country_change_isolates_old_and_new_countries(self):
+        for new_loc, new_colo, expected_gate in (("CN", "SHA", "BLOCK"), ("JP", "NRT", "CAUTION")):
+            with self.subTest(new_loc=new_loc):
+                store = reports.Snapshots()
+                ident, old = finalized(store, probe(OK)[0])
+                resp = (True, f"ip=1.1.1.1\nloc={new_loc}\ncolo={new_colo}\nwarp=off", 25, "", {"http_code": 200})
+                with patch.object(server, "curl_trace_fetch", return_value=resp):
+                    revised = store.recheck_exit(ident, 0, server._refresh_exit, server.build_preflight_gate)
+                self.assertEqual(revised["egress_summary"]["loc"], "US")
+                self.assertEqual(revised["timestamp"], old["timestamp"])
+                gate = revised["preflight_gate"]
+                self.assertEqual(gate["status"], expected_gate)
+                gate_text = " ".join(gate["block_reasons"] + gate["caution_reasons"])
+                self.assertNotIn("受限地区 (US)", gate_text)
+                self.assertNotIn("出口国家 (US) 与当前所选目标地区不一致", gate_text)
+                self.assertIn(f"({new_loc})", gate_text)
+                self.assertIn("原报告出口为 US", gate_text)
+                shared = store.submit(dict(ident, scan_id=revised["scan_id"]), 0, server.build_preflight_gate, export=True)
+                self.assertEqual(shared["preflight_gate"]["status"], expected_gate)
+
+    def test_recheck_consecutive_timeouts_keep_failure_without_exit_changed(self):
+        store = reports.Snapshots()
+        fail_trace = probe((True, "ip=8.8.8.8\nloc=JP\ncolo=NRT\nwarp=off", 40, "", {"http_code": 200}))[0]
+        ident, _ = finalized(store, fail_trace)
+        with patch.object(server, "curl_trace_fetch", side_effect=[TIMEOUT, TIMEOUT, TIMEOUT]), \
+                patch.object(server.SHUTDOWN_EVENT, "wait", return_value=False):
+            revised = store.recheck_exit(ident, 0, server._refresh_exit, server.build_preflight_gate)
+        cf_chk = next(c for c in revised["categories"]["ip_reputation"]["checks"] if c["id"] == "cf_trace")
+        self.assertEqual(cf_chk["status"], "FAIL")
+        self.assertFalse(cf_chk.get("requires_full_scan"))
+        self.assertNotEqual(cf_chk.get("reason_code"), "exit_changed")
+        self.assertTrue(cf_chk.get("recheck_unverified"))
+        self.assertIn("本次复测超时，未能确认是否变化", cf_chk.get("recheck_observed", ""))
+        self.assertEqual(revised["coverage"]["gaps"], [])
+
+    def test_recheck_failure_preserves_verified_pass_and_warn_reports(self):
+        store = reports.Snapshots()
+        ident, old = finalized(store, probe(OK)[0])
+        with patch.object(server, "curl_trace_fetch", side_effect=[TIMEOUT, TIMEOUT, TIMEOUT]), \
+                patch.object(server.SHUTDOWN_EVENT, "wait", return_value=False):
+            revised = store.recheck_exit(ident, 0, server._refresh_exit, server.build_preflight_gate)
+        cf_chk = next(c for c in revised["categories"]["ip_reputation"]["checks"] if c["id"] == "cf_trace")
+        self.assertEqual(cf_chk["status"], "PASS")
+        self.assertFalse(cf_chk.get("requires_full_scan"))
+        self.assertTrue(cf_chk.get("recheck_unverified"))
+        self.assertEqual(cf_chk.get("recheck_reason_code"), "exit_timeout")
+        self.assertIn("本次复测超时，未能确认是否变化", cf_chk.get("recheck_observed", ""))
+        self.assertIn("原结果保留。", cf_chk.get("recheck_observed", ""))
+        self.assertNotIn("原异常保留", cf_chk.get("recheck_observed", ""))
+        self.assertEqual(revised["egress_summary"]["loc"], "US")
+        self.assertEqual(revised["egress_summary"]["colo"], "IAD")
+        self.assertEqual(revised["geoip_matrix"][0], old["geoip_matrix"][0])
+        self.assertEqual(revised["domain_matrix"][0], old["domain_matrix"][0])
+        self.assertEqual(revised["preflight_gate"]["status"], "GO")
+        self.assertEqual(revised["coverage"]["gaps"], [])
+        self.assertEqual(store.exit_state("US"), "")
+        # A subsequent successful recheck clears the unverified recheck marker.
+        next_ident = dict(ident, scan_id=revised["scan_id"])
+        with patch.object(server, "curl_trace_fetch", return_value=OK):
+            recovered = store.recheck_exit(next_ident, 0, server._refresh_exit, server.build_preflight_gate)
+        cf_after = next(c for c in recovered["categories"]["ip_reputation"]["checks"] if c["id"] == "cf_trace")
+        self.assertEqual(cf_after["status"], "PASS")
+        self.assertFalse(cf_after.get("recheck_unverified"))
+        self.assertEqual(recovered["preflight_gate"]["status"], "GO")
+
+        # WARN report (unusual colo) also keeps WARN + original loc on non-timeout failure.
+        warn_store = reports.Snapshots()
+        warn_trace = probe((True, "ip=8.8.8.8\nloc=US\ncolo=NRT\nwarp=off", 40, "", {"http_code": 200}))[0]
+        warn_ident, _ = finalized(warn_store, warn_trace)
+        bad_http = (False, "", 50, "curl: (22) The requested URL returned error: 503", {"http_code": 503})
+        with patch.object(server, "curl_trace_fetch", return_value=bad_http):
+            warn_revised = warn_store.recheck_exit(warn_ident, 0, server._refresh_exit, server.build_preflight_gate)
+        warn_chk = next(c for c in warn_revised["categories"]["ip_reputation"]["checks"] if c["id"] == "cf_trace")
+        self.assertEqual(warn_chk["status"], "WARN")
+        self.assertTrue(warn_chk.get("recheck_unverified"))
+        self.assertIn("原结果保留。", warn_chk.get("recheck_observed", ""))
+        self.assertEqual(warn_revised["egress_summary"]["loc"], "US")
+        self.assertEqual(warn_store.exit_state("US"), "review")

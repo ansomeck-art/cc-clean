@@ -348,5 +348,32 @@ async function open(h) {
     assert.equal(h.el('cleanupConfirmBtn').disabled, true);
     assert.equal(h.count('execute'), 0);
   }
+  {
+    // Issue 4: Retained unselected apps (e.g. Safari) are informational only and must not enable quit or appear in quit confirm text.
+    const h = await harness();
+    h.respond = action => action === 'preview' ? preview(1, {
+      process_state: 'stopped', running_process_names: [], retained_process_names: ['Safari'],
+    }) : undefined;
+    await open(h);
+    assert.match(h.el('cleanupProcesses').textContent, /未选保留项另有 Safari 在运行，本次不会请求退出/);
+    assert.equal(h.el('cleanupQuitWrap').classList.contains('hidden'), true);
+    confirm(h);
+    assert.doesNotMatch(h.el('cleanupConfirmText').textContent, /正常退出.*Safari/);
+    assert.match(h.el('cleanupConfirmText').textContent, /不请求退出应用/);
+  }
+  {
+    // Non-quittable background helpers must not expose the quit checkbox or claim GUI exit in confirm text.
+    const h = await harness();
+    h.respond = action => action === 'preview' ? preview(1, {
+      process_state: 'running', running_process_names: [],
+      background_process_names: ['Claude Native Host'],
+    }) : undefined;
+    await open(h);
+    assert.match(h.el('cleanupProcesses').textContent, /Claude Native Host.*不支持请求窗口退出/);
+    assert.equal(h.el('cleanupQuitWrap').classList.contains('hidden'), true);
+    confirm(h);
+    assert.doesNotMatch(h.el('cleanupConfirmText').textContent, /正常退出.*Claude Native Host/);
+    assert.match(h.el('cleanupConfirmText').textContent, /不请求退出应用/);
+  }
   console.log('Offline cleanup UI checks passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

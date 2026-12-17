@@ -1256,6 +1256,8 @@ _NOTES = {
     "changed": "复检发现清单外的新项目，已保留，请重新预览。",
 }
 _DAEMONS = {"cookied", "com.apple.WebKit.Networking", "cfprefsd"}
+_NON_QUITTABLE_HELPERS = (_MAC_CLAUDE_PROC_NAMES - {"Claude"}) | {"Claude Native Host", "cowork-svc.exe"}
+_NON_GUI_PROCS = _DAEMONS | _NON_QUITTABLE_HELPERS
 _LIMIT = 25000
 
 
@@ -1307,8 +1309,7 @@ def _request_exit(plat, running, runner, cancel):
     for pid, name in running.items():
         if cancel.is_set():
             break
-        if name in _DAEMONS or name in (_MAC_CLAUDE_PROC_NAMES - {"Claude"}) or name in {
-                "Claude Native Host", "cowork-svc.exe"} or name in requested:
+        if name in _NON_GUI_PROCS or name in requested:
             continue
         if plat == "darwin":
             # Names come exclusively from the built-in foreground app list.
@@ -1409,12 +1410,15 @@ def _personal_items(path, roots):
                 elif len(relative) == 3 and relative[0] == "projects" and child.name == "memory":
                     label = "项目记忆（保留）"
                 elif child.is_dir() and (relative == ("projects",) or
-                                         (len(relative) == 2 and relative[0] == "projects")):
+                                         (len(relative) == 2 and relative[0] == "projects") or
+                                         relative == ("state",)):
                     todo.append(child)
                     continue
                 elif child.is_file():
                     if relative == ("settings.json",):
                         category, label = "config", "CLI 个人设置"
+                    elif relative == ("state", "unattended-serving-consent.json"):
+                        category, label = "desktop", "无人值守服务硬件绑定记录"
                     elif len(relative) == 3 and relative[0] == "projects" and child.suffix == ".jsonl":
                         category, label = "history", "项目会话记录"
                 yield _file_row(child, label, category)
@@ -1466,7 +1470,17 @@ def _classify(group, item, roots):
                     yield _file_row(child, "桌面应用可再生成缓存", "cache")
                 elif child.name in {"config.json", "Preferences", "Local State"} and child.is_file():
                     yield _file_row(child, "桌面应用个人设置", "config")
-                elif child.name in {"IndexedDB", "Local Storage", "Session Storage", "Cookies", "sentry", "fcache", "ant-did"}:
+                elif child.name in {
+                    "IndexedDB", "Local Storage", "Session Storage", "Cookies",
+                    "Cookies-journal", "Cookies-wal", "Cookies-shm",
+                    "Network", "DIPS", "DIPS-wal", "DIPS-journal",
+                    "SharedStorage", "SharedStorage-wal", "Trust Tokens", "Trust Tokens-journal",
+                    "Service Worker", "WebStorage", "blob_storage",
+                    "sentry", "fcache", "ant-did",
+                } or (child.name in {
+                    "ant-device-registry.json", "ant-device-key-generation.json",
+                    "ant-device-key-read.json", "bridge-state.json",
+                } and child.is_file()):
                     yield _file_row(child, "桌面应用本地存储", "desktop")
                 else:
                     yield _file_row(child, "未知文件或混合内容（保留）", "protected")
@@ -1564,10 +1578,18 @@ def _inventory(scope, runner, *, preview=False):
     finally:
         _gaps.reset(token)
     selected = [i for i in items if i["disposition"] == "selected"]
+    selected_owners = {n for i in selected for n in i["_owners"]}
     names = {n for i in items if i["_category"] != "protected" for n in i["_owners"]}
-    running = _processes(plat, names, runner) if names and source else {}
-    if running is None:
+    all_running = _processes(plat, names, runner) if names and source else {}
+    if all_running is None:
+        running = None
         gaps.add("process")
+        retained_process_names = []
+        background_process_names = []
+    else:
+        running = {p: n for p, n in all_running.items() if n in selected_owners}
+        background_process_names = sorted(set(running.values()) & _NON_QUITTABLE_HELPERS)
+        retained_process_names = sorted((set(all_running.values()) - set(running.values())) - _NON_GUI_PROCS)
     categories = []
     for category, (title, impact) in CATEGORIES.items():
         n = sum(i["_category"] == category and i["disposition"] != "unverified" for i in items)
@@ -1597,7 +1619,9 @@ def _inventory(scope, runner, *, preview=False):
         "supported": supported, "include_cli": cli, "include_keychain": keychain and plat == "darwin",
         "include_browsers": browsers, "groups": groups, "categories": categories, "summary": summary,
         "process_state": "unknown" if running is None else "running" if running else "stopped",
-        "running_process_names": sorted(set((running or {}).values()) - _DAEMONS),
+        "running_process_names": sorted(set((running or {}).values()) - _NON_GUI_PROCS),
+        "background_process_names": background_process_names,
+        "retained_process_names": retained_process_names,
         "running_process_count": len(running) if running is not None else None,
         "total_items": len(items), "selected_count": len(selected), "retained_count": retained,
         "unverified_count": len(gaps), "browser_tcc_denied": "safari" in gaps,
@@ -1637,10 +1661,17 @@ def cleanup_status(confirm, *, cancel=False):
 
 def execute_cleanup(confirm, include_cli=None, include_keychain=None, include_browsers=None, *,
                     authorized=None, allow_quit=None, home=None, tmpdir=None,
-                    platform_name=None, run_cmd_fn=None):
+                    platform_name=None, run_cmd_fn=None, on_complete=None):
     scope = _scope(include_cli, include_keychain, include_browsers, authorized, allow_quit,
                    home, tmpdir, platform_name)
-    return confirmations.run(confirm, scope, lambda t: _execute(t, run_cmd_fn or _default_run_cmd))
+
+    def _run(t):
+        res = _execute(t, run_cmd_fn or _default_run_cmd)
+        if on_complete is not None:
+            on_complete(res)
+        return res
+
+    return confirmations.run(confirm, scope, _run)
 
 
 def _apply(item, roots, runner):
@@ -1670,13 +1701,16 @@ def _execute(ticket, runner):
     initial, selected, digest, running, gaps, before = _inventory(scope, runner)
     notes = list(initial["manual_boundaries"])
     exited, problems = [], []
+    attempted_write = False
     counts = dict(selected=len(selected), verified_done=0, failed=0, skipped=0, unverified=0,
                   retained=initial["retained_count"], unreadable_scopes=len(gaps))
     units = dict(records=0, files=0, directories=0, system=0)
 
     def result(status, title):
+        mutated = bool(attempted_write or exited or counts["verified_done"] or counts["failed"] or counts["unverified"])
         return dict(status=status, summary=title, counts=counts, units=units, exited_apps=exited,
                     stopped_processes=len(exited), failed_items=problems, manual_notes=notes,
+                    mutated=mutated,
                     ok=status in {"DONE", "DONE_RETAINED", "EMPTY"}, clean=status in {"DONE", "EMPTY"})
 
     def stop(title):
@@ -1747,6 +1781,8 @@ def _execute(ticket, runner):
             ok, reason = _apply(item, roots, runner)
         except (ValueError, OSError):
             ok, reason = False, "执行异常，结果未知"
+        if not (ok and reason == "already_absent"):
+            attempted_write = True
         if ok and reason != "already_absent":
             pending.append(item)
         else:

@@ -1826,6 +1826,8 @@ def _exit_check(trace, target, neutral=False):
                              "本次出口核验已恢复。首次超时仍记录在本次报告中。")
         else:
             row = make_check("cf_trace", title, "PASS", observed, "本次出口国家符合目标地区。")
+        row["exit_loc"] = loc
+        row["exit_colo"] = colo or ""
     if history:
         row["detail"] += " " + history
     if len(attempts) > 1 and trace.get("ok"):
@@ -1859,18 +1861,59 @@ def _refresh_exit(raw):
              "timeout" if a["outcome"] == "network_timeout" else "failed" for a in trace["trace_attempts"]]
     ledger.append(dict(name="Claude · 单项复测", attempts=steps,
                        state="partial" if len(steps) > 1 and trace["ok"] else steps[-1]))
+    orig_loc = str(original.get("loc") or summary.get("loc") or "").upper()
+    base_detail = old.get("_base_detail") or old["detail"]
+    if old["status"] != "UNVERIFIED" and not trace["ok"]:
+        kind = ("本次复测超时，未能确认是否变化"
+                if check.get("reason_code") == "exit_timeout"
+                else "本次复测未取得有效出口样本，未能确认是否变化")
+        keep_note = "原异常保留。" if old["status"] == "FAIL" else "原结果保留。"
+        old.update(
+            _base_detail=base_detail,
+            recheck_unverified=True,
+            recheck_reason_code=check.get("reason_code", "exit_unknown"),
+            recheck_observed=f"{kind}（{check['observed']}）。{keep_note}",
+            detail=f"{base_detail} 单项复测：{kind}（{check['observed']}）。{keep_note}",
+        )
+        return
     if old["status"] == "FAIL" and check["status"] != "FAIL":
-        old.update(requires_full_scan=True, reason_code="exit_changed",
-                   detail=old["detail"] + " 单项复测：" + check["observed"] + "。原异常保留，请重新全面扫描。")
+        new_loc = str(trace.get("loc") or "").upper()
+        old.update(
+            _base_detail=base_detail,
+            requires_full_scan=True,
+            reason_code="exit_changed",
+            recheck_changed=True,
+            recheck_loc=new_loc,
+            recheck_unverified=False,
+            recheck_observed=(f"原报告出口为 {orig_loc}，本次复测为 {check['observed']}；出口已变化，请重新全面扫描。"
+                              if orig_loc else f"本次复测为 {check['observed']}；出口已变化，请重新全面扫描。"),
+            detail=f"{base_detail} 单项复测：{check['observed']}。原异常保留，请重新全面扫描。",
+        )
         return
     if changed:
         # A sample from another exit cannot validate a previously collected report.
+        new_loc = str(trace.get("loc") or "").upper()
         if check["status"] != "FAIL":
             check.update(status="UNVERIFIED", observed="出口参考发生变化，请重新全面扫描")
-        check.update(requires_full_scan=True, reason_code="exit_changed",
-                     detail=check["detail"] + " 本次结果不能与原出口的检查合并。")
+            recheck_msg = (f"原报告出口为 {orig_loc}，本次复测出口已变化，请重新全面扫描。"
+                           if orig_loc else "出口参考发生变化，请重新全面扫描。")
+        else:
+            recheck_msg = (f"原报告出口为 {orig_loc}，本次复测为 {check['observed']}（无法与原报告合并，请重新全面扫描）。"
+                           if orig_loc else f"本次复测为 {check['observed']}（无法与原报告合并，请重新全面扫描）。")
+        scope_note = (f" 原报告出口国家为 {orig_loc}，本次复测出口国家为 {new_loc}，本次结果不能与原出口的检查合并，请重新全面扫描。"
+                      if orig_loc and new_loc and orig_loc != new_loc
+                      else " 本次结果不能与原出口的检查合并。")
+        check.update(
+            requires_full_scan=True,
+            reason_code="exit_changed",
+            recheck_changed=True,
+            recheck_observed=recheck_msg,
+            detail=check["detail"] + scope_note,
+        )
         ip_checks[ip_checks.index(old)] = check
         return
+    old.pop("recheck_unverified", None)
+    old.pop("recheck_observed", None)
     if old["status"] == "UNVERIFIED" and check["status"] == "PASS":
         check.update(status="INFO", recovered=True, observed="单项复测成功 · " + check["observed"])
     rows[0] = trace
@@ -2947,14 +2990,46 @@ def build_preflight_gate(
 
     # 1. Egress in restricted country
     eg_loc = str((egress_summary or {}).get("loc") or "").upper()
+    eg_colo = str((egress_summary or {}).get("colo") or "").upper()
     cf_chk = by_id.get("cf_trace") or {}
-    if eg_loc in RESTRICTED_COUNTRIES or (cf_chk.get("status") == "FAIL" and cf_chk.get("severity") == "critical"):
-        add_block(f"当前出口归属受限地区 ({eg_loc or '受限区'})")
-    elif cf_chk.get("status") == "FAIL":
-        if eg_loc and (egress_summary or {}).get("colo") not in RESTRICTED_COLOS:
-            add_caution(f"出口国家 ({eg_loc}) 与当前所选目标地区不一致")
+    has_chk_exit = "exit_loc" in cf_chk or "exit_colo" in cf_chk
+    chk_loc = str(cf_chk.get("exit_loc") or "").upper()
+    chk_colo = str(cf_chk.get("exit_colo") or "").upper()
+    if cf_chk.get("recheck_changed"):
+        recheck_loc = str(cf_chk.get("recheck_loc") or chk_loc or "").upper()
+        orig_note = f"（原报告出口为 {eg_loc}，需重新全面扫描）" if eg_loc and eg_loc != chk_loc else "（需重新全面扫描）"
+        if cf_chk.get("recheck_loc"):
+            old_loc = chk_loc or eg_loc
+            change_note = f"；单项复测出口为 {recheck_loc}，请重新全面扫描" if recheck_loc else "；单项复测出口已变化，请重新全面扫描"
+            if old_loc in RESTRICTED_COUNTRIES or (cf_chk.get("status") == "FAIL" and cf_chk.get("severity") == "critical"):
+                add_block(f"原报告出口归属受限地区 ({old_loc or '受限区'}){change_note}")
+            elif cf_chk.get("status") == "FAIL":
+                old_colo = chk_colo if has_chk_exit else eg_colo
+                if old_loc and old_colo not in RESTRICTED_COLOS:
+                    add_caution(f"原报告出口国家 ({old_loc}) 与当前所选目标地区不一致{change_note}")
+                else:
+                    add_caution(f"原报告出口或接入机房异常{change_note}")
         else:
-            add_caution("出口或接入机房异常，请查看实测结果")
+            if eg_loc in RESTRICTED_COUNTRIES:
+                add_block(f"原报告出口归属受限地区 ({eg_loc})；单项复测出口已变化，请重新全面扫描")
+            if chk_loc in RESTRICTED_COUNTRIES or (cf_chk.get("status") == "FAIL" and cf_chk.get("severity") == "critical"):
+                add_block(f"单项复测出口归属受限地区 ({chk_loc or '受限区'}){orig_note}")
+            elif cf_chk.get("status") == "FAIL":
+                if chk_loc and chk_colo not in RESTRICTED_COLOS:
+                    add_caution(f"单项复测出口国家 ({chk_loc}) 与当前所选目标地区不一致{orig_note}")
+                else:
+                    add_caution(f"单项复测出口或接入机房异常{orig_note}")
+    else:
+        active_loc = chk_loc if has_chk_exit else eg_loc
+        active_colo = chk_colo if has_chk_exit else eg_colo
+        if active_loc in RESTRICTED_COUNTRIES or (not has_chk_exit and eg_loc in RESTRICTED_COUNTRIES) or (
+                cf_chk.get("status") == "FAIL" and cf_chk.get("severity") == "critical"):
+            add_block(f"当前出口归属受限地区 ({active_loc or eg_loc or '受限区'})")
+        elif cf_chk.get("status") == "FAIL":
+            if active_loc and active_colo not in RESTRICTED_COLOS:
+                add_caution(f"出口国家 ({active_loc}) 与当前所选目标地区不一致")
+            else:
+                add_caution("出口或接入机房异常，请查看实测结果")
 
     # 2. Hard network / route / DNS / IPv6 / UDP leaks
     for cid, label in (
@@ -3093,6 +3168,7 @@ def build_preflight_gate(
         ("power_wake", "休眠后台唤醒设置可能造成代理瞬断"),
         ("mac_nc_vpn_cowork", "检测到系统 VPN 与 Cowork VM 冲突日志，请保持 TUN 开启并避免启用本地 Cowork VM"),
         ("mac_claude_managed_policy", "消费级 1p 模式下托管策略中的遥测禁用键会被自动剥离（不生效）"),
+        ("win_claude_managed_policy", "消费级 1p 模式下托管策略中的遥测禁用键会被自动剥离（不生效）"),
         ("mac_home_path_locale", "用户主目录名包含中文/非 ASCII 字符，将通过 window.desktopHomePath 暴露"),
         ("ip_reputation_signals", "第三方信誉库存在风险提示（仅供参考，不等于服务方结论）"),
         ("geoip_consistency", "多 GeoIP 库对出口归属存在分歧"),
@@ -3101,7 +3177,11 @@ def build_preflight_gate(
         if cid == "claude_startup_proxy" and chk and chk.get("evidence_scope") == "historical":
             continue
         if chk and chk.get("status") in ("WARN", "FAIL"):
-            add_caution(label)
+            if cid in ("mac_claude_managed_policy", "win_claude_managed_policy") and chk.get("policy_cautions"):
+                for item_caution in chk["policy_cautions"]:
+                    add_caution(item_caution)
+            else:
+                add_caution(label)
 
     status = "BLOCK" if block_reasons else ("CAUTION" if caution_reasons else "GO")
     return {
@@ -3116,7 +3196,7 @@ RUN_MODE = "cli"
 NATIVE_READY = False
 PREFS_DEFAULTS = {"target": "US", "interval_sec": 30, "auto_start_monitor": True, "notify_enabled": True,
                   "protection_enabled": IS_MACOS, "local_interval_ms": 100, "protection_mode": "alert",
-                  "network_mode": "local_tun"}
+                  "network_mode": "local_tun", "network_mode_remembered": False}
 # 'alert': observe and notify only. 'hard_leak': terminate Claude only on an explicit,
 # observed leak (restricted egress, TUN/route bypass, CN fields in Claude's own files).
 PROTECTION_MODES = ("alert", "hard_leak")
@@ -3159,7 +3239,7 @@ def _validate_prefs(changes):
         raise ValueError("interval must be 15, 30 or 60")
     if "local_interval_ms" in result and (type(result["local_interval_ms"]) is not int or result["local_interval_ms"] not in {50, 100, 250, 500}):
         raise ValueError("local interval must be 50, 100, 250 or 500 ms")
-    for key in ("auto_start_monitor", "notify_enabled", "protection_enabled"):
+    for key in ("auto_start_monitor", "notify_enabled", "protection_enabled", "network_mode_remembered"):
         if key in result and type(result[key]) is not bool:
             raise ValueError("preference must be boolean")
     if "protection_mode" in result and result["protection_mode"] not in PROTECTION_MODES:
@@ -3476,6 +3556,7 @@ class MonitorController:
         self._running = False
         self._target = "US"
         self._interval_sec = 30
+        self._network_mode = "local_tun"
         self._stop_event = threading.Event()
         self._reconfigure = threading.Event()
         self._thread = None
@@ -3563,13 +3644,15 @@ class MonitorController:
             pass
 
     def configure(self, target, interval, emit=True):
+        prefs = get_prefs()
+        net_mode = prefs.get("network_mode") if prefs.get("network_mode") in NETWORK_MODES else "local_tun"
         with self._lock:
-            changed = self._target != target or self._interval_sec != interval
-            self._target, self._interval_sec = target, interval
+            changed = (self._target != target or self._interval_sec != interval
+                       or self._network_mode != net_mode)
+            self._target, self._interval_sec, self._network_mode = target, interval, net_mode
             if changed:
                 self._reconfigure.set()
         if self.protection is not None:
-            prefs = get_prefs()
             previous_protection = self.protection.status()
             if self.traffic is not None and prefs['protection_enabled'] and not previous_protection.get('enabled'):
                 # A purely observational period must not arm old action evidence.
@@ -3594,8 +3677,10 @@ class MonitorController:
                 previous.join(timeout=22)
                 if previous.is_alive():
                     raise RuntimeError("previous monitor probe is still finishing")
+            prefs = get_prefs()
+            net_mode = prefs.get("network_mode") if prefs.get("network_mode") in NETWORK_MODES else "local_tun"
             with self._lock:
-                self._target, self._interval_sec = values["target"], values["interval_sec"]
+                self._target, self._interval_sec, self._network_mode = values["target"], values["interval_sec"], net_mode
                 self._running = True
             if self.traffic is not None:
                 try:
@@ -3604,7 +3689,6 @@ class MonitorController:
                 except Exception:
                     self._traffic_error = '后台连接观察未能启动；当前覆盖未知'
             if self.protection is not None:
-                prefs = get_prefs()
                 try:
                     self._apply_kill_policy(prefs)
                     self.protection.start(values["target"], prefs["protection_enabled"], prefs["local_interval_ms"], interval_sec)
@@ -3689,8 +3773,13 @@ class MonitorController:
             target, interval, error = self._target, self._interval_sec, self._error
         with HISTORY_LOCK:
             items, baseline, cursor = list(PULSE_HISTORY), BASELINE_IP, _history_cursor()
-        # A previous target's result cannot paint the newly selected target green.
-        latest = next((event for event in reversed(items) if event.get("target") == target), None)
+        prefs = get_prefs()
+        current_mode = prefs.get("network_mode") if prefs.get("network_mode") in NETWORK_MODES else "local_tun"
+        # Neither a previous target's result nor an opposite network mode's pulse may paint current status.
+        latest = next((
+            event for event in reversed(items)
+            if event.get("target") == target and event.get("network_mode", current_mode) == current_mode
+        ), None)
         traffic = None
         if self.traffic is not None:
             try:
@@ -3701,7 +3790,7 @@ class MonitorController:
                     history_cursor=cursor, total_count=len(items), anomaly_count=sum(bool(e.get("anomaly")) for e in items),
                     jump_count=sum(bool(e.get("changed_ip")) for e in items),
                     wake_count=sum(bool(e.get("wake_detected")) for e in items),
-                    latest=latest, items=items, monitor_error=error, prefs=get_prefs(),
+                    latest=latest, items=items, monitor_error=error, prefs=prefs,
                     scan_exit_state=_SNAPSHOTS.exit_state(target),
                     protection=self.protection.status() if self.protection is not None else None,
                     traffic=traffic, traffic_error=self._traffic_error)
@@ -3995,9 +4084,15 @@ class RegionGuardHandler(http.server.BaseHTTPRequestHandler):
                     if action == "preview":
                         result = claude_cleaner.preview_cleanup(**body)
                     elif action == "execute":
-                        result = claude_cleaner.execute_cleanup(**body)
+                        def _after_cleanup(res):
+                            if isinstance(res, dict) and res.get("mutated"):
+                                invalidate_scans()
+                                MONITOR._emit()
+                        result = claude_cleaner.execute_cleanup(**body, on_complete=_after_cleanup)
                     else:
                         result = claude_cleaner.cleanup_status(body["confirm"], cancel=action == "cancel")
+                    if action != "preview" and isinstance(result, dict):
+                        result = {**result, "scan_revision": get_prefs()["scan_revision"]}
                 except PreviewConflict as exc:
                     self._send_json(409, {"error": str(exc)})
                     return

@@ -180,7 +180,8 @@ class MacWarningScopeTests(unittest.TestCase):
         for state in ('denied', 'error', 'changed', 'limited'):
             with self.subTest(state=state), patch.object(mac, '_safe_sqlite_query', return_value=(state, [])):
                 result = mac.scan_safari(self.home)
-                self.assertEqual(result['status'], 'INFO')
+                self.assertEqual(result['status'], 'UNVERIFIED')
+                self.assertTrue(result['incomplete'])
                 self.assertIn('未获验证', result['observed'])
                 self.assertIn('未获验证', result['detail'])
                 self.assertIn('零计数不证明安全', result['detail'])

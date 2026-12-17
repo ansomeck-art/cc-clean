@@ -562,6 +562,51 @@ class ReverseReportGuardsTests(unittest.TestCase):
         self.assertIn("unattended-serving-consent.json", bind_chk["observed"])
         self.assertNotIn("deadbeef1234", json.dumps(bind_chk))
 
+    def test_managed_policy_merges_coexisting_warnings_and_rejects_invalid_otlp(self):
+        mp_dir = Path(self.temp.name) / "managed_prefs_merge"
+        mp_dir.mkdir(parents=True, exist_ok=True)
+        mp = mp_dir / "com.anthropic.claudefordesktop.plist"
+
+        # 1) 1p mode with BOTH telemetry disable key and valid OTLP must retain BOTH warnings
+        with open(mp, "wb") as f:
+            plistlib.dump({
+                "disableNonessentialTelemetry": True,
+                "otlpEndpoint": "https://secret-collector.internal/v1/traces",
+                "otlpAuthMode": "inference-credential",
+            }, f)
+        both = mac_platform.inspect_macos_claude_managed_policy(home=self.home, managed_dirs=(mp_dir,))
+        self.assertEqual(both["status"], "WARN")
+        self.assertIn("托管策略已配置 OTLP 导出", both["observed"])
+        self.assertIn("disableNonessentialTelemetry", both["observed"])
+        self.assertIn("不推断实际网络连接或传输", both["detail"])
+        self.assertNotIn("secret-collector.internal", json.dumps(both))
+        gate = server.build_preflight_gate({"sys": {"checks": [both]}}, {"loc": "US"}, [])
+        self.assertEqual(len(gate["caution_reasons"]), 2)
+
+        # 2) Integer, whitespace, or non-URL OTLP endpoint must NEVER be reported as configured OTLP export
+        for invalid_ep in (42, "   ", "", "not-a-valid-endpoint", ["https://secret.example"]):
+            with self.subTest(invalid_ep=invalid_ep):
+                with open(mp, "wb") as f:
+                    plistlib.dump({"disableAutoUpdates": True, "otlpEndpoint": invalid_ep}, f)
+                bad = mac_platform.inspect_macos_claude_managed_policy(home=self.home, managed_dirs=(mp_dir,))
+                self.assertEqual(bad["status"], "WARN")
+                self.assertNotIn("托管策略已配置 OTLP 导出", bad["observed"])
+                self.assertIn("OTLP 配置字段无效", bad["observed"])
+                self.assertNotIn("secret.example", json.dumps(bad))
+
+    def test_safari_incomplete_reasons_align_check_and_inventory_status(self):
+        for sql_state, expected_reason in (("denied", "denied"), ("error", "errors"), ("limited", "limited")):
+            with self.subTest(sql_state=sql_state), \
+                    patch.object(mac_platform, "_safe_sqlite_query", return_value=(sql_state, [])):
+                rep = mac_platform.mac_audit_claude_browser_residue(lambda *a, **k: (0, "", ""), self.home, app_paths=[])
+            chk = next(c for c in rep["checks"] if c["id"] == "safari_residue")
+            inv_row = next(r for r in rep["inventory"] if "Safari Default" in r["name"])
+            self.assertEqual(chk["status"], "UNVERIFIED")
+            self.assertEqual(inv_row["status"], "UNVERIFIED")
+            self.assertTrue(inv_row["incomplete"])
+            self.assertIn(expected_reason, inv_row["incomplete_reasons"])
+            self.assertIn("不能视为已清空", chk["detail"])
+
 
 
 if __name__ == "__main__":

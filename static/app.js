@@ -95,6 +95,9 @@
     if (protectionMode && ["alert", "hard_leak"].includes(prefs.protection_mode)) protectionMode.value = prefs.protection_mode;
     const networkMode = $("networkMode");
     if (networkMode && ["local_tun", "gateway"].includes(prefs.network_mode)) networkMode.value = prefs.network_mode;
+    if ($("nmRemember") && typeof prefs.network_mode_remembered === "boolean" && !cancelModeDialog) {
+      $("nmRemember").checked = prefs.network_mode_remembered;
+    }
     const mode = $("runModeBadge");
     if (mode) mode.textContent = prefs.run_mode === "menubar" ? "菜单栏常驻模式" : "CLI 终端模式";
   }
@@ -1332,15 +1335,24 @@
     const targetCode = report.target ? report.target.code : "SG";
     const badge = $("egressBadge");
     const exit = exitCheck(report);
-    if (!eg.loc || exit?.status === "UNVERIFIED" || exit?.requires_full_scan) {
+    if (exit?.requires_full_scan) {
+      badge.className = exit.status === "FAIL" ? "badge fail" : "badge warn";
+      badge.textContent = "需重新全面扫描";
+    } else if (!eg.loc || !exit || exit.status === "UNVERIFIED") {
       badge.className = "badge warn";
-      badge.textContent = exit?.requires_full_scan ? "需重新全面扫描" : "出口待核实";
-    } else if (eg.loc === targetCode && exit?.status !== "FAIL") {
-      badge.className = "badge pass";
-      badge.textContent = `CF: ${eg.loc} / ${eg.colo || "-"}`;
-    } else {
+      badge.textContent = "出口待核实";
+    } else if (exit.status === "FAIL" || eg.loc !== targetCode) {
       badge.className = "badge fail";
       badge.textContent = `CF: ${eg.loc || "?"} / ${eg.colo || "-"}`;
+    } else if (exit.status === "WARN") {
+      badge.className = "badge warn";
+      badge.textContent = `CF: ${eg.loc} / ${eg.colo || "-"}`;
+    } else if (exit.status === "INFO") {
+      badge.className = "badge info";
+      badge.textContent = `CF: ${eg.loc} / ${eg.colo || "-"}`;
+    } else {
+      badge.className = "badge pass";
+      badge.textContent = `CF: ${eg.loc} / ${eg.colo || "-"}`;
     }
     const zoneLabel = eg.timezone_candidates?.join("、") || eg.timezone || "-";
     $("egressMeta").textContent = `${eg.asn || "未知 ASN"} · 时区参考 ${zoneLabel} · rDNS: ${eg.rdns || "无"}`;
@@ -1444,6 +1456,11 @@
     $("domainBody").innerHTML = domainHtml + tpHtml;
   }
 
+  function effectiveRowStatus(row) {
+    const status = ["FAIL", "WARN", "INFO", "PASS", "UNVERIFIED"].includes(row?.status) ? row.status : "UNVERIFIED";
+    return row?.incomplete && (status === "INFO" || status === "PASS") ? "UNVERIFIED" : status;
+  }
+
   function renderClaudeInventory(report) {
     const rows = Array.isArray(report.claude_file_inventory) ? report.claude_file_inventory : [];
     const tbody = $("inventoryBody");
@@ -1460,8 +1477,7 @@
     if (badge) {
       const counts = {FAIL: 0, WARN: 0, INFO: 0, PASS: 0, UNVERIFIED: 0};
       for (const row of rows) {
-        const status = Object.hasOwnProperty.call(counts, row.status) ? row.status : "UNVERIFIED";
-        counts[row.incomplete && (status === "INFO" || status === "PASS") ? "UNVERIFIED" : status]++;
+        counts[effectiveRowStatus(row)]++;
       }
       const parts = [`已查 ${rows.length} 项`];
       for (const [key, label] of [["FAIL", "高危"], ["WARN", "警告"], ["UNVERIFIED", "未核实"], ["INFO", "提示"], ["PASS", "通过"]]) {
@@ -1475,14 +1491,15 @@
     }
     tbody.innerHTML = rows
       .map((r) => {
-        const rowCls = r.status === "FAIL" ? "row-danger" : r.status === "WARN" ? "row-conflict" : "";
+        const st = effectiveRowStatus(r);
+        const rowCls = st === "FAIL" ? "row-danger" : (st === "WARN" || st === "UNVERIFIED") ? "row-conflict" : "";
         return `<tr class="${rowCls}">
           <td>${escapeHtml(r.module)}</td>
           <td><strong>${escapeHtml(r.name)}</strong></td>
           <td class="mono wrap-cell">${escapeHtml(r.path)}</td>
           <td class="wrap-cell">${escapeHtml(r.purpose)}</td>
           <td class="wrap-cell">${escapeHtml(r.observed)}</td>
-          <td>${badgeHtml(r.status)}</td>
+          <td>${badgeHtml(st)}</td>
         </tr>`;
       })
       .join("");
@@ -1498,8 +1515,9 @@
     const html = allCats
       .map(([, cat]) => {
         const checks = (cat.checks || []).filter((c) => {
-          if (currentFilter === "issues") return c.status === "FAIL" || c.status === "WARN" || c.status === "UNVERIFIED";
-          if (currentFilter === "fail") return c.status === "FAIL";
+          const st = effectiveRowStatus(c);
+          if (currentFilter === "issues") return st === "FAIL" || st === "WARN" || st === "UNVERIFIED";
+          if (currentFilter === "fail") return st === "FAIL";
           return true;
         });
         if (!checks.length) {
@@ -1510,14 +1528,15 @@
         }
         const currentChecks = checks.filter((check) => !isHistoricalCheck(check));
         const historicalChecks = checks.filter(isHistoricalCheck);
-        const failCnt = currentChecks.filter((c) => c.status === "FAIL").length;
-        const warnCnt = currentChecks.filter((c) => c.status === "WARN").length;
-        const catBadge = failCnt ? "FAIL" : warnCnt ? "WARN" : currentChecks.length && currentChecks.every((check) => check.status === "PASS") ? "PASS" : "INFO";
+        const failCnt = currentChecks.filter((c) => effectiveRowStatus(c) === "FAIL").length;
+        const warnCnt = currentChecks.filter((c) => effectiveRowStatus(c) === "WARN").length;
+        const catBadge = failCnt ? "FAIL" : warnCnt ? "WARN" : currentChecks.length && currentChecks.every((check) => effectiveRowStatus(check) === "PASS") ? "PASS" : "INFO";
 
         const itemsHtml = checks
           .map((c) => {
             const historical = isHistoricalCheck(c);
-            const stCls = `status-${String(c.status || "info").toLowerCase()}`;
+            const st = effectiveRowStatus(c);
+            const stCls = `status-${String(st || "info").toLowerCase()}`;
             let fixBlock = "";
             if (c.fix_advice || c.fix_cmd) {
               fixBlock = `<div class="check-fix">
@@ -1529,11 +1548,11 @@
                 }
               </div>`;
             }
-            const redBadge = c.severity === "critical" && c.status === "FAIL" ? `<span class="badge redline">${historical ? "历史红码" : "红线"}</span>` : "";
+            const redBadge = c.severity === "critical" && st === "FAIL" ? `<span class="badge redline">${historical ? "历史红码" : "红线"}</span>` : "";
             return `<div class="check-item ${stCls}">
               <div class="check-top">
                 <span class="check-title">${escapeHtml(c.title)}</span>
-                <div class="check-badges">${redBadge}${badgeHtml(c.status)}</div>
+                <div class="check-badges">${redBadge}${badgeHtml(st)}</div>
               </div>
               ${historical ? `<div class="check-detail">历史提示 · 当前 0 扣分；原状态与计数保留，不代表当前仍在失败。</div>` : ""}
               <div class="check-observed">${escapeHtml(c.observed)}</div>
@@ -1654,8 +1673,8 @@
     button.hidden = Boolean(check.requires_full_scan);
     const timestamp = report.exit_recheck_at?.replace("T", " ");
     const prefix = timestamp ? `单项复测 ${timestamp} · 其他检查保留原采样时间。` : "";
-    $("exitRecheckResult").textContent = prefix + (check.requires_full_scan
-      ? "出口参考有变化，请重新全面扫描。" : check.observed);
+    $("exitRecheckResult").textContent = prefix + (check.recheck_observed || (check.requires_full_scan
+      ? "出口参考有变化，请重新全面扫描。" : check.observed));
   }
 
   async function recheckExit() {
@@ -2496,7 +2515,11 @@
   $("scanBtn").addEventListener("click", () => {
     if (cleanupOnly) {
       cleanupOnly = false;
+      desktopSection("scan");
       clearCleanupLink();
+      if (typeof location !== "undefined" && location?.hash === "#autostart-guide" && typeof history !== "undefined") {
+        history.replaceState(history.state, "", location.pathname + location.search);
+      }
       networkModeGate = initNetworkModeGate();
     }
     return runFullScan();
@@ -2640,13 +2663,19 @@
     ).join("");
     if (focused) cleanupChecks().find(c => c.dataset.category === focused)?.focus?.({preventScroll:true});
     const running = data.process_state === "running" && data.running_process_names.length > 0;
+    const bgNames = Array.isArray(data.background_process_names) && data.background_process_names.length > 0
+      ? data.background_process_names.join("、") : "";
+    const retainedRunning = Array.isArray(data.retained_process_names) && data.retained_process_names.length > 0
+      ? `（未选保留项另有 ${data.retained_process_names.join("、")} 在运行，本次不会请求退出。）` : "";
     displayedCleanupApps = data.running_process_names.slice();
-    $("cleanupProcesses").textContent = running
-      ? "正在运行的关联应用有 " + data.running_process_names.join("、") + "。"
+    $("cleanupProcesses").textContent = (running
+      ? "正在运行的关联应用有 " + data.running_process_names.join("、") + "。" +
+        (bgNames ? `（另有后台辅助进程 ${bgNames}，主应用退出后若仍驻留将跳过占用项。）` : "")
       : data.process_state === "stopped" ? "未检测到正在运行的关联应用。"
       : data.process_state === "unknown" ? "无法确认应用是否退出，将跳过相关操作。"
-      : "有关联服务正在运行，仍被占用的项目将跳过。";
-    $("cleanupProcessBox").classList.toggle("hidden", data.process_state === "stopped");
+      : bgNames ? `有关联后台服务正在运行（${bgNames}，不支持请求窗口退出，仍被占用的项目将跳过）。`
+      : "有关联服务正在运行，仍被占用的项目将跳过。") + retainedRunning;
+    $("cleanupProcessBox").classList.toggle("hidden", data.process_state === "stopped" && !retainedRunning);
     $("cleanupQuitWrap").classList.toggle("hidden", !running);
     $("cleanupPermissions").classList.remove("hidden");
     $("cleanupExtras").classList.toggle("hidden", !data.categories.length);
@@ -2750,7 +2779,9 @@
     for (const c of data.categories) {
       if (options.authorized.includes(c.id)) lines.push(`${c.title} · ${c.impact}`);
     }
-    lines.push(options.allow_quit ? "允许请求正常退出 " + data.running_process_names.join("、") : "不请求退出应用，占用的项目将跳过。");
+    lines.push(options.allow_quit && data.running_process_names.length
+      ? "允许请求正常退出 " + data.running_process_names.join("、")
+      : "不请求退出应用，占用的项目将跳过。");
     $("cleanupConfirmItems").textContent = items.join("\n");
     $("cleanupConfirmItems").scrollTop = 0;
     $("cleanupConfirmText").textContent = lines.join("\n");
@@ -2784,7 +2815,50 @@
     $("cleanupStatusBtn").disabled = false;
   }
 
+  function cleanupDidMutate(data) {
+    if (!data || ["RECONFIRM", "EMPTY", "RETAINED_ONLY", "RUNNING", "READY"].includes(data.status)) return false;
+    if (typeof data.mutated === "boolean") return data.mutated;
+    const c = data.counts;
+    return Boolean(data.exited_apps?.length || (c && (c.verified_done > 0 || c.failed > 0 || c.unverified > 0)));
+  }
+
+  function markReportPreCleanupSnapshot(data) {
+    scanGeneration++;
+    if (expiryTimer !== null) clearTimeout(expiryTimer);
+    expiryTimer = null;
+    pendingSubmission = null;
+    scanConfig = null;
+    if (Number.isInteger(data?.scan_revision)) {
+      if (confirmedPreferences) {
+        confirmedPreferences = { ...confirmedPreferences, scan_revision: data.scan_revision };
+      }
+    } else {
+      prefsReady = refreshPreferences();
+    }
+    $("exportBtn").disabled = true;
+    if ($("exitRecheckPanel")) $("exitRecheckPanel").hidden = true;
+    if ($("retryScanSubmit")) $("retryScanSubmit").hidden = true;
+    $("scanBtn").disabled = false;
+    $("scanBtn").textContent = "重新全面扫描";
+    if (lastReport) {
+      const baseStamp = (lastReport.original_timestamp || lastReport.timestamp || "").replace("T", " ");
+      lastReport = {
+        ...lastReport,
+        original_timestamp: lastReport.original_timestamp || lastReport.timestamp || "",
+        phase: "PRE_CLEANUP_SNAPSHOT",
+        pre_cleanup_snapshot: true,
+      };
+      $("preflightBadge").className = "badge warn";
+      $("preflightBadge").textContent = "清理前快照";
+      $("scanTimestamp").textContent = baseStamp ? `${baseStamp}（清理前快照）` : "清理前快照";
+      $("preflightNote").textContent = "本机已执行清理，当前显示为清理前快照，不能当作最新报告导出。如需最新结论请重新全面扫描。";
+      activeScanError = "本机已执行清理，当前报告已标记为清理前快照；请重新全面扫描后再导出最新结果。";
+      renderAlerts();
+    }
+  }
+
   function renderCleanupResult(data) {
+    if (cleanupDidMutate(data)) markReportPreCleanupSnapshot(data);
     const c = data.counts;
     const lines = [data.summary || data.error || "无法核实本次结果"];
     if (data.exited_apps?.length) lines.push("已退出的应用有 " + data.exited_apps.join("、"));
@@ -2943,19 +3017,26 @@
     }
   });
 
+  function isNetworkModeRemembered() {
+    if (confirmedPreferences && typeof confirmedPreferences.network_mode_remembered === "boolean") {
+      return confirmedPreferences.network_mode_remembered;
+    }
+    let remembered = "";
+    try { remembered = localStorage.getItem(NM_REMEMBER_KEY) || ""; } catch (_) {}
+    return ["local_tun", "gateway"].includes(remembered);
+  }
+
   function initNetworkModeGate() {
     const modal = $("networkModeModal");
     // Only a real DOM dialog may block scanning; headless/test harness elements resolve immediately.
     if (!modal || typeof modal.querySelectorAll !== "function") return Promise.resolve();
-    let remembered = "";
-    try { remembered = localStorage.getItem(NM_REMEMBER_KEY) || ""; } catch (_) {}
-    if (["local_tun", "gateway"].includes(remembered)) return Promise.resolve();
+    if (isNetworkModeRemembered()) return Promise.resolve();
     return new Promise((resolve) => {
-      modal.classList.remove("hidden");
       const radios = Array.from(modal.querySelectorAll('input[name="nmMode"]'));
       const confirmBtn = $("nmConfirm");
       let manual = false;
       let saving = false;
+      let detectStarted = false;
       const controller = new AbortController();
       const {signal} = controller;
       const finish = (confirmed) => {
@@ -2970,8 +3051,8 @@
         return true;
       };
       if ($("nmCleanupBtn")) $("nmCleanupBtn").disabled = false;
+      if ($("nmRemember")) $("nmRemember").checked = Boolean(confirmedPreferences?.network_mode_remembered);
       if (confirmBtn) confirmBtn.textContent = "确认并开始扫描";
-      modal.querySelector?.(".nm-dialog")?.scrollTo?.(0, 0);
       const select = (value) => {
         radios.forEach((r) => {
           r.checked = r.value === value;
@@ -2980,46 +3061,67 @@
         });
         if (confirmBtn) confirmBtn.disabled = !value;
       };
+      const startDetect = () => {
+        if (detectStarted || signal.aborted) return;
+        detectStarted = true;
+        modal.classList.remove("hidden");
+        modal.querySelector?.(".nm-dialog")?.scrollTo?.(0, 0);
+        requestLocalJson("/api/network/detect", {}, 8000).then((d) => {
+          if (signal.aborted) return;
+          if (!["local_tun", "gateway"].includes(d.recommended) || d.verified === false) {
+            if ($("nmDetect")) $("nmDetect").textContent = "未能确认网络模式。" + (d.reason || "请手动核实。");
+            return;
+          }
+          const recName = d.recommended === "gateway" ? "路由器 / 旁路由翻墙" : "本机代理";
+          if ($("nmDetect")) $("nmDetect").textContent = `自动识别：${d.reason || "未知"} → 推荐「${recName}」（可手动修改）`;
+          if ($("nmRecLocal")) $("nmRecLocal").classList.toggle("hidden", d.recommended !== "local_tun");
+          if ($("nmRecGateway")) $("nmRecGateway").classList.toggle("hidden", d.recommended !== "gateway");
+          if (!manual && !saving) select(d.recommended);
+        }).catch(() => {
+          if (!signal.aborted && $("nmDetect")) $("nmDetect").textContent = "自动识别失败，请根据实际情况手动选择。";
+        });
+      };
       radios.forEach((r) => r.addEventListener("change", () => {
         if (saving) return;
         manual = true;
         select(r.value);
       }, {signal}));
-      prefsReady.then(() => {
+      if (confirmedPreferences) {
+        startDetect();
+      }
+      Promise.resolve(prefsReady).finally(() => {
         if (signal.aborted) return;
-        const cur = confirmedPreferences && confirmedPreferences.network_mode;
-        if (!manual && !saving && cur && !radios.some((r) => r.checked)) select(cur);
-      });
-      requestLocalJson("/api/network/detect", {}, 8000).then((d) => {
-        if (signal.aborted) return;
-        if (!["local_tun", "gateway"].includes(d.recommended) || d.verified === false) {
-          if ($("nmDetect")) $("nmDetect").textContent = "未能确认网络模式。" + (d.reason || "请手动核实。");
+        if (isNetworkModeRemembered() && !manual && !saving) {
+          finish(true);
           return;
         }
-        const recName = d.recommended === "gateway" ? "路由器 / 旁路由翻墙" : "本机代理";
-        if ($("nmDetect")) $("nmDetect").textContent = `自动识别：${d.reason || "未知"} → 推荐「${recName}」（可手动修改）`;
-        if ($("nmRecLocal")) $("nmRecLocal").classList.toggle("hidden", d.recommended !== "local_tun");
-        if ($("nmRecGateway")) $("nmRecGateway").classList.toggle("hidden", d.recommended !== "gateway");
-        if (!manual && !saving) select(d.recommended);
-      }).catch(() => {
-        if (!signal.aborted && $("nmDetect")) $("nmDetect").textContent = "自动识别失败，请根据实际情况手动选择。";
+        if ($("nmRemember") && !saving) {
+          $("nmRemember").checked = Boolean(confirmedPreferences?.network_mode_remembered);
+        }
+        startDetect();
+        const cur = confirmedPreferences && confirmedPreferences.network_mode;
+        if (!manual && !saving && cur && !radios.some((r) => r.checked)) select(cur);
       });
       if (confirmBtn) confirmBtn.addEventListener("click", async () => {
         const picked = radios.find((r) => r.checked);
         if (!picked || saving) return;
         const choice = picked.value;
+        const remember = Boolean($("nmRemember") && $("nmRemember").checked);
         saving = true;
         if ($("nmCleanupBtn")) $("nmCleanupBtn").disabled = true;
         manual = true;
         radios.forEach((r) => { r.disabled = true; });
         confirmBtn.disabled = true;
         confirmBtn.textContent = "正在保存...";
-        const saved = await savePreferences({ network_mode: choice });
+        const payload = { network_mode: choice };
+        if ($("nmRemember")) payload.network_mode_remembered = remember;
+        const saved = await savePreferences(payload);
         let latest = null;
         if (saved) {
           try { latest = await requestLocalJson("/api/prefs"); } catch (_) {}
         }
-        if (!latest || latest.network_mode !== choice) {
+        if (!latest || latest.network_mode !== choice ||
+            (typeof latest.network_mode_remembered === "boolean" && $("nmRemember") && latest.network_mode_remembered !== remember)) {
           saving = false;
           if ($("nmCleanupBtn")) $("nmCleanupBtn").disabled = false;
           radios.forEach((r) => { r.disabled = false; });
@@ -3029,7 +3131,7 @@
         }
         applyPreferences(latest);
         try {
-          if ($("nmRemember") && $("nmRemember").checked) localStorage.setItem(NM_REMEMBER_KEY, choice);
+          if (remember) localStorage.setItem(NM_REMEMBER_KEY, choice);
           else localStorage.removeItem(NM_REMEMBER_KEY);
         } catch (_) {}
         finish(true);
@@ -3037,9 +3139,10 @@
     });
   }
 
-  if ($("nmReopenBtn")) $("nmReopenBtn").addEventListener("click", () => {
+  if ($("nmReopenBtn")) $("nmReopenBtn").addEventListener("click", async () => {
     clearCleanupLink();
     try { localStorage.removeItem(NM_REMEMBER_KEY); } catch (_) {}
+    await savePreferences({ network_mode_remembered: false });
     if (typeof location !== "undefined" && location && typeof location.reload === "function") location.reload();
   });
   if ($("autoStartMonitor")) $("autoStartMonitor").addEventListener("change", () => {

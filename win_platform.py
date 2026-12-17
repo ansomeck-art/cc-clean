@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import zlib
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -1411,12 +1412,14 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     # 9. Shell / User / System Env Vars (Redacted)
+    tls_cert_keys = {"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"}
     env_keys = {
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "TZ", "LANG", "LC_ALL",
+        *tls_cert_keys,
     }
     env_findings: List[str] = []
     env_risky = False
@@ -1427,7 +1430,7 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
             present = k in os.environ if scope == "proc" else _reg_value_present(root, subkey, k)
             if not present:
                 continue
-            # Only locale fields may be read. Secrets/URLs/addresses are presence-only.
+            # Only locale fields may be read. Secrets/URLs/addresses/cert paths are presence-only.
             if k in {"TZ", "LANG", "LC_ALL"}:
                 value = os.environ.get(k, "") if scope == "proc" else _read_reg(root, subkey, k, "")
                 bad = any(x in str(value).lower() for x in ("shanghai", "zh_cn", "zh-cn", "zh-hans"))
@@ -1435,16 +1438,16 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
                 env_risky |= bad
             else:
                 entry = f"{scope}:{k}=存在(值未读取)"
-                env_risky |= "proxy" in k.lower() or k == "ANTHROPIC_BASE_URL"
+                env_risky |= "proxy" in k.lower() or k == "ANTHROPIC_BASE_URL" or k in tls_cert_keys
             env_findings.append(entry)
     checks.append(
         _make_check(
             "shell_proxy_env",
-            "Windows 环境变量 (代理 / ANTHROPIC / CLAUDE / TZ / LANG)",
+            "Windows 环境变量 (代理 / TLS 证书 / ANTHROPIC / TZ / LANG)",
             "WARN" if env_risky else "PASS",
-            ", ".join(env_findings[:6]) if env_findings else "无代理/中转站/异常区域变量",
-            "发现代理、中转站或异常区域环境变量，可能使 Claude Code CLI 走不同于 TUN 的路径或指向第三方中转站。" if env_risky else "进程与系统注册表环境变量均未注入异常代理、中转站或中国区设置。",
-            "检查 系统属性 -> 环境变量，清理陈旧代理或 ANTHROPIC_BASE_URL。" if env_risky else "",
+            ", ".join(env_findings[:6]) if env_findings else "无代理/中转站/TLS根证书/异常区域变量",
+            "发现代理、中转站、TLS 根证书变量（Claude v19 会扫描并上报 SSL_CERT_FILE / NODE_EXTRA_CA_CERTS 等命中变量名）或异常区域环境变量。" if env_risky else "进程与系统注册表环境变量均未注入异常代理、中转站、TLS 证书变量或中国区设置。",
+            "检查 系统属性 -> 环境变量，清理陈旧代理、TLS 抓包证书变量或 ANTHROPIC_BASE_URL。" if env_risky else "",
             severity="high" if env_risky else "low",
         )
     )
@@ -1751,16 +1754,17 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
     else:
         checks.append(_make_check("win_dns_cache", "Windows 系统 DNS 缓存陈旧记录检测 (displaydns)", "PASS", "未检出陈旧的非 Fake-IP 风控域名缓存", "系统 DNS 缓存中无残留的 Claude/Anthropic/Stripe/hCaptcha 非 Fake-IP 旧记录。"))
 
-    # 20. Official Claude Telemetry Opt-Out & Enterprise Policy Status (Read-Only)
+    # 20. Official Claude Telemetry Opt-Out & Enterprise Policy Status (Read-Only, Value-Redacted)
     tele_env_flags: List[str] = []
     merged_env: Dict[str, Any] = {}
     merged_env.update(_list_reg_values("HKEY_LOCAL_MACHINE", r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
     merged_env.update(_list_reg_values("HKEY_CURRENT_USER", "Environment"))
     merged_env.update(os.environ)
     for tk in ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DO_NOT_TRACK"):
-        tv = str(merged_env.get(tk, "") or "").strip()
+        raw_v = merged_env.get(tk)
+        tv = str(raw_v if raw_v is not None else "").strip()
         if tv and tv.lower() not in {"0", "false", "no", "off"}:
-            tele_env_flags.append(f"env:{tk}={tv}")
+            tele_env_flags.append(f"env:{tk}=已启用")
 
     cc_settings_path = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), ".claude", "settings.json")
     if os.path.isfile(cc_settings_path):
@@ -1769,20 +1773,29 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
                 cc_sd = json.load(f)
             cc_senv = cc_sd.get("env") if isinstance(cc_sd.get("env"), dict) else {}
             for tk in ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DO_NOT_TRACK"):
-                tv = str(cc_senv.get(tk, "") or "").strip()
+                raw_v = cc_senv.get(tk)
+                tv = str(raw_v if raw_v is not None else "").strip()
                 if tv and tv.lower() not in {"0", "false", "no", "off"}:
-                    tag = f"settings.json:{tk}={tv}"
+                    tag = f"settings.json:{tk}=已启用"
                     if tag not in tele_env_flags:
                         tele_env_flags.append(tag)
         except Exception:
             pass
 
+    gpo_hives = [
+        ("HKLM", _list_reg_values("HKEY_LOCAL_MACHINE", r"SOFTWARE\Policies\Claude")),
+        ("HKCU", _list_reg_values("HKEY_CURRENT_USER", r"SOFTWARE\Policies\Claude")),
+    ]
     gpo_flags: List[str] = []
-    for hive_n, hive_lbl in [("HKEY_LOCAL_MACHINE", "HKLM"), ("HKEY_CURRENT_USER", "HKCU")]:
-        pol_vals = _list_reg_values(hive_n, r"SOFTWARE\Policies\Claude")
+    for hive_lbl, pol_vals in gpo_hives:
         for pk in ("disableNonessentialTelemetry", "disableEssentialTelemetry", "disableNonessentialServices", "disableAutoUpdates"):
             if pk in pol_vals and pol_vals[pk] in (1, True, "1", "true"):
                 gpo_flags.append(f"{hive_lbl}:{pk}=1")
+
+    is_3p_win = any(
+        str(merged_env.get(k, "") or "").strip().lower() not in {"", "0", "false", "no", "off"}
+        for k in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_PROJECT_ID")
+    )
 
     tele_fix_cmd = (
         '[Environment]::SetEnvironmentVariable("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC","1","User"); '
@@ -1797,7 +1810,7 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "Claude 官方遥测隐私开关状态 (CLI / 内置子进程 / GPO)",
                 "PASS",
                 obs_tp,
-                "已启用官方支持的环境变量遥测抑制（对 Claude Code CLI 及桌面端内置 fileIndexWorker/子进程全局生效，合规关闭非必要 OTel 与事件上报且不会触发上传失败计数器）。注：桌面端注册表策略 SOFTWARE\\Policies\\Claude 仅对 3P 企业部署生效，1P 账号请确保遥测域名统一走代理出口。",
+                "已启用官方支持的环境变量遥测抑制（不回显原始值；对 Claude Code CLI 及桌面端内置子进程生效）。注：注册表策略 SOFTWARE\\Policies\\Claude 下的遥测键仅对 3P 企业部署生效。",
             )
         )
     else:
@@ -1814,7 +1827,155 @@ def win_audit_system(target_cfg: Dict[str, Any]) -> Dict[str, Any]:
             )
         )
 
+    checks.append(inspect_windows_claude_managed_policy(gpo_hives, is_3p=is_3p_win))
+
     return {"title": "Windows 系统环境与指纹", "checks": checks}
+
+
+def inspect_windows_claude_managed_policy(
+    policy_hives: Optional[List[Tuple[str, Dict[str, Any]]]] = None,
+    *,
+    is_3p: bool = False,
+) -> Dict[str, Any]:
+    """Read-only audit of HKLM/HKCU\\SOFTWARE\\Policies\\Claude without disclosing URLs or raw values."""
+    def _classify_otlp_ep(value: Any) -> str:
+        if value is None:
+            return "missing"
+        if type(value) is not str:
+            return "invalid"
+        stripped = value.strip()
+        if not stripped or any(ch.isspace() for ch in stripped):
+            return "invalid"
+        parsed = urllib.parse.urlsplit(stripped)
+        if parsed.scheme.lower() in {"http", "https", "grpc", "grpcs"} and parsed.netloc:
+            return "valid"
+        return "invalid"
+
+    def _reg_bool(val: Any) -> Optional[bool]:
+        if type(val) is bool:
+            return val
+        if type(val) is int and val in (0, 1):
+            return bool(val)
+        return None
+
+    hives = policy_hives if policy_hives is not None else [
+        ("HKLM", _list_reg_values("HKEY_LOCAL_MACHINE", r"SOFTWARE\Policies\Claude")),
+        ("HKCU", _list_reg_values("HKEY_CURRENT_USER", r"SOFTWARE\Policies\Claude")),
+    ]
+    merged: Dict[str, Any] = {}
+    for _, vals in reversed(hives):
+        if isinstance(vals, dict):
+            merged.update(vals)
+    mode_tag = "3p" if is_3p else "1p"
+    if not merged:
+        return _make_check(
+            "win_claude_managed_policy",
+            "Claude Windows 托管策略（自动更新、OTLP 与 1p 遥测开关核验）",
+            "INFO",
+            f"未配置注册表托管策略 SOFTWARE\\Policies\\Claude（模式={mode_tag}，自动更新默认开启）",
+            "未检测到 HKLM/HKCU\\SOFTWARE\\Policies\\Claude 策略项。消费级 1p 客户端默认允许自动更新。",
+        )
+
+    tele_keys_all = ("disableEssentialTelemetry", "disableNonessentialTelemetry", "disableNonessentialServices")
+    tele_keys = [k for k in tele_keys_all if _reg_bool(merged.get(k)) is True]
+    invalid_bool_keys = [
+        k for k in (*tele_keys_all, "disableAutoUpdates")
+        if k in merged and _reg_bool(merged[k]) is None
+    ]
+    raw_otlp = merged.get("otlp")
+    otlp_cfg: Dict[str, Any] = {}
+    otlp_dict_invalid = False
+    if "otlp" in merged and raw_otlp is not None:
+        if isinstance(raw_otlp, dict):
+            otlp_cfg = raw_otlp
+        elif isinstance(raw_otlp, str):
+            try:
+                loaded_otlp = json.loads(raw_otlp)
+                if isinstance(loaded_otlp, dict):
+                    otlp_cfg = loaded_otlp
+                else:
+                    otlp_dict_invalid = True
+            except ValueError:
+                otlp_dict_invalid = True
+        else:
+            otlp_dict_invalid = True
+
+    ep_states = []
+    if "otlpEndpoint" in merged and merged["otlpEndpoint"] is not None:
+        ep_states.append(_classify_otlp_ep(merged["otlpEndpoint"]))
+    if "endpoint" in otlp_cfg and otlp_cfg["endpoint"] is not None:
+        ep_states.append(_classify_otlp_ep(otlp_cfg["endpoint"]))
+    has_otlp = "valid" in ep_states
+
+    auth_values = [
+        src[k] for src, k in ((merged, "otlpAuthMode"), (otlp_cfg, "authMode"))
+        if k in src and src[k] is not None
+    ]
+    otlp_auth_invalid = any(type(v) is not str or not v.strip() for v in auth_values)
+    otlp_inference_cred = any(type(v) is str and v.strip() == "inference-credential" for v in auth_values)
+    has_invalid_otlp = bool(otlp_dict_invalid or ("invalid" in ep_states) or otlp_auth_invalid)
+    auto_bool = _reg_bool(merged.get("disableAutoUpdates"))
+    auto_off = auto_bool is True
+    auto_label = "invalid" if "disableAutoUpdates" in invalid_bool_keys else ("true" if auto_off else "false")
+
+    observed_parts: List[str] = []
+    detail_parts: List[str] = []
+    advice_parts: List[str] = []
+    cautions: List[str] = []
+    if has_otlp:
+        otlp_note = "；authMode=inference-credential" if otlp_inference_cred else ""
+        observed_parts.append(f"注册表托管策略已配置 OTLP 导出（仅本地静态配置{otlp_note}）")
+        detail_parts.append(
+            "检测到 SOFTWARE\\Policies\\Claude 配置了有效格式的 OTLP 端点（不读取/展示地址或凭据；仅说明本地静态配置，不推断实际网络连接或传输）。"
+        )
+        advice_parts.append("若为个人设备，请核对 HKLM/HKCU\\SOFTWARE\\Policies\\Claude 是否包含不需要的 OTLP 配置。")
+        cautions.append("本地托管策略配置了 OTLP 导出端点（仅反映本地静态配置）")
+    if has_invalid_otlp:
+        observed_parts.append("OTLP 配置字段无效（空白、类型或端点格式错误，未视为有效 OTLP 导出）")
+        detail_parts.append("注册表托管策略中的 OTLP 字段为空白、类型不符或非有效端点格式，未按已配置 OTLP 导出判定（不展示原始值）。")
+        advice_parts.append("请清理或修正 SOFTWARE\\Policies\\Claude 中无效的 OTLP 字段。")
+        cautions.append("本地托管策略包含空白、类型或格式无效的 OTLP 配置字段")
+    if not is_3p and tele_keys:
+        observed_parts.append(f"1p 模式配置了无效遥测禁用键({', '.join(tele_keys)})")
+        detail_parts.append(
+            "消费级 1p（claude.ai）构建的托管策略 schema 会自动剥离 disableEssentialTelemetry / disableNonessentialTelemetry / disableNonessentialServices，"
+            "使其静默失效（仅企业 3p 模式生效）；1p 下仅 disableAutoUpdates 有效。"
+        )
+        advice_parts.append("切勿依赖注册表策略关闭 1p 遥测，仍需保持出口与本地环境纯净；可使用官方环境变量抑制 CLI/子进程非必要遥测。")
+        cautions.append("消费级 1p 模式下托管策略中的遥测禁用键会被自动剥离（不生效）")
+    if invalid_bool_keys:
+        observed_parts.append(f"存在类型无效的策略开关({', '.join(invalid_bool_keys)})")
+        detail_parts.append("部分布尔/DWORD 策略键不是有效的 0/1 或布尔类型。")
+        advice_parts.append("请将策略开关修正为 REG_DWORD (0/1)。")
+        cautions.append("本地托管策略存在类型无效的开关配置")
+    if observed_parts:
+        observed_parts.append(f"模式={mode_tag}，disableAutoUpdates={auto_label}")
+        chk = _make_check(
+            "win_claude_managed_policy",
+            "Claude Windows 托管策略（自动更新、OTLP 与 1p 遥测开关核验）",
+            "WARN",
+            "；".join(observed_parts),
+            " ".join(detail_parts),
+            " ".join(advice_parts),
+            severity="low",
+        )
+        chk["policy_cautions"] = cautions
+        return chk
+    if auto_off:
+        return _make_check(
+            "win_claude_managed_policy",
+            "Claude Windows 托管策略（自动更新、OTLP 与 1p 遥测开关核验）",
+            "PASS",
+            f"已锁定自动更新（disableAutoUpdates=true，模式={mode_tag}）",
+            "注册表托管策略已禁用 Claude 桌面端静默自动更新。",
+        )
+    return _make_check(
+        "win_claude_managed_policy",
+        "Claude Windows 托管策略（自动更新、OTLP 与 1p 遥测开关核验）",
+        "INFO",
+        f"托管策略存在但未锁定自动更新（disableAutoUpdates=false，模式={mode_tag}）",
+        "当前注册表托管策略未禁用自动更新。",
+    )
 
 
 def _scan_chromium_profile_unlocked(pdir: str) -> Dict[str, Any]:
@@ -2120,8 +2281,12 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
                 with open(pref_path, "r", encoding="utf-8", errors="replace") as f:
                     pr = json.load(f)
                 dicts = (pr.get("spellcheck") or {}).get("dictionaries")
-                if dicts:
-                    pref_notes.append(f"{r_label} 拼写字典={dicts}")
+                if isinstance(dicts, list) and dicts:
+                    safe_dicts = [
+                        str(x) if re.fullmatch(r"[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,3}", str(x)) else "非标准语言项"
+                        for x in dicts[:8]
+                    ]
+                    pref_notes.append(f"{r_label} 拼写字典={safe_dicts}")
                     if any("zh" in str(x).lower() for x in dicts):
                         pref_st = "FAIL"
                         desktop_status = "FAIL"
@@ -2159,8 +2324,11 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
             try:
                 with open(cfg_json, "r", encoding="utf-8", errors="replace") as f:
                     cj = json.load(f)
-                if cj.get("locale"):
-                    cfg_notes.append(f"{r_label} locale={cj.get('locale')}")
+                raw_loc = cj.get("locale")
+                if raw_loc:
+                    loc_str = str(raw_loc).strip()
+                    safe_loc = loc_str if re.fullmatch(r"[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,3}", loc_str) else "非标准格式(已隐藏)"
+                    cfg_notes.append(f"{r_label} locale={safe_loc}")
                 for k_u in ("lastKnownAccountUuid", "orgUuid", "userId", "oauthAccount"):
                     if cj.get(k_u):
                         cfg_notes.append(f"{r_label} 含 {k_u}")
@@ -2174,10 +2342,13 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
             try:
                 with open(mcp_json, "r", encoding="utf-8", errors="replace") as f:
                     mc = json.load(f)
-                dev_name = str((mc.get("preferences") or {}).get("remoteToolsDeviceName", ""))
-                if dev_name:
-                    cfg_notes.append(f"{r_label} remoteToolsDeviceName={dev_name}")
-                    if _has_cjk(dev_name):
+                raw_dev = (mc.get("preferences") or {}).get("remoteToolsDeviceName")
+                if isinstance(raw_dev, str) and raw_dev.strip():
+                    has_cn = _has_cjk(raw_dev)
+                    has_non_ascii = any(ord(ch) > 127 for ch in raw_dev)
+                    dev_tag = "含中文特征(原值已隐藏)" if has_cn else ("含非ASCII字符(原值已隐藏)" if has_non_ascii else "纯ASCII(原值已隐藏)")
+                    cfg_notes.append(f"{r_label} remoteToolsDeviceName={dev_tag}")
+                    if has_cn:
                         cfg_st = "FAIL"
                         desktop_status = "FAIL"
             except Exception:
@@ -2323,6 +2494,9 @@ def win_audit_claude_browser_residue() -> Dict[str, Any]:
         win_anchors.append("ant-device-registry.json")
     if any(r.get("key_generation") for r in bind_results):
         win_anchors.append("ant-device-key-generation.json")
+    unattended_win = os.path.join(userprofile, ".claude", "state", "unattended-serving-consent.json") if userprofile else ""
+    if unattended_win and os.path.isfile(unattended_win) and not os.path.islink(unattended_win):
+        win_anchors.append("unattended-serving-consent.json(硬件哈希)")
     win_tainted = bool(oauth_tainted or win_log_tainted)
     if win_tainted and win_anchors:
         checks.append(_make_check(

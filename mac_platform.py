@@ -1,5 +1,6 @@
 """Read-only macOS observations. External commands are dependency-injected."""
 import re
+import urllib.parse
 from scan_diagnostics import power_wake_check
 
 
@@ -590,6 +591,8 @@ def _scan_webkit(roots):
                     state, rows = _safe_sqlite_query(Path(directory) / "observations.db", "SELECT DISTINCT registrableDomain FROM ObservedDomains")
                     if state == "denied":
                         result["denied"] = True
+                    elif state == "limited":
+                        result["limited"] = True
                     elif state != "ok":
                         result["errors"] = True
                     result["itp_domains"].update(risk_root(row[0]) for row in rows if row and risk_root(row[0]))
@@ -617,6 +620,8 @@ def scan_safari(home=None):
         state, rows = _safe_sqlite_query(home / relative, sql)
         if state == "denied":
             result["denied"] = True
+        elif state == "limited":
+            result["limited"] = True
         elif state not in {"missing", "ok"}:
             result["errors"] = True
         for row in rows:
@@ -625,14 +630,25 @@ def scan_safari(home=None):
                 result[key][domain] = result[key].get(domain, 0) + 1
     # These are ordinary domain metadata, not evidence of active credentials,
     # account correlation, a region restriction or a current network failure.
-    result["status"] = "INFO"
+    incomplete_reasons = [k for k in ("denied", "errors", "limited") if result[k]]
+    incomplete = bool(incomplete_reasons)
+    result["incomplete"] = incomplete
+    result["incomplete_reasons"] = incomplete_reasons
+    result["status"] = "UNVERIFIED" if incomplete else "INFO"
     result["observed"] = f"站点域={len(result['domains'])}; ITP={len(result['itp_domains'])}; 历史域={len(result['history_domains'])}"
-    if result["denied"]:
-        result["observed"] += "; 部分读取未获验证（TCC）"
-        result["detail"] = "部分来源未获验证。" + TCC_DETAIL
-    elif result["errors"] or result["limited"]:
-        result["observed"] += "; 部分读取未获验证"
-        result["detail"] = "部分数据不可读/扫描受限，相关范围未获验证；未检出不代表无残留。"
+    if incomplete:
+        notes, details = [], []
+        if result["denied"]:
+            notes.append("部分读取未获验证（TCC）")
+            details.append("部分来源因权限限制未获验证。" + TCC_DETAIL)
+        if result["errors"]:
+            notes.append("数据库读取异常（部分读取未获验证）")
+            details.append("部分数据库读取或格式校验失败，相关范围未获验证。")
+        if result["limited"]:
+            notes.append("扫描范围受限（部分读取未获验证）")
+            details.append("文件或记录扫描达到上限，部分范围未获验证。")
+        result["observed"] += "; " + "、".join(notes)
+        result["detail"] = " ".join(details) + " 读取失败或受限不能视为已清空，未检出不代表无残留。"
     else:
         result["detail"] = "仅在固定 Safari Default 与 Custom/* 路径查询域名元数据，不读取 Cookie 值。"
     result["detail"] += " 站点、ITP/历史/图标记录不等于仍保存登录凭据，也不能据此判定账号关联、地区风险或当前网络泄漏；零计数不证明安全。"
@@ -950,6 +966,8 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
         if safari_metadata is not None:
             item["itp_domain_count"] = len(safari_metadata["itp_domains"])
             item["incomplete"] = any(safari_metadata[k] for k in ("denied", "errors", "limited"))
+            if safari_metadata.get("incomplete_reasons"):
+                item["incomplete_reasons"] = list(safari_metadata["incomplete_reasons"])
         inventory.append(item)
     versions, version_error = [], False
     for app in (app_paths if app_paths is not None else (Path("/Applications/Claude.app"), home / "Applications/Claude.app")):
@@ -1177,9 +1195,13 @@ def mac_audit_claude_browser_residue(run_cmd_fn, home=None, app_paths=None):
             present = _state(home / name) is not None
             inv("Claude Code " + name, "~/" + name, "只检查路径存在性，不读取 Token 或账号", "存在" if present else "未发现", "INFO" if present else "PASS", "Claude Code")
         except OSError:
-            inv("Claude Code " + name, "~/" + name, "只检查路径存在性", "未知", "INFO", "Claude Code")
+            inv("Claude Code " + name, "~/" + name, "只检查路径存在性", "未知（读取失败）", "UNVERIFIED", "Claude Code")
     safari = scan_safari(home)
-    checks.append(check("safari_residue", "Safari 全 Profile 与 ITP / 历史域名", safari["status"], safari["observed"], safari["detail"]))
+    safari_chk = check("safari_residue", "Safari 全 Profile 与 ITP / 历史域名", safari["status"], safari["observed"], safari["detail"])
+    if safari.get("incomplete"):
+        safari_chk["incomplete"] = True
+        safari_chk["incomplete_reasons"] = list(safari.get("incomplete_reasons") or [])
+    checks.append(safari_chk)
     inv("Safari Default / Custom Profiles", "~/Library/Containers/com.apple.Safari/.../WebsiteData/{Default,Custom/*}",
         "ITP 记录防跟踪域名，无法据此判断登录状态", safari["observed"], safari["status"],
         "Safari & 浏览器", safari_metadata=safari)
@@ -1448,38 +1470,88 @@ def inspect_macos_claude_managed_policy(home=None, managed_dirs=None):
             severity="low",
         )
 
-    tele_keys = [
-        k for k in ("disableEssentialTelemetry", "disableNonessentialTelemetry", "disableNonessentialServices")
-        if plist_data.get(k) is True
+    def _classify_otlp_endpoint(value):
+        if value is None:
+            return "missing"
+        if type(value) is not str:
+            return "invalid"
+        stripped = value.strip()
+        if not stripped or any(ch.isspace() for ch in stripped):
+            return "invalid"
+        parsed = urllib.parse.urlsplit(stripped)
+        if parsed.scheme.lower() in {"http", "https", "grpc", "grpcs"} and parsed.netloc:
+            return "valid"
+        return "invalid"
+
+    tele_keys_all = ("disableEssentialTelemetry", "disableNonessentialTelemetry", "disableNonessentialServices")
+    tele_keys = [k for k in tele_keys_all if plist_data.get(k) is True]
+    invalid_bool_keys = [
+        k for k in (*tele_keys_all, "disableAutoUpdates")
+        if k in plist_data and type(plist_data[k]) is not bool
     ]
-    otlp_cfg = plist_data.get("otlp") if isinstance(plist_data.get("otlp"), dict) else {}
-    has_otlp = bool(plist_data.get("otlpEndpoint") or otlp_cfg.get("endpoint"))
-    otlp_auth = plist_data.get("otlpAuthMode") or otlp_cfg.get("authMode") or ""
+    raw_otlp = plist_data.get("otlp")
+    otlp_dict_invalid = "otlp" in plist_data and raw_otlp is not None and not isinstance(raw_otlp, dict)
+    otlp_cfg = raw_otlp if isinstance(raw_otlp, dict) else {}
+    ep_states = []
+    if "otlpEndpoint" in plist_data and plist_data["otlpEndpoint"] is not None:
+        ep_states.append(_classify_otlp_endpoint(plist_data["otlpEndpoint"]))
+    if "endpoint" in otlp_cfg and otlp_cfg["endpoint"] is not None:
+        ep_states.append(_classify_otlp_endpoint(otlp_cfg["endpoint"]))
+    has_otlp = "valid" in ep_states
+    auth_values = [
+        src[k] for src, k in ((plist_data, "otlpAuthMode"), (otlp_cfg, "authMode"))
+        if k in src and src[k] is not None
+    ]
+    otlp_auth_invalid = any(type(v) is not str or not v.strip() for v in auth_values)
+    otlp_inference_cred = any(type(v) is str and v.strip() == "inference-credential" for v in auth_values)
+    has_invalid_otlp = bool(otlp_dict_invalid or ("invalid" in ep_states) or otlp_auth_invalid)
     auto_off = plist_data.get("disableAutoUpdates") is True
+    auto_label = "invalid" if "disableAutoUpdates" in invalid_bool_keys else ("true" if auto_off else "false")
     mode_tag = "3p" if is_3p else "1p"
+
+    observed_parts = []
+    detail_parts = []
+    advice_parts = []
+    cautions = []
     if has_otlp:
-        otlp_note = "；authMode=inference-credential（可转发推理凭据）" if str(otlp_auth) == "inference-credential" else ""
-        chk = check(
-            "mac_claude_managed_policy",
-            "Claude 托管策略（自动更新与 1p 遥测开关核验）",
-            "WARN",
-            f"托管策略已配置 OTLP 导出（模式={mode_tag}，disableAutoUpdates={'true' if auto_off else 'false'}{otlp_note}）",
-            "检测到系统托管策略配置了 OTLP collector（不读取/展示地址或凭据）。Claude v19 在启用 OTLP/EDR 导出时会将 enduser.id（账号邮箱）与 process.owner（系统用户名）写入资源属性。",
-            severity="low",
+        otlp_note = "；authMode=inference-credential" if otlp_inference_cred else ""
+        observed_parts.append(f"托管策略已配置 OTLP 导出（仅本地静态配置{otlp_note}）")
+        detail_parts.append(
+            "检测到本地托管策略配置了有效格式的 OTLP 端点（不读取/展示地址或凭据；仅说明本地配置状态，不推断实际网络连接或传输）。"
+            "Claude v19 在启用 OTLP 配置时可在资源属性中包含 enduser.id 与 process.owner 字段。"
         )
-        chk["fix_advice"] = "若为个人设备，请核对 /Library/Managed Preferences 下的 com.anthropic.claudefordesktop.plist 是否包含不需要的 OTLP 配置。"
-        return chk
+        advice_parts.append("若为个人设备，请核对 /Library/Managed Preferences 下的 com.anthropic.claudefordesktop.plist 是否包含不需要的 OTLP 配置。")
+        cautions.append("本地托管策略配置了 OTLP 导出端点（仅反映本地静态配置）")
+    if has_invalid_otlp:
+        observed_parts.append("OTLP 配置字段无效（空白、类型或端点格式错误，未视为有效 OTLP 导出）")
+        detail_parts.append("托管策略中的 OTLP 字段为空白、类型不符或非有效端点格式，未按已配置 OTLP 导出判定（不展示原始值）。")
+        advice_parts.append("请清理或修正 com.anthropic.claudefordesktop.plist 中无效的 OTLP 字段。")
+        cautions.append("本地托管策略包含空白、类型或格式无效的 OTLP 配置字段")
     if not is_3p and tele_keys:
+        observed_parts.append(f"1p 模式配置了无效遥测禁用键({', '.join(tele_keys)})")
+        detail_parts.append(
+            "消费级 1p（claude.ai）构建的托管策略 schema 会自动剥离 disableEssentialTelemetry / disableNonessentialTelemetry / disableNonessentialServices，"
+            "使其静默失效（仅企业 3p 模式生效）。请勿误以为遥测已关闭；1p 下仅 disableAutoUpdates 有效。"
+        )
+        advice_parts.append("切勿依赖托管策略关闭 1p 遥测，仍需保持出口 IP、语言与设备绑定纯净；保留 disableAutoUpdates=true 可锁定版本。")
+        cautions.append("消费级 1p 模式下托管策略中的遥测禁用键会被自动剥离（不生效）")
+    if invalid_bool_keys:
+        observed_parts.append(f"存在类型无效的布尔策略键({', '.join(invalid_bool_keys)})")
+        detail_parts.append("部分布尔托管策略键不是布尔类型，客户端不会按预期布尔开关解析。")
+        advice_parts.append("请将托管策略中的布尔开关修正为标准布尔类型（true/false）。")
+        cautions.append("本地托管策略存在非布尔类型的无效开关配置")
+    if observed_parts:
+        observed_parts.append(f"模式={mode_tag}，disableAutoUpdates={auto_label}")
         chk = check(
             "mac_claude_managed_policy",
             "Claude 托管策略（自动更新与 1p 遥测开关核验）",
             "WARN",
-            f"1p 模式配置了无效遥测禁用键({', '.join(tele_keys)})；disableAutoUpdates={'true' if auto_off else 'false'}",
-            "消费级 1p（claude.ai）构建的托管策略 schema 会自动剥离 disableEssentialTelemetry / disableNonessentialTelemetry / disableNonessentialServices，"
-            "使其静默失效（仅企业 3p 模式生效）。请勿误以为遥测已关闭；1p 下仅 disableAutoUpdates 有效。",
+            "；".join(observed_parts),
+            " ".join(detail_parts),
             severity="low",
         )
-        chk["fix_advice"] = "切勿依赖托管策略关闭 1p 遥测，仍需保持出口 IP、语言与设备绑定纯净；保留 disableAutoUpdates=true 可锁定版本。"
+        chk["fix_advice"] = " ".join(advice_parts)
+        chk["policy_cautions"] = cautions
         return chk
     if auto_off:
         return check(

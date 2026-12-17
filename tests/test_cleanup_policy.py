@@ -487,3 +487,101 @@ class CleanupSafety(unittest.TestCase):
         for values, expected in rows:
             keys = ("verified_done", "failed", "skipped", "unverified", "retained", "unreadable_scopes")
             self.assertEqual(outcome(dict(zip(keys, values)))[0], expected)
+
+    def test_unselected_safari_exit_keeps_cache_token_valid_and_shared_owner_rechecks(self):
+        self.touch(self.cache)
+        itp = self.home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Default/ResourceLoadStatistics/observations.db"
+        itp.parent.mkdir(parents=True)
+        with sqlite3.connect(str(itp)) as db:
+            db.execute("CREATE TABLE ObservedDomains (domainID INTEGER PRIMARY KEY, registrableDomain TEXT)")
+            db.execute("INSERT INTO ObservedDomains VALUES (1, 'claude.ai')")
+        retained_desktop = self.touch(self.home / "Library/Application Support/Claude/config.json")
+        uid = getattr(os, "getuid", lambda: 0)()
+        running_apps = ["Safari"]
+
+        def runner(cmd, timeout):
+            if cmd[0] == "/bin/ps":
+                lines = ["1 0 /sbin/launchd"] + [f"{7000 + i} {uid} /Applications/{app}.app/Contents/MacOS/{app}"
+                                                 for i, app in enumerate(running_apps)]
+                return 0, "\n".join(lines), ""
+            return 0, "", ""
+
+        self.options.update(include_browsers=True, authorized=[], allow_quit=False, run_cmd_fn=runner)
+        prev = self.preview()
+        self.assertEqual(prev["running_process_names"], [])
+        self.assertEqual(prev["retained_process_names"], ["Safari"])
+        running_apps.remove("Safari")  # Unselected Safari exits after preview
+        res = self.execute(prev)
+        self.assertEqual(res["status"], "DONE_RETAINED", res)
+        self.assertTrue(res["mutated"])
+        self.assertFalse(self.cache.exists())
+        self.assertTrue(retained_desktop.exists())
+
+        # Shared process owner ('Claude') between selected cache and retained config must still reconfirm on PID change
+        self.touch(self.cache)
+        prev_shared = self.preview()
+        running_apps.append("Claude")
+        res_reconfirm = self.execute(prev_shared)
+        self.assertEqual(res_reconfirm["status"], "RECONFIRM")
+        self.assertFalse(res_reconfirm["mutated"])
+        self.assertTrue(self.cache.exists())
+
+    def test_cleanup_mutation_callback_fires_only_when_state_changes(self):
+        self.touch(self.cache)
+        mutations = []
+        prev = self.preview()
+        self.cache.write_bytes(b"modified")
+        noop = cleaner.execute_cleanup(prev["confirm_token"], on_complete=lambda r: mutations.append(r["mutated"]),
+                                       **self.options)
+        self.assertEqual(noop["status"], "RECONFIRM")
+        self.assertEqual(mutations, [False])
+
+        mutations.clear()
+        prev2 = self.preview()
+        done = cleaner.execute_cleanup(prev2["confirm_token"], on_complete=lambda r: mutations.append(r["mutated"]),
+                                       **self.options)
+        self.assertEqual(done["status"], "DONE")
+        self.assertEqual(mutations, [True])
+
+    def test_cleaner_selects_network_cookies_and_device_binding_files_when_desktop_authorized(self):
+        cdir = self.home / "Library/Application Support/Claude"
+        targets = [
+            self.touch(cdir / "Network/Cookies"),
+            self.touch(cdir / "Network/Network Persistent State"),
+            self.touch(cdir / "ant-device-registry.json"),
+            self.touch(cdir / "ant-device-key-generation.json"),
+            self.touch(cdir / "ant-device-key-read.json"),
+            self.touch(cdir / "bridge-state.json"),
+            self.touch(self.home / ".claude/state/unattended-serving-consent.json"),
+        ]
+        keep_mcp = self.touch(cdir / "claude_desktop_config.json")
+        keep_state_note = self.touch(self.home / ".claude/state/other-state.json")
+
+        self.options.update(include_cli=True, authorized=["desktop"])
+        prev = self.preview()
+        res = self.execute(prev)
+        self.assertEqual(res["status"], "DONE_RETAINED", res)
+        for t in targets:
+            self.assertFalse(t.exists(), f"expected {t} to be cleaned")
+        self.assertTrue(keep_mcp.exists())
+        self.assertTrue(keep_state_note.exists())
+
+    def test_non_gui_helper_processes_do_not_appear_as_quittable_apps(self):
+        self.touch(self.cache)
+        uid = getattr(os, "getuid", lambda: 0)()
+
+        def runner(cmd, timeout):
+            if cmd[0] == "/bin/ps":
+                return 0, "\n".join([
+                    "1 0 /sbin/launchd",
+                    f"8101 {uid} /Applications/Claude.app/Contents/MacOS/chrome-native-host",
+                    f"8102 {uid} /Library/Caches/com.anthropic.claudefordesktop.ShipIt",
+                ]), ""
+            return 0, "", ""
+
+        self.options.update(run_cmd_fn=runner)
+        prev = self.preview()
+        self.assertEqual(prev["process_state"], "running")
+        self.assertEqual(prev["running_process_names"], [])
+        self.assertEqual(prev["background_process_names"],
+                         ["Claude Native Host", "com.anthropic.claudefordesktop.ShipIt"])

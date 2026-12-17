@@ -121,6 +121,8 @@ class NotificationGate:
     """Edge-triggered notifications; never repeat a signature within five minutes."""
     def __init__(self):
         self.was_anomaly = False
+        self.had_tun_anomaly = False
+        self.only_unverified_anomaly = False
         self.last_event = None
         self.last_alert_signature = None
         self.last_alert_ts = float('-inf')
@@ -194,6 +196,8 @@ class NotificationGate:
         latest = snapshot.get('latest')
         if not snapshot.get('running'):
             self.was_anomaly = False
+            self.had_tun_anomaly = False
+            self.only_unverified_anomaly = False
             self.last_event = None
             return None
         if not latest:
@@ -207,14 +211,37 @@ class NotificationGate:
         anomaly = bool(latest.get('anomaly'))
         reasons = latest.get('anomaly_reasons') or []
         signature = (snapshot.get('target'), tuple(sorted(reason.split('(')[0] for reason in reasons)))
-        recovered = self.was_anomaly and not anomaly
-        candidate = anomaly and (not self.was_anomaly or latest.get('wake_detected') or signature != self.last_alert_signature)
+        was_anomaly = self.was_anomaly
+        had_tun = self.had_tun_anomaly
+        only_unverified = self.only_unverified_anomaly
+        recovered = was_anomaly and not anomaly
+        candidate = anomaly and (not was_anomaly or latest.get('wake_detected') or signature != self.last_alert_signature)
+        if anomaly:
+            unverified_event = (latest.get('exit_unverified_only') is True
+                                or (bool(reasons) and all(r.startswith('连接失败') for r in reasons)))
+            tun_event = any('TUN' in r for r in reasons)
+            self.only_unverified_anomaly = unverified_event if not was_anomaly else (only_unverified and unverified_event)
+            self.had_tun_anomaly = tun_event if not was_anomaly else (had_tun or tun_event)
+        else:
+            self.only_unverified_anomaly = False
+            self.had_tun_anomaly = False
         self.was_anomaly = anomaly
         if candidate and (signature != self.last_alert_signature or now - self.last_alert_ts >= 300):
             self.last_alert_signature, self.last_alert_ts = signature, now
             return ('Region Guard · 网络告警', '；'.join(reasons)[:400] or '后台网络状态异常') if enabled else None
         if recovered:
-            return ('Region Guard · 已恢复', f"{snapshot.get('target', 'US')} 出口与 TUN 已恢复；请查看监测台。") if enabled else None
+            target = snapshot.get('target', 'US')
+            gateway = (latest.get('network_mode') or (snapshot.get('prefs') or {}).get('network_mode')) == 'gateway'
+            if only_unverified:
+                prefix = f"网关模式 {target}" if gateway else target
+                msg = f"{prefix} 出口已重新取得结果并核验正常；请查看监测台。"
+            elif gateway:
+                msg = f"网关模式 {target} 出口核验已恢复正常；请查看监测台。"
+            elif had_tun and latest.get('utun_up'):
+                msg = f"{target} 出口与本机 TUN 已恢复；请查看监测台。"
+            else:
+                msg = f"{target} 出口核验已恢复正常；请查看监测台。"
+            return ('Region Guard · 已恢复', msg) if enabled else None
         return None
 
 

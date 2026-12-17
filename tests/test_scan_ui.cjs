@@ -107,8 +107,8 @@ function page(input, request) {
       rows.push({id:"browser_geolocation",observed:"prompt", detail:"private data"});
     };
     globalThis.ui = {runFullScan, exportReport, applyPreferences, submitSamples, collectWithDeadline, browserSamples,
-      displayReport, renderClaudeInventory, compareTimezoneSources, recheckExit, webRtcCheck, runWebRtcProbe,
-      getReport:()=>lastReport};`;
+      displayReport, renderClaudeInventory, renderCleanupResult, compareTimezoneSources, recheckExit, webRtcCheck, runWebRtcProbe,
+      setFilter:(f)=>{currentFilter=f;renderCategories();}, getReport:()=>lastReport};`;
   vm.runInNewContext(source.replace(boot, inject),context);
   return {ui:context.ui, el, downloads, context};
 }
@@ -374,5 +374,117 @@ async function checkMatrix() {
   await bad.ui.runFullScan();
   assert.equal(bad.ui.getReport(),null);
   assert.equal(bad.el("exportBtn").disabled,true);
+
+  // Issue 3 & new Issue 4: Post-cleanup snapshot invalidates current export without auto-scanning,
+  // and an immediate manual rescan within <1s already uses the new scan_revision without hitting 409.
+  {
+    let scanCalls = 0;
+    let serverRevision = 0;
+    const seenRevisionHeaders = [];
+    const cleaned = page(sample, (url, opts, respond) => {
+      if (url === "/api/prefs") return respond({...prefs, scan_revision: serverRevision});
+      if (url.startsWith("/api/scan?")) {
+        scanCalls++;
+        seenRevisionHeaders.push(opts?.headers?.["X-Scan-Revision"]);
+        if (String(opts?.headers?.["X-Scan-Revision"]) !== String(serverRevision)) {
+          return {ok: false, status: 409, json: async () => ({error: "stale revision"})};
+        }
+        const nextPending = structuredClone(sample[1]);
+        nextPending.config.revision = serverRevision;
+        return respond(nextPending);
+      }
+      if (url === "/api/scan/export") return respond(sample[3]);
+      if (url === "/api/scan/evaluate") {
+        const nextFinal = structuredClone(sample[2]);
+        nextFinal.config.revision = serverRevision;
+        return respond(nextFinal);
+      }
+      return respond(sample[1]);
+    });
+    await cleaned.ui.applyPreferences({...prefs, scan_revision: 0});
+    await cleaned.ui.runFullScan();
+    assert.equal(scanCalls, 1);
+    assert.equal(cleaned.el("exportBtn").disabled, false);
+    // Unmodified cancellation keeps report exportable
+    cleaned.ui.renderCleanupResult({
+      status: "CANCELLED", mutated: false,
+      counts: {selected: 1, verified_done: 0, failed: 0, skipped: 1, unverified: 0, retained: 0, unreadable_scopes: 0},
+    });
+    assert.equal(cleaned.ui.getReport().phase, "FINAL");
+    assert.equal(cleaned.el("exportBtn").disabled, false);
+    // Actual cleanup mutation bumps backend revision to 1, converts report into pre-cleanup snapshot and blocks export
+    serverRevision = 1;
+    cleaned.ui.renderCleanupResult({
+      status: "DONE_RETAINED", summary: "清理完成", scan_revision: 1,
+      counts: {selected: 1, verified_done: 1, failed: 0, skipped: 0, unverified: 0, retained: 1, unreadable_scopes: 0},
+    });
+    assert.equal(cleaned.ui.getReport().phase, "PRE_CLEANUP_SNAPSHOT");
+    assert.equal(cleaned.ui.getReport().pre_cleanup_snapshot, true);
+    assert.equal(cleaned.el("exportBtn").disabled, true);
+    assert.equal(cleaned.el("preflightBadge").textContent, "清理前快照");
+    await cleaned.ui.exportReport();
+    assert.equal(cleaned.downloads.length, 0);
+    assert.equal(scanCalls, 1, "cleanup must never auto-start a network scan");
+    // Immediate manual rescan (<1s before polling) sends updated X-Scan-Revision: "1" and succeeds
+    await cleaned.ui.runFullScan();
+    assert.equal(scanCalls, 2);
+    assert.equal(seenRevisionHeaders.at(-1), "1");
+    assert.equal(cleaned.ui.getReport().phase, "FINAL");
+  }
+
+  // Issue 5, 7, 8: Recheck timeout button visibility, incomplete Safari row/filter alignment, and egressBadge WARN/PASS/FAIL/UNVERIFIED/rescan
+  {
+    const view = page(sample);
+    const rep = structuredClone(sample[2]);
+    rep.config.probe_anthropic = true;
+    rep.exit_recheck_at = "2026-12-16T10:00:00";
+    rep.categories.ip_reputation = {title: "IP", checks: [{
+      id: "cf_trace", title: "出口", status: "FAIL", severity: "high",
+      observed: "国家 JP · 接入机房 NRT", detail: "不一致",
+      recheck_unverified: true, recheck_observed: "本次复测超时，未能确认是否变化（连续 3 次超时，出口未核实）。原异常保留。",
+    }]};
+    view.ui.displayReport(rep);
+    assert.equal(view.el("exitRecheckBtn").hidden, false);
+    assert.match(view.el("exitRecheckResult").textContent, /本次复测超时，未能确认是否变化/);
+    assert.doesNotMatch(view.el("exitRecheckResult").textContent, /出口参考有变化/);
+    assert.equal(view.el("egressBadge").className, "badge fail");
+
+    // Issue 8: WARN colo review renders yellow warn badge, PASS renders green pass badge, UNVERIFIED/rescan render warn
+    rep.egress_summary.colo = "ANC";
+    rep.categories.ip_reputation.checks[0] = {id: "cf_trace", title: "出口", status: "WARN", severity: "low", observed: "国家 US · 接入机房 ANC", detail: "机房待复核"};
+    view.ui.displayReport(rep);
+    assert.equal(view.el("egressBadge").className, "badge warn");
+    assert.equal(view.el("egressBadge").textContent, "CF: US / ANC");
+
+    rep.categories.ip_reputation.checks[0] = {id: "cf_trace", title: "出口", status: "PASS", severity: "low", observed: "国家 US · 接入机房 IAD", detail: "正常"};
+    view.ui.displayReport(rep);
+    assert.equal(view.el("egressBadge").className, "badge pass");
+
+    rep.categories.ip_reputation.checks[0] = {id: "cf_trace", title: "出口", status: "UNVERIFIED", severity: "low", observed: "超时", detail: "未核实"};
+    view.ui.displayReport(rep);
+    assert.equal(view.el("egressBadge").className, "badge warn");
+    assert.equal(view.el("egressBadge").textContent, "出口待核实");
+
+    rep.categories.ip_reputation.checks[0] = {id: "cf_trace", title: "出口", status: "UNVERIFIED", requires_full_scan: true, severity: "low", observed: "出口变化", detail: "重扫"};
+    view.ui.displayReport(rep);
+    assert.equal(view.el("egressBadge").className, "badge warn");
+    assert.equal(view.el("egressBadge").textContent, "需重新全面扫描");
+
+    // Issue 7: Safari incomplete row renders 未核实 badge in both summary and table row, and appears in "issues" filter
+    rep.claude_file_inventory = [{
+      module: "Safari & 浏览器", name: "Safari Default / Custom Profiles", path: "~/Library/...",
+      purpose: "ITP", observed: "站点域=0; 部分读取未获验证（TCC）", status: "INFO", incomplete: true,
+    }];
+    rep.categories.safari_cat = {title: "浏览器残留", checks: [{
+      id: "safari_residue", title: "Safari 全 Profile", status: "INFO", incomplete: true,
+      observed: "部分读取未获验证（TCC）", detail: "TCC",
+    }]};
+    view.ui.displayReport(rep);
+    assert.match(view.el("inventoryBadge").textContent, /已查 1 项 · 1 项未核实/);
+    assert.match(view.el("inventoryBody").innerHTML, /未核实/);
+    assert.doesNotMatch(view.el("inventoryBody").innerHTML, />INFO</);
+    view.ui.setFilter("issues");
+    assert.match(view.el("categoriesContainer").innerHTML, /Safari 全 Profile/);
+  }
   console.log("PASS report rendering, redacted export, invalidation, retries, deadlines and incompatible versions");
 })().catch(err=>{console.error(err);process.exitCode=1;});

@@ -296,12 +296,13 @@ class Snapshots:
     def exit_state(self, target):
         """Only a bounded display state leaves the snapshot store. No guard actions."""
         with self.lock:
+            now = self.clock()
             for item in reversed(self.items.values()):
                 config = item["meta"]["config"]
                 if "final" not in item or config["target"] != target:
                     continue
-                if item["expires"] <= self.clock():
-                    break
+                if item["expires"] <= now:
+                    continue
                 checks = item["final"]["categories"].get("ip_reputation", {}).get("checks", [])
                 row = next((c for c in checks if c["id"] == "cf_trace"), {})
                 if row.get("status") == "FAIL":

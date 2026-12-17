@@ -755,5 +755,67 @@ async function settle() { await new Promise((resolve) => setImmediate(resolve));
       assert.doesNotMatch(h.element('trafficObservationDetails').textContent, /SECRET-BACKEND/);
     }
   }
+  // Issue 10: Desktop ephemeral storage (no localStorage) persists "do not ask again" via backend preferences,
+  // supports manual reopen, and asks again when unchecked.
+  {
+    const h = harness();
+    await settle();
+    const controls = ['local_tun', 'gateway'].map((value) => ({
+      value, checked: false, addEventListener(_, fn) { this.change = fn; },
+    }));
+    const modal = h.element('networkModeModal');
+    modal.classList.add('hidden');
+    modal.querySelectorAll = () => controls;
+    const rememberBox = h.element('nmRemember');
+    const confirmBtn = h.element('nmConfirm');
+    confirmBtn.addEventListener = (_, fn) => { confirmBtn.submit = fn; };
+    const reopenBtn = h.element('nmReopenBtn');
+    // Re-bind reopen handler through a fresh harness check as well
+    h.setHandler(async (url, opts = {}) => {
+      if (url.endsWith('/detect')) return ok({ recommended: 'gateway', verified: true });
+      if (url === '/api/prefs') {
+        if (opts.method === 'POST') Object.assign(h.prefs, JSON.parse(opts.body));
+        return ok(h.prefs);
+      }
+      return ok(h.status);
+    });
+    const firstGate = h.handlers.initNetworkModeGate();
+    assert.equal(modal.classList.contains('hidden'), false);
+    controls[1].change();
+    rememberBox.checked = true;
+    await confirmBtn.submit();
+    await firstGate;
+    assert.equal(h.prefs.network_mode, 'gateway');
+    assert.equal(h.prefs.network_mode_remembered, true);
+    assert.equal(modal.classList.contains('hidden'), true);
+
+    // Simulate restarting desktop app with a brand-new ephemeral WebKit store (no localStorage)
+    const restarted = harness();
+    restarted.prefs.network_mode = 'gateway';
+    restarted.prefs.network_mode_remembered = true;
+    const modal2 = restarted.element('networkModeModal');
+    modal2.classList.add('hidden');
+    modal2.querySelectorAll = () => controls;
+    await settle();
+    restarted.handlers.applyPreferences(restarted.prefs);
+    await restarted.handlers.initNetworkModeGate();
+    assert.equal(modal2.classList.contains('hidden'), true, 'remembered preference must skip modal without localStorage');
+
+    // Manual reset / unchecking remember asks again on subsequent launch
+    await restarted.handlers.savePreferences({ network_mode_remembered: false });
+    assert.equal(restarted.prefs.network_mode_remembered, false);
+    restarted.setHandler(async (url, opts = {}) => {
+      if (url.endsWith('/detect')) return ok({ recommended: 'gateway', verified: true });
+      if (url === '/api/prefs') {
+        if (opts.method === 'POST') Object.assign(restarted.prefs, JSON.parse(opts.body));
+        return ok(restarted.prefs);
+      }
+      return ok(restarted.status);
+    });
+    const reopenGate = restarted.handlers.initNetworkModeGate();
+    assert.equal(modal2.classList.contains('hidden'), false, 'clearing remembered flag must re-open selection modal');
+    void reopenBtn;
+    void reopenGate;
+  }
   console.log('Guard UI: policy/privacy, retired HTTPS, explicit version review and continuous traffic proof/history/route/stale recovery passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

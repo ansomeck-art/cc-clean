@@ -239,3 +239,33 @@ class TrayTests(unittest.TestCase):
                 unlink.assert_not_called()
         finally:
             runtime.close()
+
+    def test_recovery_notification_matches_gateway_timeout_and_local_tun(self):
+        # 1) Gateway mode recovering from timeout: never mentions TUN, says result re-obtained
+        gate_gw_timeout = tray.NotificationGate()
+        gw_timeout = dict(running=True, target='US', interval_sec=30, latest=dict(
+            timestamp='1', target='US', ip='-', colo='-', latency_ms=5000, utun_up=False, utun_ips=[],
+            network_mode='gateway', exit_unverified_only=True, anomaly=True,
+            anomaly_reasons=['连接失败(timeout)']))
+        gw_ok = dict(running=True, target='US', interval_sec=30, latest=dict(
+            timestamp='2', target='US', ip='203.0.113.5', colo='LAX', latency_ms=80, utun_up=False, utun_ips=[],
+            network_mode='gateway', exit_unverified_only=False, anomaly=False, anomaly_reasons=[]))
+        self.assertIsNotNone(gate_gw_timeout.consume(gw_timeout, now=1))
+        rec_gw_timeout = gate_gw_timeout.consume(gw_ok, now=2)
+        self.assertIn('已重新取得结果', rec_gw_timeout[1])
+        self.assertNotIn('TUN', rec_gw_timeout[1])
+
+        # 2) Gateway mode recovering from country mismatch: never mentions TUN
+        gate_gw_mismatch = tray.NotificationGate()
+        gw_mismatch = dict(gw_timeout, latest=dict(gw_timeout['latest'], timestamp='3', ip='198.51.100.2',
+                                                   exit_unverified_only=False, anomaly_reasons=['地区不匹配(JP != US)']))
+        self.assertIsNotNone(gate_gw_mismatch.consume(gw_mismatch, now=10))
+        rec_gw_mismatch = gate_gw_mismatch.consume(dict(gw_ok, latest=dict(gw_ok['latest'], timestamp='4')), now=11)
+        self.assertIn('网关模式', rec_gw_mismatch[1])
+        self.assertNotIn('TUN', rec_gw_mismatch[1])
+
+        # 3) Local TUN mode where local TUN actually recovered from anomaly
+        gate_tun = tray.NotificationGate()
+        self.assertIsNotNone(gate_tun.consume(snapshot(True, stamp='10'), now=20))
+        rec_tun = gate_tun.consume(snapshot(False, stamp='11'), now=21)
+        self.assertIn('本机 TUN 已恢复', rec_tun[1])

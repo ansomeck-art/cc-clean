@@ -219,11 +219,14 @@ static NSImageView *Symbol(NSString *name, NSColor *color, CGFloat size) {
 }
 
 - (void)showPage:(NSString *)page {
-    self.page = page ?: self.page ?: @"home";
+    NSString *target = page ?: ([self.page isEqual:@"guide"] ? @"scan" : self.page) ?: @"home";
+    BOOL guide = [target isEqual:@"guide"];
+    self.page = guide ? @"scan" : target;
     BOOL home = [self.page isEqual:@"home"], cleanup = [self.page isEqual:@"cleanup"];
-    self.tabs.selectedSegment = home ? 0 : (cleanup ? 2 : 1);
+    self.tabs.selectedSegment = guide ? -1 : (home ? 0 : (cleanup ? 2 : 1));
     self.home.hidden = !home;
-    self.window.title = [@"Region Guard  ·  " stringByAppendingString:[self.tabs labelForSegment:self.tabs.selectedSegment]];
+    NSString *subtitle = guide ? @"自启配置说明" : [self.tabs labelForSegment:self.tabs.selectedSegment];
+    self.window.title = [@"Region Guard  ·  " stringByAppendingString:subtitle];
     if (home) self.pending = nil;
     if (!home) {
         if (!self.web) {
@@ -236,7 +239,7 @@ static NSImageView *Symbol(NSString *name, NSColor *color, CGFloat size) {
             self.web.UIDelegate = self;
             [self pin:self.web in:self.body];
         }
-        self.pending = self.page;
+        self.pending = target;
         if (self.loaded) [self route];
         else if (!self.web.loading) [self loadPage];
     }

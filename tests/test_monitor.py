@@ -270,3 +270,27 @@ class MonitorTests(unittest.TestCase):
                 fallback.server_close()
         with self.assertRaises(ValueError):
             server.create_http_server('0.0.0.0')
+
+    def test_network_mode_switch_wakes_monitor_and_isolates_opposite_mode_pulse(self):
+        import tray_app as tray
+        controller = server.MonitorController()
+        controller._running = True
+        prefs = dict(server.PREFS_DEFAULTS, network_mode='gateway')
+        history = server.collections.deque([
+            dict(timestamp='1', target='US', ok=True, ip='203.0.113.10', loc='US', colo='LAX',
+                 latency_ms=80, utun_up=False, utun_ips=[], network_mode='gateway',
+                 exit_unverified_only=False, anomaly=False, anomaly_reasons=[]),
+        ], maxlen=500)
+        with patch.object(server, '_PREFS', prefs), patch.object(server, 'PULSE_HISTORY', history):
+            controller.configure('US', 30, emit=False)
+            self.assertTrue(controller._reconfigure.is_set(), 'mode change from local_tun to gateway must wake monitor')
+            self.assertIsNotNone(controller.status()['latest'])
+            self.assertEqual(tray.status_view(controller.status())['state'], 'green')
+
+            # Switching back to local_tun must wake monitor and must NOT let the gateway pulse paint tray green
+            controller._reconfigure.clear()
+            prefs['network_mode'] = 'local_tun'
+            controller.configure('US', 30, emit=False)
+            self.assertTrue(controller._reconfigure.is_set(), 'mode change to local_tun must wake monitor immediately')
+            self.assertIsNone(controller.status()['latest'])
+            self.assertEqual(tray.status_view(controller.status())['state'], 'yellow')
