@@ -52,6 +52,7 @@ import plistlib
 import shutil
 import sqlite3
 import stat
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -558,6 +559,99 @@ def mac_audit_system(target_cfg, run_cmd_fn, home=None):
     return dict(title="macOS 系统环境与路由", checks=checks)
 
 
+def _browser_risk_domain(raw):
+    if not isinstance(raw, str) or not raw:
+        return ""
+    s = raw.strip()
+    if "://" in s:
+        try:
+            host = urllib.parse.urlsplit(s).hostname or ""
+        except ValueError:
+            host = ""
+    else:
+        host = s.split("/", 1)[0].split(":", 1)[0]
+    host = host.strip().strip(".").lower()
+    if not host:
+        return ""
+    family = risk_root(host)
+    if family:
+        return family
+    if host == "withpersona.com" or host.endswith(".withpersona.com"):
+        return "withpersona.com"
+    return ""
+
+
+def _scan_binarycookies_domains(paths):
+    """Read-only domain metadata check for Apple Cookies.binarycookies (never reads names/values)."""
+    domains, denied, errors = set(), False, False
+    for path in paths:
+        try:
+            info = _state(path)
+            if info is None or not stat.S_ISREG(info.st_mode):
+                continue
+            raw = path.read_bytes()
+        except PermissionError:
+            denied = True
+            continue
+        except FileNotFoundError:
+            continue
+        except OSError:
+            errors = True
+            continue
+        if len(raw) < 16 or raw[:4] != b"cook":
+            errors = True
+            continue
+        num_pages = struct.unpack(">I", raw[4:8])[0]
+        hdr_end = 8 + 4 * num_pages
+        if num_pages > 100000 or hdr_end > len(raw):
+            errors = True
+            continue
+        page_sizes = struct.unpack(f">{num_pages}I", raw[8:hdr_end])
+        off, orig_sum, bad = hdr_end, 0, False
+        pages = []
+        for ps in page_sizes:
+            if ps < 16 or off + ps > len(raw):
+                bad = True
+                break
+            page = raw[off:off + ps]
+            if page[:4] != b"\x00\x00\x01\x00":
+                bad = True
+                break
+            pages.append(page)
+            orig_sum += sum(page[i] for i in range(0, len(page), 4))
+            off += ps
+        tail = raw[off:]
+        if bad or len(tail) < 8 or tail[4:8] != b"\x07\x17\x20\x05" or (orig_sum & 0xFFFFFFFF) != struct.unpack(">I", tail[:4])[0]:
+            errors = True
+            continue
+        for page in pages:
+            nc = struct.unpack("<I", page[4:8])[0]
+            if nc > 100000 or 12 + 4 * nc > len(page):
+                errors = True
+                break
+            for co in struct.unpack(f"<{nc}I", page[8:8 + 4 * nc]):
+                if co + 44 > len(page):
+                    errors = True
+                    break
+                csz = struct.unpack("<I", page[co:co + 4])[0]
+                if csz < 44 or co + csz > len(page):
+                    errors = True
+                    break
+                rec = page[co:co + csz]
+                url_off = struct.unpack("<I", rec[16:20])[0]
+                if url_off >= len(rec):
+                    errors = True
+                    break
+                nul = rec.find(b"\x00", url_off)
+                if nul < 0:
+                    errors = True
+                    break
+                family = _browser_risk_domain(rec[url_off:nul].decode("utf-8", errors="ignore"))
+                if family:
+                    domains.add(family)
+    return domains, denied, errors
+
+
 def _scan_webkit(roots):
     result = dict(domains=set(), itp_domains=set(), denied=False, errors=False, limited=False, inspected=0)
     def onerror(exc):
@@ -582,7 +676,7 @@ def _scan_webkit(roots):
                             data = handle.read(4096).decode("latin-1", errors="ignore")
                         # Only allowed public families leave the scan, never origin paths/IDs.
                         for candidate in re.findall(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", data):
-                            family = risk_root(candidate)
+                            family = _browser_risk_domain(candidate)
                             if family:
                                 result["domains"].add(family)
                     except OSError as exc:
@@ -595,7 +689,7 @@ def _scan_webkit(roots):
                         result["limited"] = True
                     elif state != "ok":
                         result["errors"] = True
-                    result["itp_domains"].update(risk_root(row[0]) for row in rows if row and risk_root(row[0]))
+                    result["itp_domains"].update(_browser_risk_domain(row[0]) for row in rows if row and _browser_risk_domain(row[0]))
         except OSError as exc:
             onerror(exc)
     result["domains"] = sorted(result["domains"])
@@ -625,9 +719,37 @@ def scan_safari(home=None):
         elif state not in {"missing", "ok"}:
             result["errors"] = True
         for row in rows:
-            domain = risk_root(str(row[0]).split(":")[0])
+            domain = _browser_risk_domain(str(row[0]).split(":")[0])
             if domain:
                 result[key][domain] = result[key].get(domain, 0) + 1
+        if table == "history_items":
+            tb_check, tb_rows = _safe_sqlite_query(
+                home / relative,
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='history_tombstones'",
+            )
+            if tb_check == "ok" and tb_rows:
+                tb_sql = ("SELECT DISTINCT substr(substr(url,instr(url,'://')+3),1,"
+                          "instr(substr(url,instr(url,'://')+3)||'/','/')-1) FROM history_tombstones")
+                ts, trows = _safe_sqlite_query(home / relative, tb_sql)
+                if ts == "denied":
+                    result["denied"] = True
+                elif ts == "limited":
+                    result["limited"] = True
+                elif ts != "ok":
+                    result["errors"] = True
+                for row in trows:
+                    domain = _browser_risk_domain(str(row[0]).split(":")[0])
+                    if domain:
+                        result[key][domain] = result[key].get(domain, 0) + 1
+    cookie_domains, bc_denied, bc_errors = _scan_binarycookies_domains((
+        home / "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+        home / "Library/Cookies/Cookies.binarycookies",
+    ))
+    result["cookie_domains"] = sorted(cookie_domains)
+    if bc_denied:
+        result["denied"] = True
+    if bc_errors:
+        result["errors"] = True
     # These are ordinary domain metadata, not evidence of active credentials,
     # account correlation, a region restriction or a current network failure.
     incomplete_reasons = [k for k in ("denied", "errors", "limited") if result[k]]
@@ -636,6 +758,8 @@ def scan_safari(home=None):
     result["incomplete_reasons"] = incomplete_reasons
     result["status"] = "UNVERIFIED" if incomplete else "INFO"
     result["observed"] = f"站点域={len(result['domains'])}; ITP={len(result['itp_domains'])}; 历史域={len(result['history_domains'])}"
+    if result["cookie_domains"]:
+        result["observed"] += f"; Cookie域={len(result['cookie_domains'])}"
     if incomplete:
         notes, details = [], []
         if result["denied"]:

@@ -175,6 +175,44 @@ class MacWarningScopeTests(unittest.TestCase):
         self.assertNotIn('claude.ai', json.dumps(item))
         self.assertEqual(before, (origin.read_bytes(), itp.read_bytes(), history.read_bytes()))
 
+    def test_safari_detects_persona_and_tombstones_and_binarycookies_without_values(self):
+        import struct
+        origin = self.home / 'Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Default/P/origin'
+        origin.parent.mkdir(parents=True, exist_ok=True)
+        origin.write_bytes(b'\x00https\x00inquiry.withpersona.com\x00')
+        history = self.home / 'Library/Safari/History.db'
+        history.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(history) as db:
+            db.execute('CREATE TABLE history_items(url TEXT)')
+            db.execute('CREATE TABLE history_tombstones(url TEXT)')
+            db.execute("INSERT INTO history_tombstones VALUES('https://inquiry.withpersona.com/verify?token=SECRET-TOK')")
+        # Build a valid single-cookie Cookies.binarycookies for inquiry.withpersona.com
+        url_b = b'inquiry.withpersona.com\x00'
+        name_b = b'persona_device_id\x00'
+        path_b = b'/\x00'
+        val_b = b'SECRET-COOKIE-VALUE\x00'
+        hdr = struct.pack('<I', 44) + b'\x00' * 12
+        url_off = 44
+        name_off = url_off + len(url_b)
+        path_off = name_off + len(name_b)
+        val_off = path_off + len(path_b)
+        body = struct.pack('<IIIIIIIIIII', val_off + len(val_b), 0, 0, 0, url_off, name_off, path_off, val_off, 0, 0, 0)
+        rec = body + url_b + name_b + path_b + val_b
+        page = b'\x00\x00\x01\x00' + struct.pack('<III', 1, 16, 0) + rec
+        ck = sum(page[i] for i in range(0, len(page), 4)) & 0xFFFFFFFF
+        raw = b'cook' + struct.pack('>II', 1, len(page)) + page + struct.pack('>I', ck) + b'\x07\x17\x20\x05'
+        bc = self.home / 'Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies'
+        bc.parent.mkdir(parents=True, exist_ok=True)
+        bc.write_bytes(raw)
+        result = mac.scan_safari(self.home)
+        self.assertEqual(result['status'], 'INFO')
+        self.assertEqual(result['website_data_domains'], ['withpersona.com'])
+        self.assertIn('withpersona.com', result['history_domains'])
+        self.assertEqual(result['cookie_domains'], ['withpersona.com'])
+        self.assertIn('Cookie域=1', result['observed'])
+        self.assertNotIn('SECRET-', json.dumps(result))
+        self.assertNotIn('persona_device_id', json.dumps(result))
+
     def test_safari_zero_or_unreadable_scope_never_becomes_green(self):
         self.assertEqual(mac.scan_safari(self.home)['status'], 'INFO')
         for state in ('denied', 'error', 'changed', 'limited'):

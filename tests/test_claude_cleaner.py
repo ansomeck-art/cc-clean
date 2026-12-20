@@ -435,9 +435,9 @@ class ClaudeCleanerTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        # Pre-check: mac_platform.scan_safari sees the residue before cleaning
+        # Pre-check: mac_platform.scan_safari sees the residue before cleaning (including Cookie domains)
         pre_safari = mac_platform.scan_safari(self.home)
-        self.assertEqual(pre_safari["observed"], "站点域=1; ITP=2; 历史域=1")
+        self.assertEqual(pre_safari["observed"], "站点域=1; ITP=2; 历史域=1; Cookie域=2")
 
         my_uid = getattr(os, "getuid", lambda: 0)()
         alive_pids = {

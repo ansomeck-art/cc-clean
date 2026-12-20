@@ -236,6 +236,29 @@ def _inspect_mac_keychain_items(
     return sorted(services), hw_key_present
 
 
+_MAC_INACTIVE_LAUNCHCTL_ALLOWLIST = frozenset({
+    "com.anthropic.claudefordesktop.ShipIt",
+})
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def _discover_mac_inactive_launchctl_jobs(
+    run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
+) -> List[str]:
+    rc, out, _ = run_cmd_fn(["/bin/launchctl", "list"], 4)
+    if rc != 0 or not isinstance(out, str):
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        pid, _, label = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if pid == "-" and label in _MAC_INACTIVE_LAUNCHCTL_ALLOWLIST:
+            found.append(label)
+    return sorted(set(found))
+
+
 def _detect_mac_defaults_domains(
     run_cmd_fn: Callable[[Sequence[str], int], Tuple[int, str, str]],
 ) -> List[str]:
@@ -1120,6 +1143,12 @@ def _discover_mac_targets(
                         cache_items.append(item)
     except OSError:
         _gap()
+    for job in _discover_mac_inactive_launchctl_jobs(run_cmd_fn):
+        cache_items.append({
+            "label": f"系统更新作业残留 (launchctl: {job}，未运行)",
+            "kind": "launchctl_job",
+            "_service": job,
+        })
     add_group("caches_and_state", "网络缓存、HTTPStorages、ShipIt 更新器与窗口状态", cache_items)
 
     # 4. Preferences, ByHost ShipIt plist & cfprefsd memory cache
@@ -1324,6 +1353,22 @@ def _execute_fs_or_browser_item(
     real_p: Path = item["_real_path"]
     if kind in ("path", "browser_path"):
         return _safe_remove_path(real_p, allowed_roots)
+    if kind == "cache_alias_symlink":
+        if (real_p.name != "Cache" or real_p.parent.name not in {"Claude", "Claude-3p", "Claude-Data"}
+                or not _is_within_boundary(real_p, allowed_roots)):
+            return False, "boundary_rejected"
+        try:
+            st = real_p.lstat()
+            if not stat.S_ISLNK(st.st_mode) or os.readlink(real_p) != "Cache.noindex":
+                return False, "boundary_rejected"
+            real_p.unlink()
+            return True, "removed"
+        except FileNotFoundError:
+            return False, "already_absent"
+        except PermissionError:
+            return False, "permission_denied"
+        except OSError:
+            return False, "io_error"
     if kind == "webkit_origin_dir":
         return _safe_remove_path(real_p, allowed_roots)
     if kind == "browser_sqlite":
@@ -1429,7 +1474,7 @@ def _request_exit(plat, running, runner, cancel):
     return requested
 
 
-def _identity(path, roots, *, recursive=False, sqlite=False, cache=False):
+def _identity(path, roots, *, recursive=False, sqlite=False, cache=False, allow_plugin_cache=False):
     """Bind consent to object identity and metadata. Never read file contents."""
     root = next((r for r in roots if path != r and r in path.parents), None)
     if root is None or not _is_within_boundary(path, roots):
@@ -1471,8 +1516,9 @@ def _identity(path, roots, *, recursive=False, sqlite=False, cache=False):
                         r"(?:Cache_Data|No_Vary_Search|journal\.baj|snapshot\.baf|js|wasm|webui_js|electron-preload|index(?:-dir)?|the-real-index|data_[0-9]+|f_[a-f0-9]+|[a-f0-9]{16}_[0-9]+|[a-f0-9]{64}-[a-f0-9]{64}\.cache)",
                         child.name, re.I):
                     raise ValueError("unclassified cache content")
-                if (child.name.lower() in {"skills", "agents", "commands", "memory", "claude.md", "settings.json"}
-                        or child.suffix.lower() in {".md", ".docx", ".pdf", ".pages", ".xlsx"}):
+                if (not allow_plugin_cache and (
+                        child.name.lower() in {"skills", "agents", "commands", "memory", "claude.md", "settings.json"}
+                        or child.suffix.lower() in {".md", ".docx", ".pdf", ".pages", ".xlsx"})):
                     raise ValueError("protected")
                 children.append(child)
             todo.extend(sorted(children))
@@ -1538,7 +1584,7 @@ def _classify(group, item, roots):
     path = item.get("_real_path")
     if kind == "keychain":
         yield dict(item, _category="keychain", label="已识别的应用钥匙串项目")
-    elif kind == "launch_agent":
+    elif kind in {"launch_agent", "launchctl_job"}:
         yield dict(item, _category="startup")
     elif group == "preferences_and_cfprefsd":
         yield dict(item, _category="preferences", label="应用整组偏好" if kind == "defaults_domain" else "应用偏好文件")
@@ -1583,17 +1629,27 @@ def _classify(group, item, roots):
                         target_link = os.readlink(child)
                     except OSError:
                         target_link = ""
-                    if target_link == "Cache.noindex":
-                        yield _file_row(child, "桌面应用缓存符号链接 (Cache -> Cache.noindex，保留)", "protected")
+                    if target_link == "Cache.noindex" and path.name in {"Claude", "Claude-3p", "Claude-Data"}:
+                        yield {"kind": "cache_alias_symlink", "_real_path": child,
+                               "label": "桌面应用缓存符号链接 (Cache -> Cache.noindex)", "_category": "cache"}
                     else:
                         yield _file_row(child, "未知文件或混合内容（保留）", "protected")
                 elif child.name == "local-agent-mode-sessions" and child.is_dir() and not child.is_symlink():
                     try:
                         _identity(child, roots)
                         for sub in _children(child):
-                            if sub.name == "skills-plugin":
-                                yield _file_row(sub, "桌面应用内置技能插件 (local-agent-mode-sessions/skills-plugin，含 .md/skills，保留)", "protected")
-                            elif re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", sub.name, re.I):
+                            if sub.name == "skills-plugin" and sub.is_dir() and not sub.is_symlink():
+                                sp_children = _children(sub)
+                                if sp_children and all(
+                                    c.is_dir() and not c.is_symlink() and _UUID_RE.fullmatch(c.name)
+                                    for c in sp_children
+                                ):
+                                    row = _file_row(sub, "桌面应用 Cowork 插件技能缓存 (local-agent-mode-sessions/skills-plugin，含旧 UUID)", "desktop")
+                                    row["_plugin_cache"] = True
+                                    yield row
+                                else:
+                                    yield _file_row(sub, "桌面应用内置技能插件 (local-agent-mode-sessions/skills-plugin，含非 UUID 项，保留)", "protected")
+                            elif _UUID_RE.fullmatch(sub.name):
                                 yield _file_row(sub, "桌面应用本地存储 (local-agent-mode-sessions/账号会话目录)", "desktop")
                             else:
                                 yield _file_row(sub, "桌面应用本地存储 (local-agent-mode-sessions 子项)", "desktop")
@@ -1666,12 +1722,30 @@ def _stamp(item, roots):
     path = item.get("_real_path")
     if path is None:
         return item.get("_domain") or item.get("_service")
+    if kind == "cache_alias_symlink":
+        if (path.name != "Cache" or path.parent.name not in {"Claude", "Claude-3p", "Claude-Data"}
+                or not _is_within_boundary(path, roots)):
+            raise ValueError("boundary")
+        root = next((r for r in roots if path != r and r in path.parents), None)
+        if root is None:
+            raise ValueError("boundary")
+        parent = root
+        for part in path.relative_to(root).parts[:-1]:
+            parent /= part
+            if parent.is_symlink() or getattr(parent, "is_junction", lambda: False)():
+                raise ValueError("linked parent")
+        st = path.lstat()
+        target = os.readlink(path)
+        if not stat.S_ISLNK(st.st_mode) or target != "Cache.noindex":
+            raise ValueError("unverified symlink")
+        return hashlib.sha256(repr((str(path), st.st_dev, st.st_ino, st.st_mode, target)).encode("utf-8", "surrogateescape")).digest()
     if item["kind"] in {"launch_agent", "browser_sqlite", "safari_binarycookies"} or item["_category"] in {
             "config", "history", "backups", "preferences", "logs"}:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError("expected regular file")
     return _identity(path, roots, recursive=item["_category"] != "protected",
-                     sqlite=kind == "browser_sqlite", cache=item["_category"] == "cache")
+                     sqlite=kind == "browser_sqlite", cache=item["_category"] == "cache",
+                     allow_plugin_cache=bool(item.get("_plugin_cache")))
 
 
 def _key(item):
@@ -1853,6 +1927,14 @@ def _apply(item, roots, runner):
     if kind == "keychain":
         rc, _, _ = runner(["/usr/bin/security", "delete-generic-password", "-s", item["_service"]], 5)
         return rc == 0, "钥匙串操作未完成"
+    if kind == "launchctl_job":
+        job = item.get("_service")
+        if job not in _MAC_INACTIVE_LAUNCHCTL_ALLOWLIST:
+            return False, "invalid_job"
+        if job not in _discover_mac_inactive_launchctl_jobs(runner):
+            return False, "busy"
+        rc, _, _ = runner(["/bin/launchctl", "remove", job], 4)
+        return rc == 0, "未能移除未运行的更新作业"
     if kind == "launch_agent":
         path = item["_real_path"]
         rc, _, _ = runner(["/bin/launchctl", "bootout", f"gui/{getattr(os, 'getuid', lambda: 0)()}", str(path)], 4)
@@ -2004,7 +2086,7 @@ def _execute(ticket, runner):
 
 def _path_verified_absent(item):
     path = item.get("_real_path")
-    if item.get("kind") != "path" or path is None:
+    if item.get("kind") not in {"path", "cache_alias_symlink"} or path is None:
         return False
     try:
         path.lstat()

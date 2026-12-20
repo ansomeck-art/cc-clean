@@ -349,19 +349,45 @@ class CleanupSafety(unittest.TestCase):
         except (OSError, NotImplementedError):
             sym_cache = None
 
-        self.options.update(authorized=["desktop"])
+        uid = getattr(os, "getuid", lambda: 0)()
+        launchd_jobs = {"shipit": True}
+
+        def runner(cmd, timeout):
+            if cmd[0] == "/bin/ps":
+                return 0, f"1 {uid} /sbin/launchd", ""
+            if cmd[:2] == ["/bin/launchctl", "list"]:
+                if launchd_jobs["shipit"]:
+                    return 0, "PID\tStatus\tLabel\n-\t0\tcom.anthropic.claudefordesktop.ShipIt\n", ""
+                return 0, "PID\tStatus\tLabel\n", ""
+            if cmd[:2] == ["/bin/launchctl", "remove"] and cmd[2] == "com.anthropic.claudefordesktop.ShipIt":
+                launchd_jobs["shipit"] = False
+                return 0, "", ""
+            return 0, "", ""
+
+        self.options.update(authorized=["desktop", "startup"], run_cmd_fn=runner)
         prev = self.preview()
         dumped = str(prev)
         self.assertNotIn(uuid_dir, dumped)
-        out = self.execute(prev)
-        self.assertEqual(out["status"], "DONE_RETAINED", out)
-        self.assertFalse(sess.exists())
-        self.assertFalse(target_cache.parent.parent.exists())
-        self.assertTrue(skill.exists())
+        labels = [it["label"] for g in prev["groups"] for it in g["items"]]
+        self.assertTrue(any("skills-plugin" in lbl for lbl in labels))
+        self.assertTrue(any("ShipIt" in lbl for lbl in labels))
         if sym_cache is not None:
-            self.assertTrue(sym_cache.is_symlink())
-            labels = [it["label"] for g in prev["groups"] for it in g["items"]]
             self.assertTrue(any("Cache -> Cache.noindex" in lbl for lbl in labels))
+        out = self.execute(prev)
+        self.assertEqual(out["status"], "DONE", out)
+        self.assertFalse(sess.exists())
+        self.assertFalse(skill.exists())
+        self.assertFalse(target_cache.parent.parent.exists())
+        self.assertFalse(launchd_jobs["shipit"])
+        if sym_cache is not None:
+            self.assertFalse(sym_cache.is_symlink())
+        # Non-UUID content inside skills-plugin must still remain protected.
+        user_drop = self.touch(cdir / "local-agent-mode-sessions/skills-plugin/notes.md")
+        self.assertTrue(user_drop.exists())
+        prev2 = self.preview()
+        self.assertEqual(prev2["selected_count"], 0)
+        self.assertGreater(prev2["retained_count"], 0)
+        self.assertTrue(user_drop.exists())
 
     def test_itp_release_after_quit_rechecks_the_database_and_browser(self):
         path, apps, _ = self.itp_fixture(safari=True, quit_allowed=True)
