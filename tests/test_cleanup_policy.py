@@ -610,3 +610,33 @@ class CleanupSafety(unittest.TestCase):
         self.assertEqual(out["counts"]["verified_done"], 2)
         self.assertEqual(out["counts"]["unverified"], 0)
 
+    def test_v19_account_uuid_state_persona_domain_system_state_and_cli_backups(self):
+        cdir = self.home / "Library/Application Support/Claude"
+        targets = [
+            self.touch(cdir / "cowork-enabled-cli-ops.json"),
+            self.touch(cdir / "cowork-memory-resets.json"),
+            self.touch(cdir / "plan-usage-history.json"),
+            self.touch(cdir / "vm-support-probe.json"),
+            self.touch(cdir / "claude-code-sessions/uuid-1/state.json"),
+            self.touch(cdir / "plugin-list/uuid-1/list.json"),
+            self.touch(cdir / "scheduled-task-grants/uuid-1/grant.json"),
+            self.touch(cdir / "spaces-present/uuid-1/s.json"),
+            self.touch(cdir / "mark-lastQuitCleanup"),
+            self.touch(self.home / "Library/Caches/com.anthropic.claudefordesktop.ShipIt/ShipIt_stderr.log"),
+            self.touch(self.home / "Library/HTTPStorages/com.anthropic.claudefordesktop/httpstorages.sqlite"),
+            self.touch(self.home / "Library/Saved Application State/com.anthropic.claudefordesktop.savedState/data.data"),
+            self.touch(self.home / "Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.anthropic.claudefordesktop.sfl3"),
+            self.touch(self.home / ".claude/backups/.claude.json.backup.12345"),
+        ]
+        # Persona IDV domain must be recognized as risk host for browser cleanup
+        self.assertTrue(cleaner._host_is_risk("inquiry.withpersona.com"))
+        self.assertTrue(cleaner._host_is_risk(".withpersona.com"))
+        self.assertFalse(cleaner._host_is_risk("notwithpersona.com"))
+
+        self.options.update(include_cli=True, authorized=["desktop", "backups", "config"])
+        res = self.execute(self.preview())
+        self.assertEqual(res["status"], "DONE", res)
+        for t in targets:
+            self.assertFalse(t.exists(), f"expected {t} to be cleaned")
+
+

@@ -259,7 +259,7 @@ def _host_is_risk(raw_host_or_url: Any) -> bool:
     else:
         host = s.split("/", 1)[0].split(":", 1)[0]
     host = host.strip().lstrip(".").lower()
-    return bool(host and risk_root(host))
+    return bool(host and (risk_root(host) or host == "withpersona.com" or host.endswith(".withpersona.com")))
 
 
 def _snapshot_sqlite_rows(db_path: Path, sql: str) -> Tuple[str, List[Tuple[Any, ...]]]:
@@ -1411,7 +1411,7 @@ def _personal_items(path, roots):
                     label = "项目记忆（保留）"
                 elif child.is_dir() and (relative == ("projects",) or
                                          (len(relative) == 2 and relative[0] == "projects") or
-                                         relative == ("state",)):
+                                         relative in {("state",), ("backups",)}):
                     todo.append(child)
                     continue
                 elif child.is_file():
@@ -1419,6 +1419,8 @@ def _personal_items(path, roots):
                         category, label = "config", "CLI 个人设置"
                     elif relative == ("state", "unattended-serving-consent.json"):
                         category, label = "desktop", "无人值守服务硬件绑定记录"
+                    elif len(relative) == 2 and relative[0] == "backups" and child.name.startswith(".claude.json.backup"):
+                        category, label = "backups", "CLI 配置备份"
                     elif len(relative) == 3 and relative[0] == "projects" and child.suffix == ".jsonl":
                         category, label = "history", "项目会话记录"
                 yield _file_row(child, label, category)
@@ -1466,9 +1468,12 @@ def _classify(group, item, roots):
         try:
             _identity(path, roots)
             for child in _children(path):
-                if child.name in {"Cache", "Cache.noindex", "Code Cache", "GPUCache", "GPUPersistentCache", "DawnGraphiteCache", "GraphiteDawnCache", "DawnWebGPUCache"} and not child.is_symlink():
+                if child.name in {
+                    "Cache", "Cache.noindex", "Code Cache", "GPUCache", "GPUPersistentCache",
+                    "DawnGraphiteCache", "GraphiteDawnCache", "DawnWebGPUCache",
+                } and not child.is_symlink():
                     yield _file_row(child, f"桌面应用可再生成缓存 ({child.name})", "cache")
-                elif child.name in {"config.json", "Preferences", "Local State"} and child.is_file():
+                elif child.name in {"config.json", "Preferences", "Local State", "claude_desktop_config.json"} and child.is_file():
                     yield _file_row(child, f"桌面应用个人设置 ({child.name})", "config")
                 elif child.name in {
                     "IndexedDB", "Local Storage", "Session Storage", "Cookies",
@@ -1477,10 +1482,24 @@ def _classify(group, item, roots):
                     "SharedStorage", "SharedStorage-wal", "Trust Tokens", "Trust Tokens-journal",
                     "Service Worker", "WebStorage", "blob_storage",
                     "sentry", "fcache", "ant-did",
-                } or (child.name in {
+                    "claude-code-sessions", "local-agent-mode-sessions", "plugin-list",
+                    "scheduled-task-grants", "spaces-present", "claude-code",
+                    "Crashpad", "Extension State", "File System", "shared_proto_db",
+                    "Shared Dictionary", "VideoDecodeStats", "downloads-under-way",
+                } or ((child.name in {
                     "ant-device-registry.json", "ant-device-key-generation.json",
                     "ant-device-key-read.json", "bridge-state.json",
-                } and child.is_file()):
+                    "cowork-enabled-cli-ops.json", "cowork-memory-resets.json",
+                    "plan-usage-history.json", "vm-support-probe.json",
+                    "ssh-remote-server-state.json", "artifact-apps-installed.json",
+                    "git-worktrees.json", "last-good-load.json", "window-state.json",
+                    "remote-file-download-parts.json", "Network Persistent State",
+                    "TransportSecurity", "declarative_performance_observer.db",
+                    "declarative_performance_observer.db-journal",
+                    "declarative_performance_observer.db-wal",
+                    "declarative_performance_observer.db-shm",
+                    "running-app.lock", "buddy-state",
+                } or child.name.startswith("mark-")) and child.is_file()):
                     yield _file_row(child, f"桌面应用本地存储 ({child.name})", "desktop")
                 else:
                     yield _file_row(child, "未知文件或混合内容（保留）", "protected")
@@ -1498,6 +1517,16 @@ def _classify(group, item, roots):
                         yield _file_row(child, "其他缓存目录内容（保留）", "protected")
             except (OSError, ValueError):
                 _gap()
+        elif (path.parent.name == "Caches" and path.name.startswith("com.anthropic.claudefordesktop.")
+                and not path.is_symlink()):
+            yield _file_row(path, f"桌面应用更新器缓存 ({path.name})", "desktop")
+        elif (path.parent.name in {"HTTPStorages", "Saved Application State", "Cookies", "WebKit"}
+                and path.name.startswith(("com.anthropic.claudefordesktop", "com.anthropic.claude."))
+                and not path.is_symlink()):
+            yield _file_row(path, f"桌面应用系统状态 ({path.parent.name}/{path.name})", "desktop")
+        elif (path.name.startswith("com.anthropic.claudefordesktop")
+                and path.suffix.lower() in {".sfl2", ".sfl3", ".sfl4"} and path.is_file()):
+            yield _file_row(path, f"系统最近使用记录 ({path.name})", "desktop")
         else:
             yield dict(item, _category="protected", label="其他应用状态或混合内容（保留）")
     else:

@@ -201,7 +201,7 @@ class ClaudeCleanerTests(unittest.TestCase):
         self.assertEqual(len(state["defaults_cmds"]), 1)
         self.assertEqual(state["killed"], [])
         for i, fp in enumerate(claude_files):
-            if i in {12, 13, 14, 15, 19, 23, 24, 25}:
+            if i in {19, 23, 24, 25}:
                 self.assertTrue(fp.exists(), f"unclassified scope {i} must be protected")
             else:
                 self.assertFalse(fp.exists(), f"selected fixture {i} must have been handled")
