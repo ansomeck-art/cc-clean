@@ -1363,7 +1363,7 @@ def _identity(path, roots, *, recursive=False, sqlite=False, cache=False):
                     _gap("truncated")
                     raise ValueError("truncated")
                 if cache and not re.fullmatch(
-                        r"(?:Cache_Data|index(?:-dir)?|the-real-index|data_[0-9]+|f_[a-f0-9]+|[a-f0-9]{16}_[0-9]+)",
+                        r"(?:Cache_Data|No_Vary_Search|js|wasm|webui_js|electron-preload|index(?:-dir)?|the-real-index|data_[0-9]+|f_[a-f0-9]+|[a-f0-9]{16}_[0-9]+|[a-f0-9]{64}-[a-f0-9]{64}\.cache)",
                         child.name, re.I):
                     raise ValueError("unclassified cache content")
                 if (child.name.lower() in {"skills", "agents", "commands", "memory", "claude.md", "settings.json"}
@@ -1466,10 +1466,10 @@ def _classify(group, item, roots):
         try:
             _identity(path, roots)
             for child in _children(path):
-                if child.name in {"Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"}:
-                    yield _file_row(child, "桌面应用可再生成缓存", "cache")
+                if child.name in {"Cache", "Cache.noindex", "Code Cache", "GPUCache", "GPUPersistentCache", "DawnGraphiteCache", "GraphiteDawnCache", "DawnWebGPUCache"} and not child.is_symlink():
+                    yield _file_row(child, f"桌面应用可再生成缓存 ({child.name})", "cache")
                 elif child.name in {"config.json", "Preferences", "Local State"} and child.is_file():
-                    yield _file_row(child, "桌面应用个人设置", "config")
+                    yield _file_row(child, f"桌面应用个人设置 ({child.name})", "config")
                 elif child.name in {
                     "IndexedDB", "Local Storage", "Session Storage", "Cookies",
                     "Cookies-journal", "Cookies-wal", "Cookies-shm",
@@ -1481,7 +1481,7 @@ def _classify(group, item, roots):
                     "ant-device-registry.json", "ant-device-key-generation.json",
                     "ant-device-key-read.json", "bridge-state.json",
                 } and child.is_file()):
-                    yield _file_row(child, "桌面应用本地存储", "desktop")
+                    yield _file_row(child, f"桌面应用本地存储 ({child.name})", "desktop")
                 else:
                     yield _file_row(child, "未知文件或混合内容（保留）", "protected")
         except (OSError, ValueError):
@@ -1493,7 +1493,7 @@ def _classify(group, item, roots):
                 _identity(path, roots)
                 for child in _children(path):
                     if child.name in {"Cache.db", "Cache.db-wal", "Cache.db-shm", "Cache", "GPUCache", "Code Cache"}:
-                        yield _file_row(child, "桌面应用可再生成缓存", "cache")
+                        yield _file_row(child, f"桌面应用可再生成缓存 ({child.name})", "cache")
                     else:
                         yield _file_row(child, "其他缓存目录内容（保留）", "protected")
             except (OSError, ValueError):
@@ -1825,6 +1825,19 @@ def _execute(ticket, runner):
     return result(status, title)
 
 
+def _path_verified_absent(item):
+    path = item.get("_real_path")
+    if item.get("kind") != "path" or path is None:
+        return False
+    try:
+        path.lstat()
+        return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def _uncertain(item, gaps):
     if item["kind"] == "keychain":
         return "keychain" in gaps
@@ -1832,4 +1845,8 @@ def _uncertain(item, gaps):
         return "preferences" in gaps
     if item["_category"] == "browser" and _browser_uncertain(item, gaps):
         return True
-    return bool({"file_access", "truncated"} & gaps)
+    if "file_access" in gaps:
+        return True
+    if "truncated" in gaps:
+        return not _path_verified_absent(item)
+    return False

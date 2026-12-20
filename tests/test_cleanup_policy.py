@@ -585,3 +585,28 @@ class CleanupSafety(unittest.TestCase):
         self.assertEqual(prev["running_process_names"], [])
         self.assertEqual(prev["background_process_names"],
                          ["Claude Native Host", "com.anthropic.claudefordesktop.ShipIt"])
+
+    def test_cache_labels_name_allowlisted_dirs_and_truncated_sibling_does_not_unverify(self):
+        cdir = self.home / "Library/Application Support/Claude"
+        self.touch(cdir / ("Code Cache/electron-preload/" + ("a" * 64) + "-" + ("b" * 64) + ".cache"))
+        self.touch(cdir / "GraphiteDawnCache/data_0")
+        prev = self.preview()
+        labels = [it["label"] for g in prev["groups"] for it in g["items"] if it["disposition"] == "selected"]
+        self.assertIn("桌面应用可再生成缓存 (Code Cache)", labels)
+        self.assertIn("桌面应用可再生成缓存 (GraphiteDawnCache)", labels)
+        # Even if an unrelated sibling triggers 'truncated' during post-verify, directly absent paths verify as done.
+        real_inventory = cleaner._inventory
+        calls = {"n": 0}
+
+        def inventory_with_truncated(scope, runner):
+            calls["n"] += 1
+            res = real_inventory(scope, runner)
+            if calls["n"] >= 3:
+                res[4].add("truncated")
+            return res
+
+        with patch.object(cleaner, "_inventory", side_effect=inventory_with_truncated):
+            out = self.execute(prev)
+        self.assertEqual(out["counts"]["verified_done"], 2)
+        self.assertEqual(out["counts"]["unverified"], 0)
+
