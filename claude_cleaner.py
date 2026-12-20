@@ -1041,7 +1041,9 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
 
     for label_prefix, wk_root, procs in (
         ("Safari", home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData", safari_procs),
+        ("Safari", home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/MediaKeys", safari_procs),
         ("Safari", home / "Library/WebKit/com.apple.Safari/WebsiteData", safari_procs),
+        ("Safari", home / "Library/WebKit/com.apple.Safari/MediaKeys", safari_procs),
         ("Orion", home / "Library/Application Support/Orion/Defaults/WebsiteData", ("Orion",)),
     ):
         try:

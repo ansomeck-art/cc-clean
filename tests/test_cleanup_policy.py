@@ -410,6 +410,9 @@ class CleanupSafety(unittest.TestCase):
         bad_salt.parent.mkdir(parents=True, exist_ok=True)
         bad_salt.write_bytes(plistlib.dumps({"origin": "https_inquiry.withpersona.com_0", "parentOrigin": "https_claude.ai_0", "lastTimeUsed": 1.0}, fmt=plistlib.FMT_BINARY))
         keep_salt.write_bytes(plistlib.dumps({"origin": "https_keep.example_0", "parentOrigin": "https_keep.example_0", "lastTimeUsed": 1.0}, fmt=plistlib.FMT_BINARY))
+        # MediaKeys origin bucket
+        bad_mk = self.touch(sc / "WebKit/MediaKeys/v1/MKHASH/origin")
+        bad_mk.write_bytes(b"\x00https\x00inquiry.withpersona.com\x00")
         # AlternativeService.sqlite
         alt_db = sc / "Caches/WebKit/AlternativeServices/AlternativeService.sqlite"
         alt_db.parent.mkdir(parents=True, exist_ok=True)
@@ -435,7 +438,7 @@ class CleanupSafety(unittest.TestCase):
         )
         with patch.object(cleaner, "_mac_path_busy", return_value=False):
             prev = self.preview()
-            self.assertEqual(prev["selected_count"], 4)
+            self.assertEqual(prev["selected_count"], 5)
             out = self.execute(prev)
         self.assertEqual(out["status"], "DONE", out)
         self.assertFalse(bad_png.exists())
@@ -443,6 +446,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertNotIn(b"idv-complete", ts_db.read_bytes())
         self.assertFalse(bad_salt.exists())
         self.assertTrue(keep_salt.exists())
+        self.assertFalse(bad_mk.parent.exists())
         with sqlite3.connect(str(alt_db)) as db:
             self.assertEqual(db.execute("SELECT host FROM alt_services").fetchall(), [("keep.example",)])
         self.assertNotIn(b"anthropic.com", alt_db.read_bytes())
