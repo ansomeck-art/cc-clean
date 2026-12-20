@@ -146,7 +146,10 @@
           </div>
           <p id="cleanupNextStep" role="status">先预览本机数据。默认只选缓存，核对并确认后才会删除。</p>
         </div>
-        <button id="cleanupTriggerBtn" class="btn btn-primary hidden" aria-describedby="cleanupNextStep" disabled>核对清理清单</button>
+        <div class="cleanup-review-actions">
+          <button id="cleanupSelectAllBtn" class="btn btn-secondary hidden" type="button">全选全部类别</button>
+          <button id="cleanupTriggerBtn" class="btn btn-primary hidden" aria-describedby="cleanupNextStep" disabled>核对清理清单</button>
+        </div>
       </div>
       <div id="cleanupConfirmBar" class="cleanup-confirm-bar hidden" role="alertdialog" aria-labelledby="cleanupConfirmHeading" aria-describedby="cleanupConfirmText">
         <div id="cleanupConfirmHeading" class="cleanup-confirm-heading">请核对即将删除的项目</div>

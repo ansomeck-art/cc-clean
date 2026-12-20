@@ -2687,6 +2687,13 @@
     $("cleanupRetained").textContent = String(data.retained_count);
     $("cleanupUnverified").textContent = String(data.unverified_count);
     $("cleanupCounts").classList.remove("hidden");
+    const selectAllBtn = $("cleanupSelectAllBtn");
+    if (selectAllBtn) {
+      const hasUnselected = data.categories.some(c => !options.authorized.includes(c.id))
+        || cleanupScopes.some(id => $(id) && !$(id).checked);
+      selectAllBtn.classList.toggle("hidden", !hasUnselected);
+      selectAllBtn.disabled = false;
+    }
     $("cleanupTriggerBtn").classList.remove("hidden");
     $("cleanupTriggerBtn").disabled = !data.confirm_token || !(data.selected_count > 0);
     $("cleanupTriggerBtn").textContent = data.selected_count ? `核对清单（${data.selected_count} 项）` : "暂无已选项目";
@@ -2975,6 +2982,19 @@
   if ($("cleanupCloseBtn")) $("cleanupCloseBtn").addEventListener("click", closeCleanupPanel);
   if ($("cleanupRefreshBtn")) $("cleanupRefreshBtn").addEventListener("click", () => refreshCleanupPreview(true));
   if ($("cleanupTriggerBtn")) $("cleanupTriggerBtn").addEventListener("click", showCleanupConfirm);
+  if ($("cleanupSelectAllBtn")) $("cleanupSelectAllBtn").addEventListener("click", async () => {
+    const btn = $("cleanupSelectAllBtn");
+    if (btn) btn.disabled = true;
+    for (const id of cleanupScopes) {
+      if ($(id)) $(id).checked = true;
+    }
+    await refreshCleanupPreview();
+    for (const box of cleanupChecks()) box.checked = true;
+    if ($("cleanupAllowQuit") && $("cleanupQuitWrap") && !$("cleanupQuitWrap").classList.contains("hidden")) {
+      $("cleanupAllowQuit").checked = true;
+    }
+    await refreshCleanupPreview();
+  });
   if ($("cleanupCancelBtn")) $("cleanupCancelBtn").addEventListener("click", () => discardCleanupPreview("cancelled"));
   if ($("cleanupConfirmBtn")) $("cleanupConfirmBtn").addEventListener("click", executeClaudeCleanup);
   if ($("cleanupStatusBtn")) $("cleanupStatusBtn").addEventListener("click", () => trackCleanup("status"));

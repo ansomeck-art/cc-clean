@@ -1363,7 +1363,7 @@ def _identity(path, roots, *, recursive=False, sqlite=False, cache=False):
                     _gap("truncated")
                     raise ValueError("truncated")
                 if cache and not re.fullmatch(
-                        r"(?:Cache_Data|No_Vary_Search|js|wasm|webui_js|electron-preload|index(?:-dir)?|the-real-index|data_[0-9]+|f_[a-f0-9]+|[a-f0-9]{16}_[0-9]+|[a-f0-9]{64}-[a-f0-9]{64}\.cache)",
+                        r"(?:Cache_Data|No_Vary_Search|journal\.baj|snapshot\.baf|js|wasm|webui_js|electron-preload|index(?:-dir)?|the-real-index|data_[0-9]+|f_[a-f0-9]+|[a-f0-9]{16}_[0-9]+|[a-f0-9]{64}-[a-f0-9]{64}\.cache)",
                         child.name, re.I):
                     raise ValueError("unclassified cache content")
                 if (child.name.lower() in {"skills", "agents", "commands", "memory", "claude.md", "settings.json"}
@@ -1469,7 +1469,7 @@ def _classify(group, item, roots):
             _identity(path, roots)
             for child in _children(path):
                 if child.name in {
-                    "Cache", "Cache.noindex", "Code Cache", "GPUCache", "GPUPersistentCache",
+                    "Cache", "Cache.noindex", "Code Cache", "GPUCache",
                     "DawnGraphiteCache", "GraphiteDawnCache", "DawnWebGPUCache",
                 } and not child.is_symlink():
                     yield _file_row(child, f"桌面应用可再生成缓存 ({child.name})", "cache")
@@ -1485,7 +1485,8 @@ def _classify(group, item, roots):
                     "claude-code-sessions", "local-agent-mode-sessions", "plugin-list",
                     "scheduled-task-grants", "spaces-present", "claude-code",
                     "Crashpad", "Extension State", "File System", "shared_proto_db",
-                    "Shared Dictionary", "VideoDecodeStats", "downloads-under-way",
+                    "GPUPersistentCache", "Shared Dictionary", "VideoDecodeStats",
+                    "downloads-under-way",
                 } or ((child.name in {
                     "ant-device-registry.json", "ant-device-key-generation.json",
                     "ant-device-key-read.json", "bridge-state.json",
@@ -1589,12 +1590,22 @@ def _inventory(scope, runner, *, preview=False):
                     unit = "system" if path is None else "records" if records else (
                         "directories" if path.is_dir() else "files")
                     disposition = "selected" if category == "cache" or category in auth else "retained"
-                    try:
-                        item["_stamp"] = _stamp(item, roots)
-                    except (ValueError, OSError):
+                    if category == "protected":
                         item["_stamp"] = None
-                        disposition = "unverified"
-                        gaps.add("file_access")
+                    else:
+                        try:
+                            item["_stamp"] = _stamp(item, roots)
+                        except ValueError as exc:
+                            item["_stamp"] = None
+                            if str(exc) == "protected":
+                                disposition = "retained"
+                            else:
+                                disposition = "unverified"
+                                gaps.add("file_access")
+                        except OSError:
+                            item["_stamp"] = None
+                            disposition = "unverified"
+                            gaps.add("file_access")
                     if category == "browser" and _browser_uncertain(item, gaps):
                         disposition = "unverified"
                     item["_owners"] = set(item.get("_browser_procs", owners))
