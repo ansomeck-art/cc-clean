@@ -722,6 +722,29 @@ def scan_safari(home=None):
             domain = _browser_risk_domain(str(row[0]).split(":")[0])
             if domain:
                 result[key][domain] = result[key].get(domain, 0) + 1
+        if table == "page_url":
+            rr_check, rr_rows = _safe_sqlite_query(
+                home / relative,
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='rejected_resources'",
+            )
+            if rr_check == "ok" and rr_rows:
+                rr_sql = ("SELECT DISTINCT substr(substr(page_url,instr(page_url,'://')+3),1,"
+                          "instr(substr(page_url,instr(page_url,'://')+3)||'/','/')-1),"
+                          "substr(substr(icon_url,instr(icon_url,'://')+3),1,"
+                          "instr(substr(icon_url,instr(icon_url,'://')+3)||'/','/')-1) "
+                          "FROM rejected_resources")
+                rs, rrows = _safe_sqlite_query(home / relative, rr_sql)
+                if rs == "denied":
+                    result["denied"] = True
+                elif rs == "limited":
+                    result["limited"] = True
+                elif rs != "ok":
+                    result["errors"] = True
+                for row in rrows:
+                    for col in row:
+                        domain = _browser_risk_domain(str(col or "").split(":")[0])
+                        if domain:
+                            result[key][domain] = result[key].get(domain, 0) + 1
         if table == "history_items":
             tb_check, tb_rows = _safe_sqlite_query(
                 home / relative,

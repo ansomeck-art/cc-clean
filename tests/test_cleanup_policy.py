@@ -337,6 +337,61 @@ class CleanupSafety(unittest.TestCase):
         with sqlite3.connect(str(hist)) as db:
             self.assertEqual(db.execute("SELECT id FROM history_tombstones").fetchall(), [(2,)])
 
+    def test_safari_favicons_rejected_resources_vacuum_and_plists(self):
+        import plistlib
+        fav = self.home / "Library/Safari/Favicon Cache/favicons.db"
+        fav.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(fav)) as db:
+            db.execute("CREATE TABLE page_url (url TEXT, uuid TEXT)")
+            db.execute("CREATE TABLE rejected_resources (page_url TEXT, icon_url TEXT, timestamp INTEGER)")
+            db.execute("INSERT INTO rejected_resources VALUES ('https://claude.ai/secret-token', 'https://claude.ai/favicon.ico', 1)")
+            db.execute("INSERT INTO rejected_resources VALUES ('https://keep.example/', 'https://keep.example/favicon.ico', 2)")
+        closed = self.home / "Library/Safari/RecentlyClosedTabs.plist"
+        closed.write_bytes(plistlib.dumps({
+            "ClosedTabOrWindowPersistentStatesVersion": 1,
+            "ClosedTabOrWindowPersistentStates": [
+                {"PersistentStateType": 0, "PersistentState": {"TabURL": "https://inquiry.withpersona.com/idv?tok=SECRET"}},
+                {"PersistentStateType": 1, "PersistentState": {"TabStates": [
+                    {"TabURL": "https://claude.ai/magic-link#SECRET"},
+                    {"TabURL": "https://keep.example/page"},
+                ]}},
+                {"PersistentStateType": 0, "PersistentState": {"TabURL": "https://docs.example/"}},
+            ],
+        }, fmt=plistlib.FMT_BINARY))
+        tmpl = self.home / "Library/Safari/Template Icons/CacheSettings.plist"
+        tmpl.parent.mkdir(parents=True, exist_ok=True)
+        tmpl.write_bytes(plistlib.dumps({
+            "TemplateIconCacheVersion": 1,
+            "TemplateIcons": {"anthropic.com": {"v": 1}, "keep.example": {"v": 2}},
+        }, fmt=plistlib.FMT_BINARY))
+
+        import mac_platform
+        self.assertIn("claude.ai", mac_platform.scan_safari(self.home)["favicon_domains"])
+
+        uid = getattr(os, "getuid", lambda: 0)()
+        self.options.update(
+            include_browsers=True, authorized=["browser"], allow_quit=False,
+            run_cmd_fn=lambda cmd, timeout: (0, f"1 {uid} /sbin/launchd", "") if cmd[0] == "/bin/ps" else (0, "", ""),
+        )
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            prev = self.preview()
+            self.assertEqual(prev["selected_count"], 3)
+            out = self.execute(prev)
+        self.assertEqual(out["status"], "DONE", out)
+        # VACUUM must wipe raw deleted bytes from favicons.db
+        self.assertNotIn(b"secret-token", fav.read_bytes())
+        with sqlite3.connect(str(fav)) as db:
+            self.assertEqual(db.execute("SELECT page_url FROM rejected_resources").fetchall(), [("https://keep.example/",)])
+        # RecentlyClosedTabs keeps only non-risk tabs
+        ct = plistlib.loads(closed.read_bytes())["ClosedTabOrWindowPersistentStates"]
+        self.assertEqual(len(ct), 2)
+        self.assertEqual(ct[0]["PersistentState"]["TabStates"], [{"TabURL": "https://keep.example/page"}])
+        self.assertEqual(ct[1]["PersistentState"]["TabURL"], "https://docs.example/")
+        # Template Icons keeps only keep.example
+        ti = plistlib.loads(tmpl.read_bytes())["TemplateIcons"]
+        self.assertEqual(list(ti.keys()), ["keep.example"])
+        self.assertEqual(mac_platform.scan_safari(self.home)["favicon_domains"], {})
+
     def test_local_agent_mode_sessions_splits_uuid_and_preserves_skills_plugin(self):
         cdir = self.home / "Library/Application Support/Claude"
         uuid_dir = "12345678-1234-1234-1234-123456789abc"
