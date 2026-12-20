@@ -493,6 +493,36 @@ def _filter_template_icons_plist(raw: bytes) -> Tuple[int, Optional[bytes]]:
         return 0, None
 
 
+def _filter_hsts_plist(raw: bytes) -> Tuple[int, Optional[bytes]]:
+    """Surgically remove only risk-domain entries from WebKit HSTS.plist."""
+    try:
+        data = plistlib.loads(raw)
+    except (ValueError, plistlib.InvalidFileException, OSError):
+        return 0, None
+    if not isinstance(data, dict):
+        return 0, None
+    removed = 0
+    updated = {}
+    for session_key, session_val in data.items():
+        if isinstance(session_val, dict):
+            kept = {}
+            for host, meta in session_val.items():
+                if _host_is_risk(str(host)):
+                    removed += 1
+                else:
+                    kept[host] = meta
+            updated[session_key] = kept
+        else:
+            updated[session_key] = session_val
+    if removed == 0:
+        return 0, raw
+    fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist00") else plistlib.FMT_XML
+    try:
+        return removed, plistlib.dumps(updated, fmt=fmt)
+    except (ValueError, TypeError, OverflowError):
+        return 0, None
+
+
 def _atomic_replace_bytes(target: Path, content: bytes, allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
     if not _is_within_boundary(target, allowed_roots) or target.is_symlink():
         return False, "boundary_rejected"
@@ -549,7 +579,8 @@ def _is_safari_path_checked(item):
     """True for Safari storage items verified directly by file occupancy alongside Safari GUI."""
     return ("Safari" in item.get("_browser_procs", ())
             and item.get("kind") in {"browser_sqlite", "safari_binarycookies",
-                                     "safari_closed_tabs", "safari_template_icons", "webkit_origin_dir"})
+                                     "safari_closed_tabs", "safari_template_icons",
+                                     "safari_hsts", "safari_hash_salt", "webkit_origin_dir"})
 
 
 def _safari_busy_labels(item) -> Tuple[str, str, str]:
@@ -567,6 +598,22 @@ def _safari_busy_labels(item) -> Tuple[str, str, str]:
         return ("Safari 图标库或其配套文件仍被占用，请稍后重新预览",
                 "图标库及配套文件未见占用，执行前会复查",
                 "无法核实 Safari 图标库的占用状态，将保留该项，请重新预览")
+    if op == "safari_tab_snapshots":
+        return ("Safari 标签快照库或其配套文件仍被占用，请稍后重新预览",
+                "标签快照库及配套文件未见占用，执行前会复查",
+                "无法核实 Safari 标签快照库的占用状态，将保留该项，请重新预览")
+    if op == "safari_alt_services":
+        return ("Safari Alt-Svc 缓存库或其配套文件仍被占用，请稍后重新预览",
+                "Alt-Svc 缓存库及配套文件未见占用，执行前会复查",
+                "无法核实 Safari Alt-Svc 缓存库的占用状态，将保留该项，请重新预览")
+    if kind == "safari_hsts":
+        return ("Safari HSTS 缓存文件仍被占用，请稍后重新预览",
+                "HSTS 缓存文件未见占用，执行前会复查",
+                "无法核实 Safari HSTS 缓存文件的占用状态，将保留该项，请重新预览")
+    if kind == "safari_hash_salt":
+        return ("Safari 媒体设备盐值文件仍被占用，请稍后重新预览",
+                "媒体设备盐值文件未见占用，执行前会复查",
+                "无法核实 Safari 媒体设备盐值文件的占用状态，将保留该项，请重新预览")
     if kind == "safari_binarycookies":
         return ("Safari Cookie 文件仍被占用，请稍后重新预览",
                 "Cookie 文件未见占用，执行前会复查",
@@ -640,7 +687,7 @@ def _safari_item_availability(item: Dict[str, Any]) -> Tuple[str, str]:
     kind = item.get("kind")
     if kind == "browser_sqlite":
         return _sqlite_file_availability(path, busy_msg, ready_msg, unknown_msg)
-    if kind in {"safari_binarycookies", "safari_closed_tabs", "safari_template_icons"}:
+    if kind in {"safari_binarycookies", "safari_closed_tabs", "safari_template_icons", "safari_hsts", "safari_hash_salt"}:
         return _sqlite_file_availability(path, busy_msg, ready_msg, unknown_msg, sidecars=("",))
     if kind == "webkit_origin_dir":
         todo = [path]
@@ -742,6 +789,25 @@ def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[
                     _delete_batches(cur, "DELETE FROM icon_info WHERE uuid IN ({ids}) AND uuid NOT IN (SELECT uuid FROM page_url)", bad_uuids)
                 if rbad:
                     _delete_batches(cur, "DELETE FROM rejected_resources WHERE rowid IN ({ids})", rbad)
+            elif op == "safari_tab_snapshots":
+                rows = cur.execute("SELECT rowid, filename, url FROM snapshot_metadata").fetchall()
+                bad = [r for r in rows if r and len(r) >= 3 and _host_is_risk(str(r[2] or ""))]
+                if item.get("record_count") is not None and len(bad) != item.get("record_count"):
+                    conn.rollback()
+                    return False, "snapshots_changed"
+                bad_rowids = [r[0] for r in bad]
+                bad_files = [str(r[1]) for r in bad if r[1] and Path(str(r[1])).name == str(r[1]) and str(r[1]) not in {".", ".."}]
+                if bad_rowids:
+                    _delete_batches(cur, "DELETE FROM snapshot_metadata WHERE rowid IN ({ids})", bad_rowids)
+            elif op == "safari_alt_services":
+                rows = cur.execute("SELECT rowid, partition, host, alternateHost FROM alt_services").fetchall()
+                bad = [r[0] for r in rows if r and len(r) >= 4 and (
+                    _host_is_risk(str(r[1] or "")) or _host_is_risk(str(r[2] or "")) or _host_is_risk(str(r[3] or "")))]
+                if item.get("record_count") is not None and len(bad) != item.get("record_count"):
+                    conn.rollback()
+                    return False, "alt_services_changed"
+                if bad:
+                    _delete_batches(cur, "DELETE FROM alt_services WHERE rowid IN ({ids})", bad)
             elif op == "chromium_cookies":
                 rows = cur.execute("SELECT rowid, host_key FROM cookies").fetchall()
                 bad = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
@@ -790,6 +856,9 @@ def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
                 pass
+            if op == "safari_tab_snapshots":
+                for fname in bad_files:
+                    _safe_remove_path(db_path.parent / fname, allowed_roots)
             return True, "cleaned"
         except Exception:
             conn.rollback()
@@ -1009,6 +1078,28 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                     _gap()
             if "observations.db" in files:
                 itp_dbs.append(dpath / "observations.db")
+            if dpath.parent.name == "DeviceIdHashSalts" or (dpath.name == "DeviceIdHashSalts"):
+                for fn in files:
+                    sp = dpath / fn
+                    try:
+                        if not stat.S_ISREG(sp.lstat().st_mode):
+                            continue
+                        sdata = plistlib.loads(sp.read_bytes())
+                    except PermissionError:
+                        mark_denied(label_prefix)
+                        continue
+                    except (OSError, ValueError, plistlib.InvalidFileException):
+                        continue
+                    if isinstance(sdata, dict) and (
+                        _host_is_risk(str(sdata.get("origin") or ""))
+                        or _host_is_risk(str(sdata.get("parentOrigin") or ""))
+                    ):
+                        items.append({
+                            "label": f"{label_prefix} WebKit 媒体设备盐值 (DeviceIdHashSalts)",
+                            "kind": "safari_hash_salt",
+                            "_real_path": sp,
+                            "_browser_procs": procs,
+                        })
 
         # Keep top-most matched origin dirs if nested
         matched_set = set(matched_dirs)
@@ -1149,6 +1240,62 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                 "_real_path": plist_path,
                 "_browser_procs": safari_procs,
             })
+
+    # Safari Container caches: TabSnapshots, AlternativeService.sqlite, and HSTS.plist
+    ts_path = home / "Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari/TabSnapshots/Metadata.db"
+    st_ts, ts_rows = _snapshot_sqlite_rows(ts_path, "SELECT url FROM snapshot_metadata")
+    if st_ts == "denied":
+        safari_denied = True
+    elif st_ts == "ok":
+        ts_cnt = sum(1 for (u,) in ts_rows if _host_is_risk(str(u or "")))
+        if ts_cnt:
+            items.append({
+                "label": f"Safari 标签页快照与截图 (TabSnapshots/Metadata.db)：{ts_cnt} 条关联记录",
+                "kind": "browser_sqlite",
+                "record_count": ts_cnt,
+                "_real_path": ts_path,
+                "_sqlite_op": "safari_tab_snapshots",
+                "_browser_procs": safari_procs,
+            })
+
+    alt_path = home / "Library/Containers/com.apple.Safari/Data/Library/Caches/WebKit/AlternativeServices/AlternativeService.sqlite"
+    st_alt, alt_rows = _snapshot_sqlite_rows(alt_path, "SELECT partition, host, alternateHost FROM alt_services")
+    if st_alt == "denied":
+        safari_denied = True
+    elif st_alt == "ok":
+        alt_cnt = sum(1 for r in alt_rows if r and len(r) >= 3 and (
+            _host_is_risk(str(r[0] or "")) or _host_is_risk(str(r[1] or "")) or _host_is_risk(str(r[2] or ""))))
+        if alt_cnt:
+            items.append({
+                "label": f"Safari HTTP/3 Alt-Svc 缓存 (AlternativeService.sqlite)：{alt_cnt} 条关联记录",
+                "kind": "browser_sqlite",
+                "record_count": alt_cnt,
+                "_real_path": alt_path,
+                "_sqlite_op": "safari_alt_services",
+                "_browser_procs": safari_procs,
+            })
+
+    hsts_path = home / "Library/Containers/com.apple.Safari/Data/Library/Caches/WebKit/HSTS/HSTS.plist"
+    try:
+        if stat.S_ISREG(hsts_path.lstat().st_mode):
+            raw_hsts = hsts_path.read_bytes()
+            rm_hsts, chk_hsts = _filter_hsts_plist(raw_hsts)
+            if chk_hsts is None:
+                _gap("browser_read")
+            elif rm_hsts > 0:
+                items.append({
+                    "label": f"Safari HSTS 缓存 (HSTS.plist)：{rm_hsts} 条关联记录",
+                    "kind": "safari_hsts",
+                    "record_count": rm_hsts,
+                    "_real_path": hsts_path,
+                    "_browser_procs": safari_procs,
+                })
+    except PermissionError:
+        safari_denied = True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        _gap("browser_read")
 
     return items, safari_denied
 
@@ -1489,7 +1636,7 @@ def _execute_fs_or_browser_item(
 ) -> Tuple[bool, str]:
     kind = item["kind"]
     real_p: Path = item["_real_path"]
-    if kind in ("path", "browser_path"):
+    if kind in ("path", "browser_path", "safari_hash_salt"):
         return _safe_remove_path(real_p, allowed_roots)
     if kind == "cache_alias_symlink":
         if (real_p.name != "Cache" or real_p.parent.name not in {"Claude", "Claude-3p", "Claude-Data"}
@@ -1511,7 +1658,7 @@ def _execute_fs_or_browser_item(
         return _safe_remove_path(real_p, allowed_roots)
     if kind == "browser_sqlite":
         return _execute_browser_sqlite_clean(item, allowed_roots)
-    if kind in {"safari_binarycookies", "safari_closed_tabs", "safari_template_icons"}:
+    if kind in {"safari_binarycookies", "safari_closed_tabs", "safari_template_icons", "safari_hsts"}:
         if not _path_exists_lstat(real_p):
             return False, "already_absent"
         try:
@@ -1526,8 +1673,11 @@ def _execute_fs_or_browser_item(
         elif kind == "safari_closed_tabs":
             rm_cnt, new_data = _filter_closed_tabs_plist(raw_data)
             err_fmt, err_chg = "plist_format_unverified", "plist_changed"
-        else:
+        elif kind == "safari_template_icons":
             rm_cnt, new_data = _filter_template_icons_plist(raw_data)
+            err_fmt, err_chg = "plist_format_unverified", "plist_changed"
+        else:
+            rm_cnt, new_data = _filter_hsts_plist(raw_data)
             err_fmt, err_chg = "plist_format_unverified", "plist_changed"
         if new_data is None:
             return False, err_fmt
@@ -1884,7 +2034,8 @@ def _stamp(item, roots):
             raise ValueError("unverified symlink")
         return hashlib.sha256(repr((str(path), st.st_dev, st.st_ino, st.st_mode, target)).encode("utf-8", "surrogateescape")).digest()
     if item["kind"] in {"launch_agent", "browser_sqlite", "safari_binarycookies",
-                        "safari_closed_tabs", "safari_template_icons"} or item["_category"] in {
+                        "safari_closed_tabs", "safari_template_icons", "safari_hsts",
+                        "safari_hash_salt"} or item["_category"] in {
             "config", "history", "backups", "preferences", "logs"}:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError("expected regular file")
@@ -1934,7 +2085,7 @@ def _inventory(scope, runner, *, preview=False):
                     kind = item["kind"]
                     path = item.get("_real_path")
                     records = kind in {"browser_sqlite", "safari_binarycookies",
-                                       "safari_closed_tabs", "safari_template_icons"}
+                                       "safari_closed_tabs", "safari_template_icons", "safari_hsts"}
                     unit = "system" if path is None else "records" if records else (
                         "directories" if path.is_dir() else "files")
                     disposition = "selected" if category == "cache" or category in auth else "retained"
@@ -2184,7 +2335,8 @@ def _execute(ticket, runner):
         if ok and reason != "already_absent":
             pending.append(item)
         else:
-            changed_reasons = {"itp_changed", "history_changed", "favicons_changed", "cookies_changed", "plist_changed"}
+            changed_reasons = {"itp_changed", "history_changed", "favicons_changed", "cookies_changed",
+                               "plist_changed", "snapshots_changed", "alt_services_changed"}
             key = ("skipped" if reason in ({"busy"} | changed_reasons) else "unverified" if reason in {
                 "already_absent", "permission_denied", "执行异常，结果未知"} else "failed")
             counts[key] += 1
@@ -2196,7 +2348,9 @@ def _execute(ticket, runner):
                     "history_changed": "历史库中的记录已变化，请重新预览",
                     "favicons_changed": "图标库中的记录已变化，请重新预览",
                     "cookies_changed": "Cookie 记录已变化，请重新预览",
-                    "plist_changed": "Safari 标签或图标记录已变化，请重新预览",
+                    "plist_changed": "Safari 标签、图标或 HSTS 记录已变化，请重新预览",
+                    "snapshots_changed": "标签快照库中的记录已变化，请重新预览",
+                    "alt_services_changed": "Alt-Svc 缓存库中的记录已变化，请重新预览",
                 }.get(reason, reason)
             problems.append(dict(label=item["label"], reason=reason))
     if pending:
@@ -2233,7 +2387,7 @@ def _execute(ticket, runner):
 
 def _path_verified_absent(item):
     path = item.get("_real_path")
-    if item.get("kind") not in {"path", "cache_alias_symlink"} or path is None:
+    if item.get("kind") not in {"path", "cache_alias_symlink", "safari_hash_salt"} or path is None:
         return False
     try:
         path.lstat()

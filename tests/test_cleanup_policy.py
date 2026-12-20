@@ -392,6 +392,63 @@ class CleanupSafety(unittest.TestCase):
         self.assertEqual(list(ti.keys()), ["keep.example"])
         self.assertEqual(mac_platform.scan_safari(self.home)["favicon_domains"], {})
 
+    def test_safari_container_snapshots_hash_salts_alt_services_and_hsts(self):
+        import plistlib
+        sc = self.home / "Library/Containers/com.apple.Safari/Data/Library"
+        # TabSnapshots + matching PNG
+        ts_db = sc / "Caches/com.apple.Safari/TabSnapshots/Metadata.db"
+        ts_db.parent.mkdir(parents=True, exist_ok=True)
+        bad_png = self.touch(ts_db.parent / "bad-snap.png")
+        keep_png = self.touch(ts_db.parent / "keep-snap.png")
+        with sqlite3.connect(str(ts_db)) as db:
+            db.execute("CREATE TABLE snapshot_metadata (uuid TEXT PRIMARY KEY, date_created REAL, filename TEXT, url TEXT)")
+            db.execute("INSERT INTO snapshot_metadata VALUES ('u1', 1, 'bad-snap.png', 'https://claude.ai/idv-complete?tok=SECRET')")
+            db.execute("INSERT INTO snapshot_metadata VALUES ('u2', 2, 'keep-snap.png', 'https://keep.example/')")
+        # DeviceIdHashSalts
+        bad_salt = sc / "WebKit/WebsiteData/DeviceIdHashSalts/1/BADHASH"
+        keep_salt = sc / "WebKit/WebsiteData/DeviceIdHashSalts/1/KEEPHASH"
+        bad_salt.parent.mkdir(parents=True, exist_ok=True)
+        bad_salt.write_bytes(plistlib.dumps({"origin": "https://inquiry.withpersona.com", "parentOrigin": "https://claude.ai", "lastTimeUsed": 1.0}, fmt=plistlib.FMT_BINARY))
+        keep_salt.write_bytes(plistlib.dumps({"origin": "https://keep.example", "parentOrigin": "https://keep.example", "lastTimeUsed": 1.0}, fmt=plistlib.FMT_BINARY))
+        # AlternativeService.sqlite
+        alt_db = sc / "Caches/WebKit/AlternativeServices/AlternativeService.sqlite"
+        alt_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(alt_db)) as db:
+            db.execute("CREATE TABLE alt_services (partition TEXT, host TEXT, alternateHost TEXT, port INT, alternatePort INT, type INT, creation_time INT, expires_time INT)")
+            db.execute("INSERT INTO alt_services VALUES ('claude.ai', 'api.anthropic.com', 'api.anthropic.com', 443, 443, 1, 1, 2)")
+            db.execute("INSERT INTO alt_services VALUES ('keep.example', 'keep.example', 'keep.example', 443, 443, 1, 1, 2)")
+        # HSTS.plist
+        hsts = sc / "Caches/WebKit/HSTS/HSTS.plist"
+        hsts.parent.mkdir(parents=True, exist_ok=True)
+        hsts.write_bytes(plistlib.dumps({
+            "com.apple.CFNetwork.defaultStorageSession": {
+                "claude.ai": {"Expiry": 1},
+                "withpersona.com": {"Expiry": 1},
+                "keep.example": {"Expiry": 1},
+            }
+        }, fmt=plistlib.FMT_BINARY))
+
+        uid = getattr(os, "getuid", lambda: 0)()
+        self.options.update(
+            include_browsers=True, authorized=["browser"], allow_quit=False,
+            run_cmd_fn=lambda cmd, timeout: (0, f"1 {uid} /sbin/launchd", "") if cmd[0] == "/bin/ps" else (0, "", ""),
+        )
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            prev = self.preview()
+            self.assertEqual(prev["selected_count"], 4)
+            out = self.execute(prev)
+        self.assertEqual(out["status"], "DONE", out)
+        self.assertFalse(bad_png.exists())
+        self.assertTrue(keep_png.exists())
+        self.assertNotIn(b"idv-complete", ts_db.read_bytes())
+        self.assertFalse(bad_salt.exists())
+        self.assertTrue(keep_salt.exists())
+        with sqlite3.connect(str(alt_db)) as db:
+            self.assertEqual(db.execute("SELECT host FROM alt_services").fetchall(), [("keep.example",)])
+        self.assertNotIn(b"anthropic.com", alt_db.read_bytes())
+        hs = plistlib.loads(hsts.read_bytes())["com.apple.CFNetwork.defaultStorageSession"]
+        self.assertEqual(list(hs.keys()), ["keep.example"])
+
     def test_local_agent_mode_sessions_splits_uuid_and_preserves_skills_plugin(self):
         cdir = self.home / "Library/Application Support/Claude"
         uuid_dir = "12345678-1234-1234-1234-123456789abc"
