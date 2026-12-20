@@ -278,11 +278,90 @@ class CleanupSafety(unittest.TestCase):
         path, _, _ = self.itp_fixture()
         origin = path.parent.parent / "A/B/origin"
         self.touch(origin).write_bytes(b"\x00https\x00claude.ai\x00")
-        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+        # Actually open origin file -> still safely skipped while free observations.db cleans.
+        with patch.object(cleaner, "_mac_path_busy", side_effect=lambda p: p == origin):
             result = self.execute(self.preview())
         self.assertEqual(result["status"], "PARTIAL_SKIPPED")
         self.assertEqual(result["units"]["records"], 2)
         self.assertTrue(origin.exists())
+        # Shared WebKit/cookied daemons NOT holding the file -> origin bucket cleans safely too.
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            result2 = self.execute(self.preview())
+        self.assertEqual(result2["status"], "DONE", result2)
+        self.assertFalse(origin.exists())
+
+    def test_safari_all_storage_checks_occupancy_persona_origin_and_tombstones(self):
+        wk = self.home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Default/Persona/origin"
+        self.touch(wk).write_bytes(b"\x00https\x00inquiry.withpersona.com\x00")
+        hist = self.home / "Library/Safari/History.db"
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(hist)) as db:
+            db.execute("CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT)")
+            db.execute("CREATE TABLE history_tombstones (id INTEGER PRIMARY KEY, url TEXT)")
+            db.execute("INSERT INTO history_tombstones VALUES (1, 'https://inquiry.withpersona.com/verify')")
+            db.execute("INSERT INTO history_tombstones VALUES (2, 'https://keep.example/')")
+        apps = ["com.apple.WebKit.Networking", "cookied"]
+        uid = getattr(os, "getuid", lambda: 0)()
+
+        def runner(cmd, timeout):
+            if cmd[0] == "/bin/ps":
+                return 0, "\n".join(f"{920000 + i} {uid} /test/{n}" for i, n in enumerate(apps)), ""
+            return 0, "", ""
+
+        self.options.update(include_browsers=True, authorized=["browser"], allow_quit=False, run_cmd_fn=runner)
+        # Name helper matches Persona without false-matching lookalikes.
+        self.assertTrue(cleaner._name_is_risk("https_inquiry.withpersona.com_0.indexeddb.leveldb"))
+        self.assertFalse(cleaner._name_is_risk("https_notwithpersona.com_0.indexeddb.leveldb"))
+        self.assertTrue(cleaner._host_is_risk("claude.ai."))
+
+        # Busy directory descendant blocks WebsiteData; unknown blocks too.
+        with patch.object(cleaner, "_mac_path_busy", side_effect=lambda p: p == wk):
+            prev = self.preview()
+            avail = {it["kind"]: it["availability"] for g in prev["groups"] for it in g["items"]}
+            self.assertEqual(avail["webkit_origin_dir"], "busy")
+            self.assertEqual(avail["browser_sqlite"], "ready")
+        with patch.object(cleaner, "_mac_path_busy", return_value=False):
+            prev = self.preview()
+            self.assertEqual(prev["selected_count"], 2)
+            # Mutate tombstone row between preview and execute -> skipped as history_changed.
+            with sqlite3.connect(str(hist)) as db:
+                db.execute("DELETE FROM history_tombstones WHERE id = 1")
+            item = dict(_real_path=hist, _browser_procs=("Safari",), _sqlite_op="safari_history", record_count=1)
+            self.assertEqual(cleaner._execute_browser_sqlite_clean(item, [self.home]), (False, "history_changed"))
+            # Re-insert and run full clean.
+            with sqlite3.connect(str(hist)) as db:
+                db.execute("INSERT INTO history_tombstones VALUES (1, 'https://inquiry.withpersona.com/verify')")
+            out = self.execute(self.preview())
+        self.assertEqual(out["status"], "DONE", out)
+        self.assertFalse(wk.parent.exists())
+        with sqlite3.connect(str(hist)) as db:
+            self.assertEqual(db.execute("SELECT id FROM history_tombstones").fetchall(), [(2,)])
+
+    def test_local_agent_mode_sessions_splits_uuid_and_preserves_skills_plugin(self):
+        cdir = self.home / "Library/Application Support/Claude"
+        uuid_dir = "12345678-1234-1234-1234-123456789abc"
+        sess = self.touch(cdir / "local-agent-mode-sessions" / uuid_dir / "state.json")
+        skill = self.touch(cdir / "local-agent-mode-sessions/skills-plugin" / uuid_dir / "SKILL.md")
+        target_cache = self.touch(cdir / "Cache.noindex/Cache_Data/data_0")
+        sym_cache = cdir / "Cache"
+        try:
+            sym_cache.symlink_to("Cache.noindex")
+        except (OSError, NotImplementedError):
+            sym_cache = None
+
+        self.options.update(authorized=["desktop"])
+        prev = self.preview()
+        dumped = str(prev)
+        self.assertNotIn(uuid_dir, dumped)
+        out = self.execute(prev)
+        self.assertEqual(out["status"], "DONE_RETAINED", out)
+        self.assertFalse(sess.exists())
+        self.assertFalse(target_cache.parent.parent.exists())
+        self.assertTrue(skill.exists())
+        if sym_cache is not None:
+            self.assertTrue(sym_cache.is_symlink())
+            labels = [it["label"] for g in prev["groups"] for it in g["items"]]
+            self.assertTrue(any("Cache -> Cache.noindex" in lbl for lbl in labels))
 
     def test_itp_release_after_quit_rechecks_the_database_and_browser(self):
         path, apps, _ = self.itp_fixture(safari=True, quit_allowed=True)

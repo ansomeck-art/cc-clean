@@ -258,8 +258,15 @@ def _host_is_risk(raw_host_or_url: Any) -> bool:
             host = ""
     else:
         host = s.split("/", 1)[0].split(":", 1)[0]
-    host = host.strip().lstrip(".").lower()
+    host = host.strip().strip(".").lower()
     return bool(host and (risk_root(host) or host == "withpersona.com" or host.endswith(".withpersona.com")))
+
+
+def _name_is_risk(name: Any) -> bool:
+    s = str(name or "")
+    if risk_tags(s):
+        return True
+    return any(_host_is_risk(tok) for tok in re.findall(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", s))
 
 
 def _snapshot_sqlite_rows(db_path: Path, sql: str) -> Tuple[str, List[Tuple[Any, ...]]]:
@@ -440,6 +447,36 @@ def _is_safari_itp(item):
     return item.get("_sqlite_op") == "safari_itp" and "Safari" in item.get("_browser_procs", ())
 
 
+def _is_safari_path_checked(item):
+    """True for Safari storage items verified directly by file occupancy alongside Safari GUI."""
+    return ("Safari" in item.get("_browser_procs", ())
+            and item.get("kind") in {"browser_sqlite", "safari_binarycookies", "webkit_origin_dir"})
+
+
+def _safari_busy_labels(item) -> Tuple[str, str, str]:
+    op = item.get("_sqlite_op")
+    kind = item.get("kind")
+    if op == "safari_itp":
+        return ("Safari 防追踪库或其配套文件仍被占用，请稍后重新预览",
+                "防追踪库及配套文件未见占用，执行前会复查",
+                "无法核实 Safari 防追踪库的占用状态，将保留该项，请重新预览")
+    if op == "safari_history":
+        return ("Safari 历史库或其配套文件仍被占用，请稍后重新预览",
+                "历史库及配套文件未见占用，执行前会复查",
+                "无法核实 Safari 历史库的占用状态，将保留该项，请重新预览")
+    if op == "safari_favicons":
+        return ("Safari 图标库或其配套文件仍被占用，请稍后重新预览",
+                "图标库及配套文件未见占用，执行前会复查",
+                "无法核实 Safari 图标库的占用状态，将保留该项，请重新预览")
+    if kind == "safari_binarycookies":
+        return ("Safari Cookie 文件仍被占用，请稍后重新预览",
+                "Cookie 文件未见占用，执行前会复查",
+                "无法核实 Safari Cookie 文件的占用状态，将保留该项，请重新预览")
+    return ("Safari 站点存储桶或其内部文件仍被占用，请稍后重新预览",
+            "站点存储桶未见占用，执行前会复查",
+            "无法核实 Safari 站点存储桶的占用状态，将保留该项，请重新预览")
+
+
 def _mac_path_busy(path: Path) -> Optional[bool]:
     """Darwin proc_listpidspath returns bytes, or -1 on error. Never expose PIDs."""
     if sys.platform != "darwin":
@@ -460,25 +497,76 @@ def _mac_path_busy(path: Path) -> Optional[bool]:
 
 
 def _itp_availability(path: Path) -> Tuple[str, str]:
-    unknown = ("unknown", "无法核实 Safari 防追踪库的占用状态，将保留该项，请重新预览")
-    for suffix in ("", "-wal", "-shm", "-journal"):
+    return _sqlite_file_availability(
+        path,
+        "Safari 防追踪库或其配套文件仍被占用，请稍后重新预览",
+        "防追踪库及配套文件未见占用，执行前会复查",
+        "无法核实 Safari 防追踪库的占用状态，将保留该项，请重新预览",
+    )
+
+
+def _sqlite_file_availability(path: Path, busy_msg: str, ready_msg: str, unknown_msg: str,
+                              *, sidecars: Tuple[str, ...] = ("", "-wal", "-shm", "-journal")) -> Tuple[str, str]:
+    for suffix in sidecars:
         part = Path(str(path) + suffix)
         try:
             info = part.lstat()
         except FileNotFoundError:
             if suffix:
                 continue
-            return unknown
+            return "unknown", unknown_msg
         except OSError:
-            return unknown
+            return "unknown", unknown_msg
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            return unknown
+            return "unknown", unknown_msg
         busy = _mac_path_busy(part)
         if busy is None:
-            return unknown
+            return "unknown", unknown_msg
         if busy:
-            return "busy", "Safari 防追踪库或其配套文件仍被占用，请稍后重新预览"
-    return "ready", "防追踪库及配套文件未见占用，执行前会复查"
+            return "busy", busy_msg
+    return "ready", ready_msg
+
+
+def _safari_item_availability(item: Dict[str, Any]) -> Tuple[str, str]:
+    path: Path = item["_real_path"]
+    busy_msg, ready_msg, unknown_msg = _safari_busy_labels(item)
+    kind = item.get("kind")
+    if kind == "browser_sqlite":
+        return _sqlite_file_availability(path, busy_msg, ready_msg, unknown_msg)
+    if kind == "safari_binarycookies":
+        return _sqlite_file_availability(path, busy_msg, ready_msg, unknown_msg, sidecars=("",))
+    if kind == "webkit_origin_dir":
+        todo = [path]
+        visited = 0
+        while todo:
+            node = todo.pop()
+            try:
+                info = node.lstat()
+            except OSError:
+                return "unknown", unknown_msg
+            if stat.S_ISLNK(info.st_mode):
+                return "unknown", unknown_msg
+            if stat.S_ISREG(info.st_mode):
+                if info.st_nlink != 1:
+                    return "unknown", unknown_msg
+            elif not stat.S_ISDIR(info.st_mode):
+                return "unknown", unknown_msg
+            busy = _mac_path_busy(node)
+            if busy is None:
+                return "unknown", unknown_msg
+            if busy:
+                return "busy", busy_msg
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    for child in node.iterdir():
+                        visited += 1
+                        if visited > _LIMIT:
+                            return "unknown", unknown_msg
+                        todo.append(child)
+                except OSError:
+                    return "unknown", unknown_msg
+        return "ready", ready_msg
+    return "unknown", unknown_msg
 
 
 def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[Path]) -> Tuple[bool, str]:
@@ -490,7 +578,7 @@ def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[
         return False, "boundary_rejected"
     try:
         conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=rw", uri=True,
-                               timeout=0 if _is_safari_itp(item) else 4)
+                               timeout=0 if _is_safari_path_checked(item) else 4)
         try:
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.cursor()
@@ -512,23 +600,29 @@ def _execute_browser_sqlite_clean(item: Dict[str, Any], allowed_roots: Sequence[
             elif op == "safari_history":
                 rows = cur.execute("SELECT id, url FROM history_items").fetchall()
                 bad_ids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                tbad = []
+                if "history_tombstones" in tables:
+                    trows = cur.execute("SELECT id, url FROM history_tombstones").fetchall()
+                    tbad = [r[0] for r in trows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
+                if item.get("record_count") is not None and (len(bad_ids) + len(tbad)) != item.get("record_count"):
+                    conn.rollback()
+                    return False, "history_changed"
                 if bad_ids:
-                    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                     if "history_visits" in tables:
                         _delete_batches(cur, "DELETE FROM history_visits WHERE history_item IN ({ids})", bad_ids)
                     if "history_items_to_tags" in tables:
                         _delete_batches(cur, "DELETE FROM history_items_to_tags WHERE history_item IN ({ids})", bad_ids)
                     _delete_batches(cur, "DELETE FROM history_items WHERE id IN ({ids})", bad_ids)
-                tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                if "history_tombstones" in tables:
-                    trows = cur.execute("SELECT id, url FROM history_tombstones").fetchall()
-                    tbad = [r[0] for r in trows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
-                    if tbad:
-                        _delete_batches(cur, "DELETE FROM history_tombstones WHERE id IN ({ids})", tbad)
+                if tbad:
+                    _delete_batches(cur, "DELETE FROM history_tombstones WHERE id IN ({ids})", tbad)
             elif op == "safari_favicons":
                 rows = cur.execute("SELECT rowid, url, uuid FROM page_url").fetchall()
                 bad_rowids = [r[0] for r in rows if r and len(r) >= 2 and _host_is_risk(str(r[1] or ""))]
                 bad_uuids = [r[2] for r in rows if r and len(r) >= 3 and r[2] and _host_is_risk(str(r[1] or ""))]
+                if item.get("record_count") is not None and len(bad_rowids) != item.get("record_count"):
+                    conn.rollback()
+                    return False, "favicons_changed"
                 if bad_rowids:
                     _delete_batches(cur, "DELETE FROM page_url WHERE rowid IN ({ids})", bad_rowids)
                 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -668,7 +762,7 @@ def _discover_chromium_browser_items(
         try:
             if idb_root.is_dir() and not idb_root.is_symlink():
                 for child in sorted(idb_root.iterdir()):
-                    if risk_tags(child.name):
+                    if _name_is_risk(child.name):
                         items.append({
                             "label": f"{browser_name} ({p_label}) IndexedDB 关联源存储",
                             "kind": "browser_path",
@@ -726,7 +820,7 @@ def _discover_firefox_browser_items(
         try:
             if sdir.is_dir() and not sdir.is_symlink():
                 for child in sorted(sdir.iterdir()):
-                    if risk_tags(child.name):
+                    if _name_is_risk(child.name):
                         items.append({
                             "label": f"{browser_name} 关联站点本地存储",
                             "kind": "browser_path",
@@ -753,7 +847,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
         else:
             safari_denied = True
 
-    safari_procs = ("Safari", "com.apple.WebKit.Networking", "cookied")
+    safari_procs = ("Safari",)
 
     for label_prefix, wk_root, procs in (
         ("Safari", home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData", safari_procs),
@@ -786,7 +880,7 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
             if "origin" in files and dpath.name not in _WEBKIT_STRUCTURAL and dpath.parent.name != "Custom":
                 try:
                     raw = (dpath / "origin").read_bytes()[:4096].decode("latin-1", errors="ignore")
-                    if any(risk_root(c) for c in re.findall(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", raw)):
+                    if any(_host_is_risk(c) for c in re.findall(r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", raw)):
                         matched_dirs.append(dpath)
                 except PermissionError:
                     mark_denied(label_prefix)
@@ -862,6 +956,13 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
         safari_denied = True
     elif st_h == "ok":
         hcnt = sum(1 for (u,) in hrows if _host_is_risk(str(u or "")))
+        st_ht, ht_tables = _snapshot_sqlite_rows(hist_path, "SELECT name FROM sqlite_master WHERE type='table'")
+        if st_ht == "ok" and any(r and r[0] == "history_tombstones" for r in ht_tables):
+            st_tb, tbrows = _snapshot_sqlite_rows(hist_path, "SELECT url FROM history_tombstones")
+            if st_tb == "ok":
+                hcnt += sum(1 for (u,) in tbrows if _host_is_risk(str(u or "")))
+            elif st_tb == "denied":
+                safari_denied = True
         if hcnt:
             items.append({
                 "label": f"Safari 浏览历史 (History.db)：{hcnt} 条关联历史记录",
@@ -1236,9 +1337,13 @@ def _execute_fs_or_browser_item(
             return False, "permission_denied"
         except OSError:
             return False, "io_error"
-        _, new_bc = _filter_binarycookies_bytes(raw_bc)
+        rm_cnt, new_bc = _filter_binarycookies_bytes(raw_bc)
         if new_bc is None:
             return False, "binarycookies_format_unverified"
+        if item.get("record_count") is not None and rm_cnt != item.get("record_count"):
+            return False, "cookies_changed"
+        if rm_cnt == 0:
+            return False, "cookies_changed"
         return _atomic_replace_bytes(real_p, new_bc, allowed_roots)
     return False, f"unsupported_kind:{kind}"
 
@@ -1473,6 +1578,27 @@ def _classify(group, item, roots):
                     "DawnGraphiteCache", "GraphiteDawnCache", "DawnWebGPUCache",
                 } and not child.is_symlink():
                     yield _file_row(child, f"桌面应用可再生成缓存 ({child.name})", "cache")
+                elif child.name == "Cache" and child.is_symlink():
+                    try:
+                        target_link = os.readlink(child)
+                    except OSError:
+                        target_link = ""
+                    if target_link == "Cache.noindex":
+                        yield _file_row(child, "桌面应用缓存符号链接 (Cache -> Cache.noindex，保留)", "protected")
+                    else:
+                        yield _file_row(child, "未知文件或混合内容（保留）", "protected")
+                elif child.name == "local-agent-mode-sessions" and child.is_dir() and not child.is_symlink():
+                    try:
+                        _identity(child, roots)
+                        for sub in _children(child):
+                            if sub.name == "skills-plugin":
+                                yield _file_row(sub, "桌面应用内置技能插件 (local-agent-mode-sessions/skills-plugin，含 .md/skills，保留)", "protected")
+                            elif re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", sub.name, re.I):
+                                yield _file_row(sub, "桌面应用本地存储 (local-agent-mode-sessions/账号会话目录)", "desktop")
+                            else:
+                                yield _file_row(sub, "桌面应用本地存储 (local-agent-mode-sessions 子项)", "desktop")
+                    except (OSError, ValueError):
+                        _gap()
                 elif child.name in {"config.json", "Preferences", "Local State", "claude_desktop_config.json"} and child.is_file():
                     yield _file_row(child, f"桌面应用个人设置 ({child.name})", "config")
                 elif child.name in {
@@ -1482,7 +1608,7 @@ def _classify(group, item, roots):
                     "SharedStorage", "SharedStorage-wal", "Trust Tokens", "Trust Tokens-journal",
                     "Service Worker", "WebStorage", "blob_storage",
                     "sentry", "fcache", "ant-did",
-                    "claude-code-sessions", "local-agent-mode-sessions", "plugin-list",
+                    "claude-code-sessions", "plugin-list",
                     "scheduled-task-grants", "spaces-present", "claude-code",
                     "Crashpad", "Extension State", "File System", "shared_proto_db",
                     "GPUPersistentCache", "Shared Dictionary", "VideoDecodeStats",
@@ -1514,6 +1640,8 @@ def _classify(group, item, roots):
                 for child in _children(path):
                     if child.name in {"Cache.db", "Cache.db-wal", "Cache.db-shm", "Cache", "GPUCache", "Code Cache"}:
                         yield _file_row(child, f"桌面应用可再生成缓存 ({child.name})", "cache")
+                    elif child.name == "fsCachedData" and child.is_dir() and not child.is_symlink():
+                        yield _file_row(child, "桌面应用网络缓存 (fsCachedData)", "desktop")
                     else:
                         yield _file_row(child, "其他缓存目录内容（保留）", "protected")
             except (OSError, ValueError):
@@ -1641,11 +1769,13 @@ def _inventory(scope, runner, *, preview=False):
         if entry["disposition"] == "selected":
             row["availability"] = ("unknown" if running is None else
                                    "busy" if active & entry["_owners"] else "ready")
-            if preview and _is_safari_itp(entry):
+            if preview and _is_safari_path_checked(entry):
                 if row["availability"] == "ready":
-                    row["availability"], row["availability_detail"] = _itp_availability(entry["_real_path"])
+                    row["availability"], row["availability_detail"] = _safari_item_availability(entry)
                 elif row["availability"] == "busy":
-                    row["availability_detail"] = "Safari 正在运行，退出后仍需复查数据库占用"
+                    row["availability_detail"] = ("Safari 正在运行，退出后仍需复查数据库占用"
+                                                  if entry.get("kind") == "browser_sqlite"
+                                                  else "Safari 正在运行，退出后仍需复查文件占用")
     manifest = sorted(repr((_key(i), i["_stamp"], i["_category"], i["disposition"], i["count"],
                             sorted(i["_owners"]))) for i in items)
     digest = hashlib.sha256(repr((manifest, sorted(gaps))).encode()).digest()
@@ -1766,7 +1896,7 @@ def _execute(ticket, runner):
         owners = {n for i in selected for n in i["_owners"]}
         requested = _request_exit(plat, {p: n for p, n in running.items() if n in owners}, runner, ticket.cancel)
         if requested:
-            if "Safari" in requested and any(_is_safari_itp(i) for i in selected):
+            if "Safari" in requested and any(_is_safari_path_checked(i) for i in selected):
                 # A normal quit can return while Safari is still releasing its files.
                 release_until = time.monotonic() + 2
                 while time.monotonic() < release_until and _processes(plat, {"Safari"}, runner):
@@ -1789,16 +1919,16 @@ def _execute(ticket, runner):
         current = _processes(plat, item["_owners"], runner)
         if current is None or running is None or current:
             reason = ("进程状态未知" if current is None or running is None else
-                      "Safari 仍在运行，请退出后重新预览" if _is_safari_itp(item) else "应用或后台服务仍在运行")
+                      "Safari 仍在运行，请退出后重新预览" if _is_safari_path_checked(item) else "应用或后台服务仍在运行")
             counts["skipped"] += 1
             problems.append(dict(label=item["label"], reason=reason))
             continue
         try:
             same = _stamp(item, roots) == item["_stamp"]
-            if same and _is_safari_itp(item):
-                state, detail = _itp_availability(item["_real_path"])
+            if same and _is_safari_path_checked(item):
+                state, detail = _safari_item_availability(item)
                 while state == "busy" and time.monotonic() < release_until and not ticket.cancel.wait(0.15):
-                    state, detail = _itp_availability(item["_real_path"])
+                    state, detail = _safari_item_availability(item)
                 if state != "ready":
                     counts["skipped"] += 1
                     problems.append(dict(label=item["label"], reason=detail))
@@ -1826,12 +1956,19 @@ def _execute(ticket, runner):
         if ok and reason != "already_absent":
             pending.append(item)
         else:
-            key = ("skipped" if reason in {"busy", "itp_changed"} else "unverified" if reason in {
+            changed_reasons = {"itp_changed", "history_changed", "favicons_changed", "cookies_changed"}
+            key = ("skipped" if reason in ({"busy"} | changed_reasons) else "unverified" if reason in {
                 "already_absent", "permission_denied", "执行异常，结果未知"} else "failed")
             counts[key] += 1
-            if _is_safari_itp(item):
-                reason = {"busy": "Safari 防追踪库正被占用，请稍后重新预览",
-                          "itp_changed": "防追踪库中的记录已变化，请重新预览"}.get(reason, reason)
+            if _is_safari_path_checked(item):
+                busy_msg, _, _ = _safari_busy_labels(item)
+                reason = {
+                    "busy": busy_msg,
+                    "itp_changed": "防追踪库中的记录已变化，请重新预览",
+                    "history_changed": "历史库中的记录已变化，请重新预览",
+                    "favicons_changed": "图标库中的记录已变化，请重新预览",
+                    "cookies_changed": "Cookie 记录已变化，请重新预览",
+                }.get(reason, reason)
             problems.append(dict(label=item["label"], reason=reason))
     if pending:
         # Compare each effect to fresh reads, never infer success from an empty failed scan.

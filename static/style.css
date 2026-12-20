@@ -302,7 +302,7 @@ select:focus {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
-.cleanup-actions, .cleanup-confirm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.cleanup-actions, .cleanup-confirm-actions, .cleanup-review-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 #cleanupProgress { margin-bottom: 12px; }
 .cleanup-scope, .cleanup-review {
   display: grid;

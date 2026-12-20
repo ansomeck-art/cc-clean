@@ -2592,6 +2592,11 @@
     $("cleanupDetails").open = false;
     $("cleanupExtras").open = false;
     $("cleanupCounts").classList.add("hidden");
+    const selectAllBtn = $("cleanupSelectAllBtn");
+    if (selectAllBtn) {
+      selectAllBtn.classList.add("hidden");
+      selectAllBtn.disabled = false;
+    }
     $("cleanupTriggerBtn").classList.add("hidden");
     $("cleanupRefreshBtn").className = "btn btn-primary";
     $("cleanupRefreshBtn").textContent = "预览可清理项";
@@ -2616,6 +2621,7 @@
     $("cleanupConfirmBar").classList.add("hidden");
     $("cleanupConfirmText").textContent = "";
     $("cleanupConfirmItems").textContent = "";
+    if ($("cleanupSelectAllBtn")) $("cleanupSelectAllBtn").disabled = true;
     $("cleanupTriggerBtn").disabled = true;
     $("cleanupConfirmBtn").disabled = true;
     $("cleanupReview").classList.remove("hidden");
@@ -2723,7 +2729,7 @@
     const data = await cleanupRequest("preview", options);
     if (generation !== cleanupGeneration) {
       revokePreview(data);
-      return;
+      return false;
     }
     $("cleanupRefreshBtn").disabled = false;
     $("cleanupReview").setAttribute("aria-busy", "false");
@@ -2734,6 +2740,7 @@
       cleanupBadge(message, "warn");
       $("cleanupRefreshBtn").textContent = "重新预览";
       $("cleanupNextStep").textContent = "本次清单不可用，请点击「重新预览」。";
+      return false;
     };
     if (!data || data.error) return fail(data?.error || "无法读取清单，请重新预览");
     if (!data.supported) return fail("当前平台不支持本机数据清理");
@@ -2757,6 +2764,7 @@
         if (generation === cleanupGeneration) discardCleanupPreview();
       }, delay);
     }
+    return true;
   }
 
   function canConfirmCleanup() {
@@ -2817,6 +2825,7 @@
     $("cleanupRefreshBtn").textContent = operation ? "正在处理…" : "重新预览";
     $("cleanupNextStep").textContent = operation ? "本次操作已提交，请等待结果。" : "查看本次结果。如要再次清理，请重新预览。";
     for (const id of [...cleanupScopes, "cleanupRefreshBtn"]) $(id).disabled = !!operation;
+    if ($("cleanupSelectAllBtn")) $("cleanupSelectAllBtn").disabled = !!operation;
     $("cleanupProgress").classList.toggle("hidden", !operation);
     $("cleanupStopBtn").disabled = false;
     $("cleanupStatusBtn").disabled = false;
@@ -2983,17 +2992,35 @@
   if ($("cleanupRefreshBtn")) $("cleanupRefreshBtn").addEventListener("click", () => refreshCleanupPreview(true));
   if ($("cleanupTriggerBtn")) $("cleanupTriggerBtn").addEventListener("click", showCleanupConfirm);
   if ($("cleanupSelectAllBtn")) $("cleanupSelectAllBtn").addEventListener("click", async () => {
+    if (cleanupOperation) return;
     const btn = $("cleanupSelectAllBtn");
-    if (btn) btn.disabled = true;
+    btn.disabled = true;
+    let needScopeRefresh = false;
     for (const id of cleanupScopes) {
-      if ($(id)) $(id).checked = true;
+      if ($(id) && !$(id).checked) {
+        $(id).checked = true;
+        needScopeRefresh = true;
+      }
     }
-    await refreshCleanupPreview();
-    for (const box of cleanupChecks()) box.checked = true;
-    if ($("cleanupAllowQuit") && $("cleanupQuitWrap") && !$("cleanupQuitWrap").classList.contains("hidden")) {
+    if (needScopeRefresh || !cleanupPreview) {
+      if (!(await refreshCleanupPreview()) || cleanupOperation) return;
+    }
+    let needCatRefresh = false;
+    for (const box of cleanupChecks()) {
+      if (!box.checked) {
+        box.checked = true;
+        needCatRefresh = true;
+      }
+    }
+    if (needCatRefresh) {
+      if (!(await refreshCleanupPreview()) || cleanupOperation) return;
+    }
+    if (cleanupPreview?.data?.process_state === "running"
+        && cleanupPreview.data.running_process_names.length > 0
+        && $("cleanupAllowQuit") && !$("cleanupAllowQuit").checked) {
       $("cleanupAllowQuit").checked = true;
+      await refreshCleanupPreview();
     }
-    await refreshCleanupPreview();
   });
   if ($("cleanupCancelBtn")) $("cleanupCancelBtn").addEventListener("click", () => discardCleanupPreview("cancelled"));
   if ($("cleanupConfirmBtn")) $("cleanupConfirmBtn").addEventListener("click", executeClaudeCleanup);

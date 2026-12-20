@@ -375,5 +375,33 @@ async function open(h) {
     assert.doesNotMatch(h.el('cleanupConfirmText').textContent, /正常退出.*Claude Native Host/);
     assert.match(h.el('cleanupConfirmText').textContent, /不请求退出应用/);
   }
+  {
+    // Select-All button checks scopes, categories, and (after running apps refresh) allow_quit without mismatch.
+    const h = await harness();
+    h.respond = (action, body) => {
+      if (action !== 'preview') return undefined;
+      const cats = [{id: 'browser', title: '浏览器', impact: '清站点', count: 1},
+                    {id: 'desktop', title: '桌面端', impact: '清存储', count: 1}];
+      const running = body.authorized.includes('browser') ? ['Safari'] : [];
+      return preview(h.count('preview'), {
+        categories: cats,
+        process_state: running.length ? 'running' : 'stopped',
+        running_process_names: running,
+        selected_count: body.authorized.length ? 2 : 1,
+      });
+    };
+    await open(h);
+    assert.equal(h.el('cleanupSelectAllBtn').classList.contains('hidden'), false);
+    h.el('cleanupSelectAllBtn').fire('click');
+    await tick(); await tick(); await tick();
+    assert.deepEqual(h.last('preview').authorized, ['browser', 'desktop']);
+    assert.equal(h.last('preview').allow_quit, true);
+    assert.equal(h.el('cleanupSelectAllBtn').classList.contains('hidden'), true);
+    assert.equal(h.count('execute'), 0);
+    confirm(h);
+    assert.match(h.el('cleanupConfirmText').textContent, /正常退出 Safari/);
+    h.el('cleanupCancelBtn').fire();
+    assert.equal(h.el('cleanupSelectAllBtn').classList.contains('hidden'), true);
+  }
   console.log('Offline cleanup UI checks passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });
