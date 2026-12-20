@@ -408,8 +408,8 @@ class CleanupSafety(unittest.TestCase):
         bad_salt = sc / "WebKit/WebsiteData/DeviceIdHashSalts/1/BADHASH"
         keep_salt = sc / "WebKit/WebsiteData/DeviceIdHashSalts/1/KEEPHASH"
         bad_salt.parent.mkdir(parents=True, exist_ok=True)
-        bad_salt.write_bytes(plistlib.dumps({"origin": "https://inquiry.withpersona.com", "parentOrigin": "https://claude.ai", "lastTimeUsed": 1.0}, fmt=plistlib.FMT_BINARY))
-        keep_salt.write_bytes(plistlib.dumps({"origin": "https://keep.example", "parentOrigin": "https://keep.example", "lastTimeUsed": 1.0}, fmt=plistlib.FMT_BINARY))
+        bad_salt.write_bytes(plistlib.dumps({"origin": "https_inquiry.withpersona.com_0", "parentOrigin": "https_claude.ai_0", "lastTimeUsed": 1.0}, fmt=plistlib.FMT_BINARY))
+        keep_salt.write_bytes(plistlib.dumps({"origin": "https_keep.example_0", "parentOrigin": "https_keep.example_0", "lastTimeUsed": 1.0}, fmt=plistlib.FMT_BINARY))
         # AlternativeService.sqlite
         alt_db = sc / "Caches/WebKit/AlternativeServices/AlternativeService.sqlite"
         alt_db.parent.mkdir(parents=True, exist_ok=True)

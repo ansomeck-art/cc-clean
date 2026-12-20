@@ -1091,8 +1091,8 @@ def _discover_mac_safari_and_webkit_items(home: Path) -> Tuple[List[Dict[str, An
                     except (OSError, ValueError, plistlib.InvalidFileException):
                         continue
                     if isinstance(sdata, dict) and (
-                        _host_is_risk(str(sdata.get("origin") or ""))
-                        or _host_is_risk(str(sdata.get("parentOrigin") or ""))
+                        _name_is_risk(str(sdata.get("origin") or ""))
+                        or _name_is_risk(str(sdata.get("parentOrigin") or ""))
                     ):
                         items.append({
                             "label": f"{label_prefix} WebKit 媒体设备盐值 (DeviceIdHashSalts)",
